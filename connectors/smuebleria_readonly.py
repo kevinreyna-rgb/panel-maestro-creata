@@ -1,7 +1,11 @@
-"""Conector 100% SOLO LECTURA para extraer catálogo e inventario real desde SMueblería ERP.
+"""Conector 100% SOLO LECTURA para extraer catálogo, precios, inventario e histórico real desde SMueblería ERP.
 
 Reglas de seguridad:
-- SOLO ejecuta la operación SOAP de consulta `ObtenerProductosInventariosSucursalesTodos`.
+- SOLO ejecuta operaciones SOAP de consulta de la lista blanca estricta (`ALLOWED_SMUEBLERIA_READONLY_OPS`):
+  1. `ObtenerProductosInventariosSucursalesTodos` (catálogo + existencias por sucursal/almacén).
+  2. `ObtenerReporteListaPrecios` (precios de lista, costos y descuentos vigentes).
+  3. `ObtenerReporteProductosVentas` (histórico de ventas reales por partida, 24 meses).
+- Cualquier operación fuera de esta lista blanca lanza `PermissionError`.
 - NO existe ningún método de escritura, creación, edición o borrado.
 - Lee credenciales únicamente en tiempo de ejecución desde variables de entorno o
   `PROMOCION/.env` -> `SMUEBLERIA_ENV_PATH` (en `CREDENCIALES`, solo lectura).
@@ -18,6 +22,8 @@ import threading
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +32,13 @@ from dotenv import dotenv_values
 
 SOAP_URL = "https://sistema.smuebleria.com/smuebleriaservice.svc"
 SOAP_READONLY_ACTION = "http://tempuri.org/ISMuebleriaService/ObtenerProductosInventariosSucursalesTodos"
+ALLOWED_SMUEBLERIA_READONLY_OPS = frozenset(
+    {
+        "ObtenerProductosInventariosSucursalesTodos",
+        "ObtenerReporteListaPrecios",
+        "ObtenerReporteProductosVentas",
+    }
+)
 TOKEN_TTL_SECONDS = 20 * 60
 
 _PARENTS = Path(__file__).resolve().parents
@@ -183,11 +196,10 @@ def parse_modelo_siglas(raw_model: str, fallback_name: str = "") -> Dict[str, An
     formats: List[str] = []
 
     if not up:
-        clean_model = (fallback_name.split()[0] if fallback_name.strip() else "Sin modelo")
         return {
-            "clean_model": clean_model,
+            "clean_model": "",
             "status": "Sin definir",
-            "formats": ["Creata"],
+            "formats": [],
             "is_top_manual": None,
             "sigla_detected": False,
         }
@@ -234,12 +246,12 @@ def parse_modelo_siglas(raw_model: str, fallback_name: str = "") -> Dict[str, An
 
     clean_model = " ".join(working.split()).strip()
     if not clean_model:
-        clean_model = text if not sigla_detected else (fallback_name.split()[0] if fallback_name.strip() else "Sin modelo")
+        clean_model = text if not sigla_detected else ""
 
     return {
         "clean_model": clean_model,
         "status": status,
-        "formats": formats if formats else ["Creata"],
+        "formats": formats,
         "is_top_manual": is_top_manual,
         "sigla_detected": sigla_detected,
     }
@@ -358,27 +370,285 @@ class SMuebleriaReadOnlyClient:
                 return self._login()
             return self._token, self._user_id
 
-    def _call_readonly_soap(self, token: str, uid: str) -> requests.Response:
+    @staticmethod
+    def _build_readonly_envelope(op_name: str, body_inner_xml: str) -> bytes:
+        """Construye el sobre SOAP exclusivamente para operaciones de `ALLOWED_SMUEBLERIA_READONLY_OPS`."""
+        if op_name not in ALLOWED_SMUEBLERIA_READONLY_OPS:
+            raise PermissionError(
+                f"Operación bloqueada: el conector SMueblería es 100% SOLO LECTURA ('{op_name}' prohibida)."
+            )
+        action = f"http://tempuri.org/ISMuebleriaService/{op_name}"
         envelope = f"""<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing">
   <s:Header>
-    <a:Action s:mustUnderstand="1">{SOAP_READONLY_ACTION}</a:Action>
+    <a:Action s:mustUnderstand="1">{action}</a:Action>
     <a:To s:mustUnderstand="1">{SOAP_URL}</a:To>
   </s:Header>
   <s:Body>
-    <ObtenerProductosInventariosSucursalesTodos xmlns="http://tempuri.org/">
-      <ClaveServicio>{token}</ClaveServicio>
-      <IdUsuario>{uid}</IdUsuario>
-      <Filtro></Filtro>
-    </ObtenerProductosInventariosSucursalesTodos>
+    <{op_name} xmlns="http://tempuri.org/">
+      {body_inner_xml}
+    </{op_name}>
   </s:Body>
 </s:Envelope>"""
+        return envelope.encode("utf-8")
+
+    def _call_readonly_op(self, op_name: str, body_inner_xml: str, *, timeout: Tuple[int, int] = (10, 60)) -> requests.Response:
+        """Ejecuta exclusivamente operaciones SOAP de la lista blanca de SOLO LECTURA."""
+        payload = self._build_readonly_envelope(op_name, body_inner_xml)
         return self._session.post(
             SOAP_URL,
-            data=envelope.encode("utf-8"),
+            data=payload,
             headers={"Content-Type": "application/soap+xml; charset=utf-8"},
-            timeout=(10, 45),
+            timeout=timeout,
         )
+
+    def _call_readonly_soap(self, token: str, uid: str) -> requests.Response:
+        body = (
+            f"<ClaveServicio>{token}</ClaveServicio>"
+            f"<IdUsuario>{uid}</IdUsuario>"
+            "<Filtro></Filtro>"
+        )
+        return self._call_readonly_op("ObtenerProductosInventariosSucursalesTodos", body, timeout=(10, 45))
+
+    def _execute_readonly_with_retry(self, op_name: str, body_builder, *, timeout: Tuple[int, int] = (10, 60)) -> requests.Response:
+        token, uid = self._get_token()
+        resp = self._call_readonly_op(op_name, body_builder(token, uid), timeout=timeout)
+        if resp.status_code != 200 or b":Fault>" in resp.content or b"<Fault>" in resp.content:
+            token, uid = self._get_token(force_refresh=True)
+            resp = self._call_readonly_op(op_name, body_builder(token, uid), timeout=timeout)
+        resp.raise_for_status()
+        return resp
+
+    def fetch_price_list(self) -> Dict[str, Dict[str, Any]]:
+        """Extrae en SOLO LECTURA la lista completa de precios y costos (`ObtenerReporteListaPrecios`).
+
+        Nota: Los montos en SMueblería vienen con IVA 16%; la conversión ÷1.16 se aplica al cargar.
+        """
+        resp = self._execute_readonly_with_retry(
+            "ObtenerReporteListaPrecios",
+            lambda token, uid: (
+                f"<ClaveServicio>{token}</ClaveServicio>"
+                f"<IdUsuario>{uid}</IdUsuario>"
+                "<Proveedor></Proveedor><TipoMueble></TipoMueble>"
+                "<Modelo></Modelo><Producto></Producto><Sucursal></Sucursal>"
+            ),
+            timeout=(10, 60),
+        )
+        prices: Dict[str, Dict[str, Any]] = {}
+        for _, elem in ET.iterparse(io.BytesIO(resp.content), events=("end",)):
+            if not elem.tag.endswith("ReporteListaPrecios"):
+                continue
+            f = {child.tag.split("}")[-1]: (child.text or "").strip() for child in elem}
+            elem.clear()
+            sku = f.get("Clave", "").strip().upper()
+            if not sku:
+                continue
+            precio = _to_float(f.get("Precio"))
+            costo = _to_float(f.get("Costo"))
+            raw_desc = _to_float(f.get("Descuento"))
+            # SMueblería devuelve Descuento como fracción decimal (0.2500 = 25%, 0.3000 = 30%)
+            desc_pct = round(raw_desc * 100.0, 2) if 0.0 < raw_desc <= 1.0 else round(max(0.0, raw_desc), 2)
+            prev = prices.get(sku)
+            # Conservar el registro con precio > 0 (y mayor completitud de costo/descuento) cuando haya duplicados
+            should_replace = (
+                prev is None
+                or (precio > 0 and prev["list_price_with_iva"] <= 0)
+                or (precio > 0 and precio == prev["list_price_with_iva"] and costo > 0 and prev["cost_with_iva"] <= 0)
+                or (precio > 0 and precio == prev["list_price_with_iva"] and desc_pct > 0 and prev["discount_pct"] <= 0)
+            )
+            if should_replace:
+                prices[sku] = {
+                    "sku": sku,
+                    "name": f.get("Nombre", "").strip(),
+                    "supplier_name": f.get("Proveedor", "").strip(),
+                    "catalog_subcategory": f.get("Categoria", "").strip(),
+                    "raw_rama": f.get("Rama", "").strip(),
+                    "raw_model": f.get("Modelo", "").strip(),
+                    "list_price_with_iva": precio,
+                    "cost_with_iva": costo,
+                    "discount_pct": desc_pct,
+                }
+        return prices
+
+    def fetch_sales_history(
+        self,
+        *,
+        months: int = 24,
+        as_of: Optional[date] = None,
+        chunk_days: int = 62,
+        max_workers: int = 4,
+    ) -> Dict[str, Any]:
+        """Extrae en SOLO LECTURA el histórico de ventas por partida (`ObtenerReporteProductosVentas`).
+
+        Divide el rango en bloques disjuntos de ~2 meses y consulta en paralelo (solo lectura).
+        SMueblería excluye automáticamente cancelaciones y devoluciones de este reporte
+        (viven en `ObtenerReporteVentasCanceladasProductos`), por lo que las partidas son netas.
+        Montos brutos de SMueblería vienen con IVA 16% (se dividen ÷1.16 en `live_sync.py`).
+        """
+        t0 = time.monotonic()
+        end_dt = as_of or date.today()
+        start_dt = end_dt - timedelta(days=max(30, int(months) * 31))
+
+        chunks: List[Tuple[date, date]] = []
+        cur = start_dt
+        while cur <= end_dt:
+            nxt = min(end_dt, cur + timedelta(days=chunk_days - 1))
+            chunks.append((cur, nxt))
+            cur = nxt + timedelta(days=1)
+
+        token, uid = self._get_token()
+        non_sale_order_types = {"PRESTAMOS", "ELIMINACION POR AJUSTE"}
+
+        def _fetch_one_chunk(c_start: date, c_end: date) -> Tuple[List[Dict[str, Any]], int, int, int, int, int]:
+            s_iso = f"{c_start.strftime('%Y-%m-%d')}T00:00:00"
+            e_iso = f"{c_end.strftime('%Y-%m-%d')}T23:59:59"
+
+            def _do_post(tok: str, u_id: str) -> requests.Response:
+                body = (
+                    f"<ClaveServicio>{tok}</ClaveServicio>"
+                    f"<IdUsuario>{u_id}</IdUsuario>"
+                    "<Proveedor></Proveedor><TipoMueble></TipoMueble><Modelo></Modelo>"
+                    "<Producto></Producto><Empleado></Empleado><Cliente></Cliente>"
+                    "<EstatusVenta></EstatusVenta>"
+                    f"<FechaInicio>{s_iso}</FechaInicio><FechaFin>{e_iso}</FechaFin>"
+                    "<IdVenta></IdVenta><Facturado></Facturado><TipoVenta></TipoVenta><Sucursal></Sucursal>"
+                )
+                payload = self._build_readonly_envelope("ObtenerReporteProductosVentas", body)
+                return requests.post(
+                    SOAP_URL,
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/soap+xml; charset=utf-8",
+                        "User-Agent": "CREATA-Panel-Maestro-RO/1.0",
+                    },
+                    timeout=(10, 90),
+                )
+
+            resp = _do_post(token, uid)
+            if resp.status_code != 200 or b":Fault>" in resp.content or b"<Fault>" in resp.content:
+                refreshed_tok, refreshed_uid = self._get_token(force_refresh=True)
+                resp = _do_post(refreshed_tok, refreshed_uid)
+            resp.raise_for_status()
+
+            c_sales: List[Dict[str, Any]] = []
+            c_raw = c_svc = c_other = c_proj = c_non_sale = 0
+            for _, elem in ET.iterparse(io.BytesIO(resp.content), events=("end",)):
+                if not elem.tag.endswith("ReporteVentasProductos2"):
+                    continue
+                c_raw += 1
+                f = {child.tag.split("}")[-1]: (child.text or "").strip() for child in elem if len(child) == 0}
+                elem.clear()
+
+                sku = f.get("Clave", "").strip().upper()
+                if not sku:
+                    continue
+
+                estatus_up = _norm_upper(f.get("Estatus", ""))
+                tipo_orden_up = _norm_upper(f.get("TipoOrden", ""))
+                if estatus_up == "INFORMATIVO" or tipo_orden_up in non_sale_order_types:
+                    c_non_sale += 1
+                    continue
+
+                rama_up = _norm_upper(f.get("Rama", ""))
+                tipo_art_up = _norm_upper(f.get("TipoArticulo", ""))
+                if (
+                    rama_up == "SERVICIOS"
+                    or "SERVICIO" in tipo_art_up
+                    or sku in ("10", "SERVAR")
+                    or sku.startswith("INSTA")
+                ):
+                    c_svc += 1
+                    continue
+
+                suc_up = _norm_upper(f.get("Sucursal", ""))
+                store_code = STORE_BRANCH_MAP.get(suc_up)
+                channel = "Tienda"
+                if store_code is None:
+                    if "PROYECTO" in suc_up:
+                        channel = "Proyecto"
+                        store_code = "PC"
+                        c_proj += 1
+                    else:
+                        c_other += 1
+                        continue
+
+                units = _to_float(f.get("Vendidos"))
+                if units == 0.0:
+                    continue
+                line_sales_iva = _to_float(f.get("Ventas"))
+                line_cost_iva = _to_float(f.get("Costo"))
+                fecha_raw = f.get("Fecha", "").strip()
+                sale_date = fecha_raw[:10] if len(fecha_raw) >= 10 else ""
+                if not sale_date:
+                    continue
+
+                largo = _to_float(f.get("Largo"))
+                ancho = _to_float(f.get("Ancho"))
+                alto = _to_float(f.get("Alto"))
+                dims = (
+                    f"{int(largo) if largo.is_integer() else largo} x "
+                    f"{int(ancho) if ancho.is_integer() else ancho} x "
+                    f"{int(alto) if alto.is_integer() else alto} cm"
+                    if (largo > 0 or ancho > 0 or alto > 0)
+                    else ""
+                )
+
+                c_sales.append(
+                    {
+                        "sale_date": sale_date,
+                        "folio": f.get("Folio", "").strip() or f"SM-{sale_date}-{c_raw}",
+                        "sku": sku,
+                        "store_code": store_code,
+                        "channel": channel,
+                        "units": units,
+                        "line_sales_with_iva": line_sales_iva,
+                        "line_cost_with_iva": line_cost_iva,
+                        "product_name": f.get("Producto", "").strip(),
+                        "raw_rama": f.get("Rama", "").strip(),
+                        "catalog_subcategory": f.get("TipoArticulo", "").strip(),
+                        "raw_model": f.get("Modelo", "").strip(),
+                        "supplier_name": f.get("Proveedor", "").strip(),
+                        "dimensions": dims,
+                        "status": f.get("Estatus", "").strip(),
+                        "order_type": f.get("TipoOrden", "").strip(),
+                        "customer": f.get("Cliente", "").strip(),
+                    }
+                )
+            return c_sales, c_raw, c_svc, c_other, c_proj, c_non_sale
+
+        sales: List[Dict[str, Any]] = []
+        raw_rows = skipped_services = skipped_other_branches = project_rows = skipped_non_sale = 0
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(chunks)))) as ex:
+            futures = [ex.submit(_fetch_one_chunk, cs, ce) for cs, ce in chunks]
+            for fut in as_completed(futures):
+                c_sales, c_raw, c_svc, c_other, c_proj, c_ns = fut.result()
+                sales.extend(c_sales)
+                raw_rows += c_raw
+                skipped_services += c_svc
+                skipped_other_branches += c_other
+                project_rows += c_proj
+                skipped_non_sale += c_ns
+
+        sales.sort(key=lambda x: (x["sale_date"], x["folio"], x["sku"]))
+        distinct_skus = {x["sku"] for x in sales}
+
+        return {
+            "source": "smuebleria_sales",
+            "mode": "solo_lectura",
+            "operation": "ObtenerReporteProductosVentas",
+            "date_from": start_dt.strftime("%Y-%m-%d"),
+            "date_to": end_dt.strftime("%Y-%m-%d"),
+            "chunks_fetched": len(chunks),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "raw_xml_rows": raw_rows,
+            "loaded_rows": len(sales),
+            "project_rows": project_rows,
+            "skipped_services": skipped_services,
+            "skipped_non_sale": skipped_non_sale,
+            "skipped_other_branches": skipped_other_branches,
+            "distinct_skus": len(distinct_skus),
+            "sales": sales,
+        }
 
     def fetch_catalog_and_inventory(self) -> Dict[str, Any]:
         """Extrae catálogo completo + existencias por ubicación (Piso, Bodega, CEDIS, no vendibles)."""

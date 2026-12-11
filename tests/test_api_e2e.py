@@ -143,10 +143,29 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
                     f"Escritura en disco detectada en {sheet_conn}: {disk_write_pat}",
                 )
 
-        # 2. Verificar que smuebleria_readonly solo declara la operación SOAP de consulta
+        # 2. Verificar que smuebleria_readonly solo declara operaciones SOAP de consulta de su lista blanca y bloquea escrituras
+        from connectors.smuebleria_readonly import ALLOWED_SMUEBLERIA_READONLY_OPS, SMuebleriaReadOnlyClient
+
+        self.assertEqual(
+            ALLOWED_SMUEBLERIA_READONLY_OPS,
+            frozenset(
+                {
+                    "ObtenerProductosInventariosSucursalesTodos",
+                    "ObtenerReporteListaPrecios",
+                    "ObtenerReporteProductosVentas",
+                }
+            ),
+        )
+        for op in ALLOWED_SMUEBLERIA_READONLY_OPS:
+            self.assertTrue(op.startswith("Obtener"), f"Operación no readonly en lista blanca SMueblería: {op}")
         sm_txt = (PANEL_ROOT / "connectors" / "smuebleria_readonly.py").read_text(encoding="utf-8")
         soap_actions = re.findall(r"http://tempuri\.org/ISMuebleriaService/([A-Za-z0-9_]+)", sm_txt)
-        self.assertEqual(soap_actions, ["ObtenerProductosInventariosSucursalesTodos"])
+        for act in soap_actions:
+            self.assertIn(act, ALLOWED_SMUEBLERIA_READONLY_OPS, f"Acción SOAP fuera de lista blanca: {act}")
+        sm_ro = SMuebleriaReadOnlyClient()
+        for forbidden_op in ("GuardarVenta", "ActualizarProducto", "EliminarProducto", "CrearOrdenCompra"):
+            with self.assertRaises(PermissionError):
+                sm_ro._call_readonly_op(forbidden_op, "")
 
         # 3. Verificar que odoo_readonly restringe métodos ORM y bloquea cualquier escritura con PermissionError
         from connectors.odoo_readonly import ALLOWED_READONLY_ORM_METHODS, OdooReadOnlyClient
@@ -291,15 +310,60 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         )
         r_st_live = c.get("/api/sync/status")
         self.assertEqual(r_st_live.status_code, 200)
-        self.assertGreaterEqual(r_st_live.get_json().get("active_products_in_db", 0), 4258)
+        self.assertGreaterEqual(r_st_live.get_json().get("active_products_in_db", 0), 7000)
+
+        # 3b. Verificar 0 datos ficticios de seed y presencia de histórico real SMueblería en BD live
+        conn_live = get_connection(live_db)
+        try:
+            self.assertEqual(conn_live.execute("SELECT COUNT(*) FROM products WHERE archived = 1").fetchone()[0], 0)
+            self.assertEqual(
+                conn_live.execute("SELECT COUNT(*) FROM sales_history WHERE source IN ('historico', 'odoo')").fetchone()[0],
+                0,
+            )
+            self.assertGreater(
+                conn_live.execute("SELECT COUNT(*) FROM sales_history WHERE source = 'smuebleria'").fetchone()[0],
+                20000,
+            )
+            self.assertEqual(
+                conn_live.execute(
+                    "SELECT COUNT(*) FROM sales_peaks WHERE folio LIKE 'FAC-2026-900%' OR folio LIKE 'MES-ATIPICO-%'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn_live.execute(
+                    "SELECT COUNT(*) FROM suppliers WHERE freight_days IS NOT NULL OR freight_pct IS NOT NULL OR measured_lead_time_days IS NOT NULL"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            conn_live.close()
 
         r_p = c.get("/api/panel?page=1&page_size=50")
         self.assertEqual(r_p.status_code, 200)
         pdata = r_p.get_json()
-        # Por defecto /api/panel oculta productos en estatus 'Baja' (4,258 activos - 43 Baja = 4,215)
-        self.assertGreater(pdata["total_count"], 4000)
+        # Por defecto /api/panel oculta productos en estatus 'Baja' (~7,154 activos reales)
+        self.assertGreater(pdata["total_count"], 7000)
         self.assertEqual(len(pdata["rows"]), 50)
         self.assertEqual(c.get("/api/inicio").status_code, 200, "Fallo en BD real GET /api/inicio")
+
+        # 3c. Verificar que bootstrap_structural_data() (modo nube) no inventa productos, ventas ni usuarios demo
+        from connectors.live_sync import bootstrap_structural_data
+        from db import init_db
+
+        cloud_db = os.path.join(self.tmp_dir, "cloud_bootstrap_check.db")
+        init_db(cloud_db)
+        conn_cloud = get_connection(cloud_db)
+        try:
+            bootstrap_structural_data(conn_cloud)
+            conn_cloud.commit()
+            self.assertEqual(conn_cloud.execute("SELECT COUNT(*) FROM stores").fetchone()[0], 4)
+            self.assertEqual(conn_cloud.execute("SELECT COUNT(*) FROM products").fetchone()[0], 0)
+            self.assertEqual(conn_cloud.execute("SELECT COUNT(*) FROM sales_history").fetchone()[0], 0)
+            self.assertEqual(conn_cloud.execute("SELECT COUNT(*) FROM daily_snapshots").fetchone()[0], 0)
+            self.assertEqual(conn_cloud.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+        finally:
+            conn_cloud.close()
 
         # 4. Gerente de tienda real (Colosio, store_id=2) sobre BD real: 403 en restringidos y 0 fugas
         c.post("/api/auth/logout")

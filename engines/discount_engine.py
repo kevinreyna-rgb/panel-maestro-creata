@@ -27,6 +27,10 @@ def _step_ladder(current: float, delta_steps: int, ladder: List[float]) -> float
     if not ladder:
         return current
     sorted_l = sorted(float(x) for x in ladder)
+    if delta_steps > 0 and current < sorted_l[0]:
+        return sorted_l[min(len(sorted_l) - 1, delta_steps - 1)]
+    if delta_steps < 0 and current > sorted_l[-1]:
+        return sorted_l[max(0, len(sorted_l) + delta_steps)]
     # Encontrar escalón más cercano
     idx = min(range(len(sorted_l)), key=lambda i: abs(sorted_l[i] - current))
     new_idx = max(0, min(len(sorted_l) - 1, idx + delta_steps))
@@ -337,7 +341,11 @@ def compute_discount_engine(
         next_clock_date = None
         next_clock_pct = None
         suggest_outlet = False
-        if status == "Rezagado":
+        if status in ("Sin definir", "Candidato") and curr_disc <= 0.0:
+            # Sin descuento vigente reportado en catálogo ni estatus definido: no inventar descuento
+            suggested_disc = curr_disc
+            reason_code = "sin_descuento_configurado"
+        elif status == "Rezagado":
             start_dt = parse_date(p.get("rezagado_start_date")) or as_of
             offset_d = int(p.get("rezagado_clock_offset_days") or 0)
             paused = bool(p.get("rezagado_clock_paused"))
@@ -386,7 +394,11 @@ def compute_discount_engine(
         reason_code = "mantener"
         maestra_cap_hit = False
 
-        if status == "Rezagado":
+        if status in ("Sin definir", "Candidato") and curr_disc <= 0.0:
+            # Sin descuento vigente reportado en catálogo ni estatus definido: no inventar descuento
+            suggested_disc = curr_disc
+            reason_code = "sin_descuento_configurado"
+        elif status == "Rezagado":
             if suggest_outlet:
                 suggested_disc = outlet_s1_pct
                 reason_code = "sugerir_outlet"

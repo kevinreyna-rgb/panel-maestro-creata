@@ -43,6 +43,14 @@ NO_DEMAND_SHARE_STATUSES = {"Sustituto", "Rezagado", "Outlet", "Baja"}
 CHAIR_KEYWORDS = ("silla", "banco", "taburete")
 
 
+def _model_group_key(product: Dict[str, Any]) -> str:
+    """Clave de agrupación por modelo sin fusionar SKUs con `model_name` vacío."""
+    raw = (product.get("model_name") or "").strip()
+    if not raw:
+        return f"__sku__:{product['sku']}"
+    return raw
+
+
 def _is_chair_or_stool(product: Dict[str, Any]) -> bool:
     text = " ".join(
         str(product.get(k) or "").lower()
@@ -103,7 +111,7 @@ def detect_unlinked_peaks(
         if units <= 0:
             continue
         prod = products_by_id.get(row["product_id"], {})
-        model = prod.get("model_name") or str(row["product_id"])
+        model = _model_group_key(prod) if prod else str(row["product_id"])
         iva_rate = float(params("iva_rate"))
         folio_totals[folio] += units * float(row["net_price_unit"] or 0.0) * (1.0 + iva_rate)
         folio_model_units[(folio, model)] += units
@@ -115,7 +123,7 @@ def detect_unlinked_peaks(
             continue
         folio = row["folio"]
         prod = products_by_id.get(row["product_id"], {})
-        model = prod.get("model_name") or str(row["product_id"])
+        model = _model_group_key(prod) if prod else str(row["product_id"])
         if folio_totals[folio] >= folio_amount_limit:
             detected[row["id"]] = "folio_monto"
             continue
@@ -617,7 +625,7 @@ def compute_sales_engine(
 
     for p in products:
         pid = p["id"]
-        model = p["model_name"]
+        model = _model_group_key(p)
         oos_set = full_stockout_months.get(pid, set())
 
         sales_6m_list = []
@@ -692,7 +700,7 @@ def compute_sales_engine(
     sku_model_share: Dict[int, float] = {}
     for p in products:
         pid = p["id"]
-        model = p["model_name"]
+        model = _model_group_key(p)
         if p["status"] in NO_DEMAND_SHARE_STATUSES:
             distributed_monthly_demand[pid] = 0.0
             sku_model_share[pid] = 0.0
@@ -863,13 +871,13 @@ def compute_sales_engine(
     top_min_monthly = float(params("top_min_monthly_units"))
     top_period_months = int(params("top_period_months"))
 
-    # Agrupar por (top_subcategory_id, model_name)
+    # Agrupar por (top_subcategory_id, model_group_key) sin mezclar SKUs con model_name vacío
     subcat_models: Dict[int, Dict[str, Dict[str, Any]]] = defaultdict(dict)
     for p in products:
         sc_id = p.get("top_subcategory_id")
         if sc_id is None:
             continue
-        model = p["model_name"]
+        model = _model_group_key(p)
         entry = subcat_models[sc_id].setdefault(
             model,
             {
@@ -1028,15 +1036,24 @@ def compute_sales_engine(
         pid = p["id"]
         sc_id = p.get("top_subcategory_id")
         sc_meta = subcat_summary.get(sc_id, {})
-        model = p["model_name"]
+        model = _model_group_key(p)
         cost = float(p.get("cost") or 0.0)
 
         # Top (todas las claves vigentes de un modelo Top son Top; manual override a nivel producto)
+        # Una clave "Sin definir" sin venta 12m y sin inventario no es clave vigente.
         is_top_auto = model in auto_top_models_by_subcat.get(sc_id, set())
+        is_vigente_for_top = (
+            p["status"] not in NO_DEMAND_SHARE_STATUSES
+            and (
+                p["status"] != "Sin definir"
+                or units_12m_all[pid] > 0
+                or total_phys_by_prod.get(pid, 0.0) > 0
+            )
+        )
         if p.get("is_top_manual") is not None:
             is_top = bool(int(p["is_top_manual"]))
         else:
-            is_top = model in final_top_models_by_subcat.get(sc_id, set()) and p["status"] not in NO_DEMAND_SHARE_STATUSES
+            is_top = model in final_top_models_by_subcat.get(sc_id, set()) and is_vigente_for_top
         top_differs_from_auto = is_top != is_top_auto
 
         # Meses con historia

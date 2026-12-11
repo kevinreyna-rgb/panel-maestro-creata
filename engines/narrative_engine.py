@@ -376,7 +376,9 @@ class NarrativeAdapter:
         sensitivity = data.get("price_sensitivity", "Sin datos")
         reason = data.get("reason_code", "mantener")
 
-        if reason == "sin_existencia":
+        if reason == "sin_descuento_configurado":
+            base = "Sin descuento vigente ni estatus definido en catálogo; definir estatus antes de sugerir descuento."
+        elif reason == "sin_existencia":
             base = (
                 f"Sin existencia ni unidades por llegar: regresar a descuento base de {suggested_disc}%."
             )
@@ -477,11 +479,19 @@ class NarrativeAdapter:
         best_rate = signals.get("best_store_rate", 0)
 
         if label == "Sin datos suficientes":
-            short_raw = f"Lleva {days_floor} días exhibido; todavía no hay base para opinar."
-            full_raw = (
-                f"Acumula {days_floor} días en piso, por debajo del mínimo requerido para evaluar tendencia. "
-                f"Se mantiene en observación hasta completar el periodo de muestra."
-            )
+            if days_floor <= 0:
+                short_raw = "Sin historial de días en piso todavía; aún no hay base para opinar."
+                full_raw = (
+                    "No cuenta con días acumulados en piso registrados en la foto diaria para evaluar tendencia. "
+                    "Se mantiene en observación conforme se acumule el historial diario de exhibición."
+                )
+            else:
+                dia_lbl = "día" if days_floor == 1 else "días"
+                short_raw = f"Lleva {days_floor} {dia_lbl} exhibido; todavía no hay base para opinar."
+                full_raw = (
+                    f"Acumula {days_floor} {dia_lbl} en piso, por debajo del mínimo requerido para evaluar tendencia. "
+                    f"Se mantiene en observación hasta completar el periodo de muestra."
+                )
         elif label == "Limitado por existencia":
             short_raw = (
                 f"Exhibido vende {exh_rate:.1f}/mes, pero estuvo {stockout_d} días sin inventario. "

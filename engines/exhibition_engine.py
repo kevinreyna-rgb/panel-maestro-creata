@@ -265,17 +265,23 @@ def compute_exhibition_state(
                 continue
 
             sf = snap_floor_info.get((pid, sid))
+            snap_days = int(sf["snap_days"] or 0) if sf else 0
             first_exh = parse_date(p.get("first_exhibition_date"))
             last_sale_str = (per_store_sales.get(sid) or {}).get("last_sale_date")
             last_sale_dt = parse_date(last_sale_str)
-            if last_sale_dt:
-                dns = max(0, (as_of - last_sale_dt).days)
-            elif first_exh:
-                dns = max(0, (as_of - first_exh).days)
-            elif sf:
-                dns = int(sf["snap_days"] or 0)
+            if first_exh:
+                # Hay fecha real de primera exhibición: contar desde la más reciente entre primera exhibición y última venta
+                days_since_exh = max(0, (as_of - first_exh).days)
+                if last_sale_dt:
+                    dns = min(days_since_exh, max(0, (as_of - last_sale_dt).days))
+                else:
+                    dns = days_since_exh
             else:
-                dns = 0
+                # Sin fecha de primera exhibición (arranque con foto diaria real): no inventar días previos al inicio de la foto diaria
+                if last_sale_dt:
+                    dns = min(snap_days, max(0, (as_of - last_sale_dt).days))
+                else:
+                    dns = snap_days
             days_no_sale_by_prod_store[pid][sid] = dns
             if dns > max_dns:
                 max_dns = dns
@@ -870,9 +876,9 @@ def evaluate_semaphores_and_alerts(
     def _add_alert(name: str, severity: str, detail: str, actions: Optional[List[str]] = None) -> None:
         alerts.append({"name": name, "severity": severity, "detail": detail, "actions": actions or []})
 
-    if is_top and avail_today <= 0:
+    if is_top and avail_today <= 0 and (not missing_req or product.get("is_top_manual") == 1):
         _add_alert("Top en quiebre", "rojo", "Producto Top sin existencia disponible.", ["Pedir"])
-    elif ind_disp["color"] == "rojo" or (is_top and cov_days is not None and cov_days < avail_amber):
+    elif ind_disp["color"] == "rojo" or (is_top and not missing_req and cov_days is not None and cov_days < avail_amber):
         _add_alert("Quiebre próximo", "rojo", ind_disp["detail"], [ind_disp["action"] or "Pedir"])
 
     if not missing_req and ((cov_days is not None and cov_days > overstock_days) or (total_phys > 0 and u12 <= 0 and status not in ("Candidato", "Prueba", "Sin definir"))):

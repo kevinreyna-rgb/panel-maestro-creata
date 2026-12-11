@@ -204,37 +204,52 @@ def create_app(
     finally:
         conn_init.close()
 
-    if seed and prod_count == 0:
-        seed_all(resolved_db)
-        cache_exists = False
-
-    if run_initial_pipeline and not cache_exists:
-        try:
-            from engines.pipeline import recompute_all
-
-            conn = get_connection(resolved_db)
-            try:
-                recompute_all(conn)
-            finally:
-                conn.close()
-        except ImportError:
-            pass
-
     auto_cloud_sync = os.environ.get("PANEL_MAESTRO_AUTO_CLOUD_SYNC", "").strip() == "1"
-    if auto_cloud_sync and not testing and real_users_count == 0:
-        # Cargar usuarios reales desde Google Sheets (solo lectura) para login desde el segundo 1
-        try:
-            from connectors.users_sheet_readonly import sync_users_from_sheet
 
-            sync_users_from_sheet(db_path=resolved_db)
-            invalidate_caches(str(resolved_db))
-        except Exception:
-            pass
-        # Extraer catálogo/inventario/OC en hilo no bloqueante (mantiene /api/health 200 inmediato)
-        _start_cloud_data_sync_background(str(resolved_db))
+    # En modo nube real (`PANEL_MAESTRO_AUTO_CLOUD_SYNC=1`), NUNCA poblar datos ficticios de `seed_data.py`:
+    # inicializar únicamente estructura base (tiendas, ubicaciones, capacidades, parámetros, vistas)
+    # y extraer usuarios + catálogo/inventario/ventas reales en solo lectura.
+    if auto_cloud_sync and not testing:
+        from connectors.live_sync import bootstrap_structural_data
+
+        conn_boot = get_connection(resolved_db)
+        try:
+            bootstrap_structural_data(conn_boot)
+            conn_boot.commit()
+        finally:
+            conn_boot.close()
+
+        if real_users_count == 0:
+            try:
+                from connectors.users_sheet_readonly import sync_users_from_sheet
+
+                sync_users_from_sheet(db_path=resolved_db)
+                invalidate_caches(str(resolved_db))
+            except Exception:
+                pass
+
+        if prod_count == 0 or real_users_count == 0:
+            # Extraer catálogo/precios/inventario/ventas/OC en hilo no bloqueante (mantiene /api/health 200 inmediato)
+            _start_cloud_data_sync_background(str(resolved_db))
+    else:
+        if seed and prod_count == 0:
+            seed_all(resolved_db)
+            cache_exists = False
+
+        if run_initial_pipeline and not cache_exists:
+            try:
+                from engines.pipeline import recompute_all
+
+                conn = get_connection(resolved_db)
+                try:
+                    recompute_all(conn)
+                finally:
+                    conn.close()
+            except ImportError:
+                pass
 
     if sync_photos_async and not testing:
-        _start_background_warmup(str(resolved_db), warm_pipeline=not (auto_cloud_sync and real_users_count == 0))
+        _start_background_warmup(str(resolved_db), warm_pipeline=not (auto_cloud_sync and (prod_count == 0 or real_users_count == 0)))
 
     # Registro de blueprints REST y manejadores de error
     register_blueprints(app)

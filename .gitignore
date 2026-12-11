@@ -30,3 +30,7 @@ venv/
 *.bak
 .DS_Store
 Thumbs.db
+
+desktop.ini
+Desktop.ini
+Thumbs.db

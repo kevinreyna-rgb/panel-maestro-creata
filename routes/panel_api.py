@@ -1,0 +1,1652 @@
+"""Rutas de Inicio, Panel Maestro, Ficha de producto, Edición/Deshacer, Vistas,
+Alta de producto, Comentarios, Exportación Excel con 2 fotos y Sincronización de fotos.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections import defaultdict
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from flask import Blueprint, Response, abort, current_app, g, request, send_file
+
+from connectors.odoo_adapter import get_odoo_adapter
+from db import now_iso, today_iso
+from engines.pipeline import (
+    get_product_detail as engine_get_product_detail,
+    load_cached_budgets,
+    load_cached_panel,
+    recompute_all,
+    recompute_products_incremental,
+)
+from routes import (
+    _CACHE_LOCK,
+    _COLUMNS_CACHE,
+    auth_required,
+    cached_json_ok,
+    get_cached_panel_rows,
+    get_cached_pipeline,
+    get_db,
+    get_db_state_stamp,
+    invalidate_caches,
+    json_ok,
+    trigger_recompute,
+)
+from security import (
+    PermissionDeniedError,
+    ValidationSecurityError,
+    authorize_action,
+    authorize_field_edit,
+    get_field_access_for_user,
+    record_audit,
+    record_bulk_audit,
+    sanitize_payload_for_user,
+)
+from services.excel_service import export_panel_to_excel
+from services.github_photos import get_photo_index
+
+panel_bp = Blueprint("panel_api", __name__)
+
+# Pila de deshacer en memoria por usuario (solo para cambios no protegidos de la sesión)
+_UNDO_STACK: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+
+# Mapeo entre claves de campo enviadas por la UI y columnas en BD + permiso de security.py
+EDIT_FIELD_MAP: Dict[str, Tuple[str, str]] = {
+    # ui_field: (security_field, db_column)
+    "order_qty": ("manual_order_qty", "manual_order_qty"),
+    "manual_order_qty": ("manual_order_qty", "manual_order_qty"),
+    "next_discount_pct": ("manual_discount_pct", "manual_discount_pct"),
+    "manual_discount_pct": ("manual_discount_pct", "manual_discount_pct"),
+    "min_order_qty": ("min_order_qty", "min_order_qty"),
+    "order_multiple": ("order_multiple", "order_multiple"),
+    "supplier_sku": ("supplier_sku", "supplier_sku"),
+    "dimensions": ("dimensions", "dimensions"),
+    "measures": ("dimensions", "dimensions"),
+    "simplified_min_qty": ("simplified_min_qty", "simplified_min_qty"),
+    "simplified_max_qty": ("simplified_max_qty", "simplified_max_qty"),
+    "supplier_cost": ("cost", "cost"),
+    "cost": ("cost", "cost"),
+    "list_price": ("list_price", "list_price"),
+    "cbm": ("cbm", "cbm"),
+    "production_days": ("production_days", "production_days"),
+    "status": ("status", "status"),
+    "format": ("allowed_formats_json", "allowed_formats_json"),
+    "allowed_formats_json": ("allowed_formats_json", "allowed_formats_json"),
+    "city": ("allowed_cities_json", "allowed_cities_json"),
+    "allowed_cities_json": ("allowed_cities_json", "allowed_cities_json"),
+    "is_top_manual": ("is_top_manual", "is_top_manual"),
+    "replaces_product_id": ("replaces_product_id", "replaces_product_id"),
+    "characteristics": ("characteristics_json", "characteristics_json"),
+    "characteristics_json": ("characteristics_json", "characteristics_json"),
+    "set_code": ("set_number", "set_number"),
+    "set_number": ("set_number", "set_number"),
+    "set_role": ("set_role", "set_role"),
+    "set_qty_per_set": ("set_qty_per_set", "set_qty_per_set"),
+}
+
+VALID_STATUSES = {
+    "Candidato",
+    "Prueba",
+    "Maestra",
+    "Complemento",
+    "Bajo pedido",
+    "Rezagado",
+    "Outlet",
+    "Sustituto",
+    "Baja",
+    "Sin definir",
+}
+
+PANEL_COLUMNS_CATALOG: List[Dict[str, Any]] = [
+    # Bloque Producto
+    {"key": "photos", "label": "Fotos", "block": "Producto", "default_visible": True, "type": "photos"},
+    {"key": "sku", "label": "Clave", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "name", "label": "Producto y clave", "block": "Producto", "default_visible": True, "type": "text"},
+    {"key": "supplier_name", "label": "Proveedor", "block": "Producto", "default_visible": True, "type": "text"},
+    {"key": "is_top", "label": "Top", "block": "Producto", "default_visible": True, "type": "bool", "security_field": "is_top_manual"},
+    {"key": "alerts", "label": "Alertas y semáforo", "block": "Producto", "default_visible": True, "type": "semaphore"},
+    {"key": "category", "label": "Categoría", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "subcategory", "label": "Subcategoría", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "top_subcategory", "label": "Subcategoría de Top", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "model", "label": "Modelo", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "collection", "label": "Colección", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "set_code", "label": "Número de set", "block": "Producto", "default_visible": False, "type": "text", "security_field": "set_number"},
+    {"key": "set_role", "label": "Rol en set", "block": "Producto", "default_visible": False, "type": "text", "security_field": "set_role"},
+    {"key": "complete_sets_available", "label": "Sets completos disponibles", "block": "Producto", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "characteristics", "label": "Características", "block": "Producto", "default_visible": False, "type": "text", "security_field": "characteristics_json"},
+    {"key": "supplier_type", "label": "Nacional o importado", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "supplier_sku", "label": "Clave de proveedor", "block": "Producto", "default_visible": False, "type": "text", "security_field": "supplier_sku"},
+    {"key": "payment_terms", "label": "Condición de pago", "block": "Producto", "default_visible": False, "type": "text", "security_field": "supplier_payment_terms"},
+    {"key": "production_days", "label": "Días de producción", "block": "Producto", "default_visible": False, "type": "number", "align": "right", "security_field": "production_days"},
+    {"key": "freight_days", "label": "Días de flete", "block": "Producto", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "lead_time_days", "label": "Tiempo de entrega (días)", "block": "Producto", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "measures", "label": "Medidas", "block": "Producto", "default_visible": False, "type": "text", "security_field": "dimensions"},
+    {"key": "cbm", "label": "CBM pieza", "block": "Producto", "default_visible": False, "type": "number", "align": "right", "security_field": "cbm"},
+    {"key": "performance_label", "label": "Etiqueta de desempeño", "block": "Producto", "default_visible": False, "type": "text"},
+    {"key": "certified", "label": "Dato certificado", "block": "Producto", "default_visible": False, "type": "bool"},
+    {"key": "comments_count", "label": "Comentarios", "block": "Producto", "default_visible": False, "type": "number", "align": "right"},
+    # Bloque Exhibición
+    {"key": "exhibition_stores_allowed", "label": "Tiendas permitidas", "block": "Exhibición", "default_visible": True, "type": "text", "security_field": "allowed_formats_json"},
+    {"key": "exhibition_stores_on_floor", "label": "Tiendas en piso", "block": "Exhibición", "default_visible": False, "type": "text"},
+    {"key": "status", "label": "Estatus", "block": "Exhibición", "default_visible": True, "type": "text", "security_field": "status"},
+    {"key": "days_on_floor_no_sale", "label": "Días en piso sin venta", "block": "Exhibición", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "format", "label": "Formato de tienda", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "allowed_formats_json"},
+    {"key": "city", "label": "Ciudad", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "allowed_cities_json"},
+    {"key": "replaces_product_sku", "label": "Sustituye a", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "replaces_product_id"},
+    {"key": "first_exhibition_date", "label": "Fecha primera exhibición", "block": "Exhibición", "default_visible": False, "type": "text"},
+    {"key": "trial_start_date", "label": "Inicio de prueba", "block": "Exhibición", "default_visible": False, "type": "text"},
+    {"key": "rezagado_start_date", "label": "Inicio rezagado", "block": "Exhibición", "default_visible": False, "type": "text"},
+    {"key": "baja_date", "label": "Fecha de baja", "block": "Exhibición", "default_visible": False, "type": "text"},
+    # Bloque Venta
+    {"key": "sales_6m", "label": "Venta últimos 6 meses y promedio", "block": "Venta", "default_visible": True, "type": "sales_6m", "align": "right"},
+    {"key": "avg_monthly_sales", "label": "Promedio mensual", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "units_6m_clean", "label": "Unidades limpias 6 meses", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "units_12m_clean", "label": "Unidades limpias 12 meses", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "units_per_exhibited_month", "label": "Piezas / mes exhibido", "block": "Venta", "default_visible": True, "type": "text", "align": "right"},
+    {"key": "pieces_per_month_exhibited_12m", "label": "Piezas / mes exhibido 12m", "block": "Venta", "default_visible": False, "type": "text", "align": "right"},
+    {"key": "avg_sale_discount_pct", "label": "Descuento promedio venta", "block": "Venta", "default_visible": True, "type": "percent", "align": "right"},
+    {"key": "sales_base_discount_units", "label": "Venta descuento base", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "sales_aggressive_discount_units", "label": "Venta descuento agresivo", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "b2b_units_12m", "label": "Venta proyecto 12m", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "margin_generated_12m", "label": "Margen generado 12m (sin IVA)", "block": "Venta", "default_visible": False, "type": "currency", "align": "right", "hide_for_store": True},
+    {"key": "rotation_label", "label": "Etiqueta de rotación", "block": "Venta", "default_visible": False, "type": "text"},
+    {"key": "analysis_label", "label": "Etiqueta análisis comercial", "block": "Venta", "default_visible": False, "type": "text"},
+    {"key": "analysis_short", "label": "Análisis comercial", "block": "Venta", "default_visible": True, "type": "text"},
+    {"key": "peaks_count", "label": "Picos sin clasificar", "block": "Venta", "default_visible": False, "type": "number", "align": "right"},
+    # Bloque Inventario
+    {"key": "available_today", "label": "Disponible hoy", "block": "Inventario", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "incoming_qty", "label": "Por llegar para inventario", "block": "Inventario", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "total_to_sell", "label": "Total para vender", "block": "Inventario", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "coverage_months", "label": "Cobertura (meses)", "block": "Inventario", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "cedis_qty", "label": "Existencia en CEDIS", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "stores_qty", "label": "Existencia en tiendas", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "reserved_qty", "label": "Apartado", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "rezagados_qty", "label": "En rezagados", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "reparaciones_qty", "label": "En reparaciones", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "outlet_qty", "label": "En outlet", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "overdue_90_qty", "label": "OC vencida > 90 días", "block": "Inventario", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "next_arrival_date", "label": "Próxima llegada", "block": "Inventario", "default_visible": False, "type": "text"},
+    {"key": "promo_at_arrival", "label": "Promoción en fecha de llegada", "block": "Inventario", "default_visible": False, "type": "text"},
+    # Bloque Resurtido
+    {"key": "suggested_order_qty", "label": "Sugerido", "block": "Resurtido", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "order_qty", "label": "Cantidad a pedir", "block": "Resurtido", "default_visible": True, "type": "number", "align": "right", "security_field": "manual_order_qty"},
+    {"key": "why_replenish", "label": "Por qué (resurtido)", "block": "Resurtido", "default_visible": True, "type": "text"},
+    {"key": "target_level", "label": "Nivel objetivo", "block": "Resurtido", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "order_cost", "label": "Costo del pedido (sin IVA)", "block": "Resurtido", "default_visible": False, "type": "currency", "align": "right", "hide_for_store": True},
+    {"key": "order_cbm", "label": "CBM del pedido", "block": "Resurtido", "default_visible": False, "type": "number", "align": "right"},
+    {"key": "min_order_qty", "label": "Mínimo de compra", "block": "Resurtido", "default_visible": False, "type": "number", "align": "right", "security_field": "min_order_qty"},
+    {"key": "order_multiple", "label": "Múltiplo de compra", "block": "Resurtido", "default_visible": False, "type": "number", "align": "right", "security_field": "order_multiple"},
+    {"key": "out_of_budget", "label": "Fuera de presupuesto", "block": "Resurtido", "default_visible": False, "type": "bool"},
+    # Bloque Precio
+    {"key": "current_discount_pct", "label": "Descuento vigente", "block": "Precio", "default_visible": True, "type": "percent", "align": "right"},
+    {"key": "margin_pct", "label": "Margen", "block": "Precio", "default_visible": True, "type": "percent", "align": "right", "hide_for_store": True},
+    {"key": "next_discount_pct", "label": "Nuevo descuento", "block": "Precio", "default_visible": True, "type": "percent", "align": "right", "security_field": "manual_discount_pct"},
+    {"key": "supplier_cost", "label": "Costo proveedor (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right", "security_field": "cost", "hide_for_store": True},
+    {"key": "landed_cost", "label": "Costo puesto (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right", "hide_for_store": True},
+    {"key": "list_price", "label": "Precio de lista (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right", "security_field": "list_price"},
+    {"key": "net_price", "label": "Precio neto (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right"},
+    {"key": "markup", "label": "Markup", "block": "Precio", "default_visible": False, "type": "number", "align": "right", "hide_for_store": True},
+    {"key": "suggested_discount_pct", "label": "Sugerido de descuento", "block": "Precio", "default_visible": False, "type": "percent", "align": "right"},
+    {"key": "dynamic_discount_pct", "label": "Sugerido dinámico", "block": "Precio", "default_visible": False, "type": "percent", "align": "right"},
+    {"key": "price_sensitivity", "label": "Sensibilidad al precio", "block": "Precio", "default_visible": False, "type": "text"},
+    {"key": "why_discount", "label": "Por qué (descuento)", "block": "Precio", "default_visible": False, "type": "text"},
+]
+
+
+def _overlay_live_photos(row: Dict[str, Any]) -> None:
+    """Superpone URLs vivas del índice GitHub + Cotizacipón RAM (solo lectura)."""
+    idx = get_photo_index()
+    info = idx.get_photos_for_product(
+        row.get("sku", ""),
+        photo_key=row.get("photo_key"),
+        supplier_sku=row.get("supplier_sku"),
+        product_name=row.get("name", ""),
+        auto_sync=False,
+    )
+    if info:
+        if info.get("product_photo_url"):
+            row["photo_product_url"] = info["product_photo_url"]
+        if info.get("finish_photo_url"):
+            row["photo_finish_url"] = info["finish_photo_url"]
+        if info.get("gallery"):
+            row["photo_gallery"] = info["gallery"]
+
+
+# Campos pesados exclusivos de la Ficha de producto (se omiten en la tabla /api/panel)
+PANEL_DETAIL_ONLY_KEYS = frozenset(
+    {
+        "chart_24m",
+        "how_calculated",
+        "inventory_by_location",
+        "open_orders",
+        "commercial_analysis",
+        "per_store_sales",
+        "exhibition_status_by_store_id",
+        "photo_gallery",
+        "trial_evaluation",
+        "substitute_comparison",
+        "exhibition_lines",
+        "sell_through",
+    }
+)
+
+
+def _enrich_row_for_ui(
+    row: Dict[str, Any],
+    sku_by_id: Dict[int, str],
+    *,
+    overlay_photos: bool = False,
+    slim_for_table: bool = False,
+) -> Dict[str, Any]:
+    """Asegura compatibilidad total con los alias de columnas de `panel_maestro.js`."""
+    if slim_for_table:
+        r = {k: v for k, v in row.items() if k not in PANEL_DETAIL_ONLY_KEYS}
+    else:
+        r = dict(row)
+    if overlay_photos:
+        _overlay_live_photos(r)
+
+    r["top_subcategory"] = r.get("top_subcategory_name", "")
+    r["payment_terms"] = r.get("supplier_payment_terms", "")
+    r["measures"] = r.get("dimensions", "")
+    r["units_per_exhibited_month"] = r.get("pieces_per_month_exhibited_6m")
+    r["avg_sale_discount_pct"] = r.get("avg_discount_6m")
+    r["sales_base_discount_units"] = r.get("units_6m_base_discount")
+    r["sales_aggressive_discount_units"] = r.get("units_6m_aggressive_discount")
+    r["peaks_count"] = r.get("unclassified_peaks_count", 0)
+    r["cedis_qty"] = r.get("cedis_available", 0)
+    r["stores_qty"] = r.get("store_physical_total", 0)
+    r["reserved_qty"] = r.get("reserved_total", 0)
+    r["promo_at_arrival"] = r.get("promo_cycle_at_arrival")
+    r["dynamic_discount_pct"] = r.get("dynamic_suggested_discount_pct")
+    rep_id = r.get("replaces_product_id")
+    r["replaces_product_sku"] = sku_by_id.get(rep_id) if rep_id else None
+
+    overrides: Dict[str, Any] = {}
+    if r.get("order_qty_edited"):
+        overrides["order_qty"] = {
+            "suggested": r.get("suggested_order_qty"),
+            "current": r.get("order_qty"),
+            "edited": True,
+        }
+    if r.get("discount_edited"):
+        overrides["next_discount_pct"] = {
+            "suggested": r.get("suggested_discount_pct"),
+            "current": r.get("next_discount_pct"),
+            "edited": True,
+        }
+    r["overrides"] = overrides
+    return r
+
+
+def _build_columns_for_user(conn, user: Dict[str, Any]) -> List[Dict[str, Any]]:
+    stamp = get_db_state_stamp(conn)
+    ckey = (stamp[0], stamp[1], stamp[2], user["id"], user["role"])
+    with _CACHE_LOCK:
+        cached = _COLUMNS_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+
+    is_store = user["role"] == "gerente_tienda"
+    cols_out: List[Dict[str, Any]] = []
+    for c in PANEL_COLUMNS_CATALOG:
+        if is_store and c.get("hide_for_store"):
+            continue
+        item = {
+            "key": c["key"],
+            "label": c["label"],
+            "block": c["block"],
+            "default_visible": c["default_visible"],
+            "type": c["type"],
+            "align": c.get("align", "left"),
+            "editable": False,
+            "protected": False,
+            "can_edit": False,
+        }
+        sec_field = c.get("security_field")
+        if sec_field:
+            access = get_field_access_for_user(conn, user, sec_field)
+            item["editable"] = bool(access["editable"] and not access["requires_password"])
+            item["protected"] = bool(access["level"] == "protegida")
+            item["can_edit"] = bool(access["editable"])
+        cols_out.append(item)
+
+    with _CACHE_LOCK:
+        _COLUMNS_CACHE[ckey] = cols_out
+    return cols_out
+
+
+def _compute_top_bar(rows: List[Dict[str, Any]], budgets_by_cat: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    budget_total = round(sum(max(0.0, float(b.get("gross_cap") or 0.0)) for b in budgets_by_cat.values()), 2)
+    budget_used = round(sum(float(b.get("used_cost") or 0.0) for b in budgets_by_cat.values()), 2)
+    budget_available = round(sum(float(b.get("available") or 0.0) for b in budgets_by_cat.values()), 2)
+    total_order_cost = round(sum(float(r.get("order_cost") or 0.0) for r in rows), 2)
+    total_order_units = int(round(sum(float(r.get("order_qty") or 0.0) for r in rows)))
+    total_cbm = round(sum(float(r.get("order_cbm") or 0.0) for r in rows), 2)
+    oob_rows = [r for r in rows if r.get("out_of_budget")]
+    oob_cost = round(sum(float(r.get("order_cost") or 0.0) for r in oob_rows), 2)
+
+    sem_counts = {"rojo": 0, "ámbar": 0, "verde": 0, "gris": 0}
+    for r in rows:
+        col = (r.get("semaphore") or {}).get("color", "gris")
+        sem_counts[col] = sem_counts.get(col, 0) + 1
+
+    budget_pct = round((budget_used / budget_total * 100.0), 1) if budget_total > 0 else 0.0
+    return {
+        "budget_total": budget_total,
+        "budget_used": budget_used,
+        "budget_remaining": round(budget_available - total_order_cost, 2),
+        "budget_pct": budget_pct,
+        "total_order_cost": total_order_cost,
+        "total_order_units": total_order_units,
+        "total_cbm": total_cbm,
+        "out_of_budget_top_cost": oob_cost,
+        "out_of_budget_top_count": len(oob_rows),
+        "red_count": sem_counts["rojo"],
+        "amber_count": sem_counts["ámbar"],
+        "green_count": sem_counts["verde"],
+        "gray_count": sem_counts["gris"],
+    }
+
+
+def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: Dict[str, Any]) -> List[Dict[str, Any]]:
+    tab = (args.get("tab") or "panel_maestro").strip().lower()
+    search = (args.get("search") or "").strip().lower()
+    only_red = str(args.get("only_red") or "").strip().lower() in ("1", "true", "si")
+    status_f = (args.get("status") or "").strip()
+    cat_f = (args.get("category") or "").strip()
+    subcat_f = (args.get("subcategory") or "").strip()
+    sup_f = (args.get("supplier") or "").strip()
+    fmt_f = (args.get("format") or "").strip()
+    city_f = (args.get("city") or "").strip()
+    sem_f = (args.get("semaphore") or "").strip().lower()
+    is_top_f = (args.get("is_top") or "").strip().lower()
+    alert_f = (args.get("alert") or "").strip().lower()
+    store_f = (args.get("store_id") or "").strip()
+
+    extra_filters: Dict[str, Any] = {}
+    raw_filters = args.get("filters")
+    if raw_filters:
+        try:
+            extra_filters = json.loads(raw_filters) if isinstance(raw_filters, str) else dict(raw_filters)
+        except Exception:
+            extra_filters = {}
+
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        st = r.get("status") or ""
+        if tab == "candidatos":
+            if st not in ("Candidato", "Prueba", "Sin definir"):
+                continue
+        elif tab == "rezagados":
+            if st not in ("Rezagado", "Outlet"):
+                continue
+        elif tab == "bajas":
+            if st != "Baja":
+                continue
+        else:
+            # Panel maestro principal: todos excepto Baja (salvo que filtren explícitamente Baja)
+            if not status_f and st == "Baja":
+                continue
+
+        if only_red and (r.get("semaphore") or {}).get("color") != "rojo":
+            continue
+        if sem_f:
+            norm_sem = {"red": "rojo", "amber": "ámbar", "ambar": "ámbar", "green": "verde", "gray": "gris"}.get(sem_f, sem_f)
+            if (r.get("semaphore") or {}).get("color") != norm_sem:
+                continue
+        if status_f and st.lower() != status_f.lower():
+            continue
+        if cat_f and (r.get("category") or "").lower() != cat_f.lower():
+            continue
+        if subcat_f and (r.get("subcategory") or "").lower() != subcat_f.lower():
+            continue
+        if sup_f and sup_f.lower() not in (r.get("supplier_name") or "").lower():
+            continue
+        if fmt_f and fmt_f.lower() not in (r.get("format") or "").lower():
+            continue
+        if city_f and city_f.lower() not in (r.get("city") or "").lower():
+            continue
+        if is_top_f in ("1", "true", "si") and not r.get("is_top"):
+            continue
+        if is_top_f in ("0", "false", "no") and r.get("is_top"):
+            continue
+        if alert_f:
+            names = [str(a).lower() for a in (r.get("alert_names") or [])]
+            if not any(alert_f in n for n in names):
+                continue
+        if store_f and store_f.isdigit():
+            sid = int(store_f)
+            if user["role"] == "gerente_tienda" and user.get("store_id") and sid != int(user["store_id"]):
+                continue
+            st_map = r.get("exhibition_status_by_store_id") or {
+                v.get("store_id"): v for v in (r.get("exhibition_status_by_store") or {}).values() if isinstance(v, dict)
+            }
+            st_entry = st_map.get(sid) or st_map.get(str(sid))
+            if not st_entry or (not st_entry.get("allowed") and st_entry.get("state") != "En piso"):
+                continue
+
+        if search:
+            hay = " ".join(
+                str(r.get(k) or "")
+                for k in ("sku", "name", "model", "category", "subcategory", "supplier_name", "status", "set_code")
+            ).lower()
+            if search not in hay:
+                continue
+
+        if extra_filters:
+            matched = True
+            for col_k, needle in extra_filters.items():
+                if needle is None or str(needle).strip() == "":
+                    continue
+                val = r.get(col_k)
+                if str(needle).strip().lower() not in str(val or "").lower():
+                    matched = False
+                    break
+            if not matched:
+                continue
+
+        out.append(r)
+
+    # Orden: Top en rojo primero por defecto (PM Sec. 8)
+    sort_by = (args.get("sort_by") or "").strip()
+    sort_dir = (args.get("sort_dir") or "asc").strip().lower()
+    if sort_by:
+        rev = sort_dir == "desc"
+
+        def _sort_key(item: Dict[str, Any]):
+            val = item.get(sort_by)
+            if isinstance(val, dict):
+                val = val.get("label") or val.get("color") or ""
+            if val is None:
+                return (1, 0, "")
+            if isinstance(val, (int, float)):
+                return (0, float(val), "")
+            return (0, 0.0, str(val).lower())
+
+        out.sort(key=_sort_key, reverse=rev)
+    else:
+        sem_rank = {"rojo": 0, "ámbar": 1, "gris": 2, "verde": 3}
+        out.sort(
+            key=lambda x: (
+                0 if (x.get("is_top") and (x.get("semaphore") or {}).get("color") == "rojo") else 1,
+                sem_rank.get((x.get("semaphore") or {}).get("color", "gris"), 9),
+                0 if x.get("is_top") else 1,
+                str(x.get("name") or "").lower(),
+            )
+        )
+    return out
+
+
+def _build_groups(rows: List[Dict[str, Any]], group_by: str) -> List[Dict[str, Any]]:
+    if not group_by:
+        return []
+    key_map = {
+        "supplier": "supplier_name",
+        "category": "category",
+        "model": "model",
+        "set": "set_code",
+    }
+    field = key_map.get(group_by, group_by)
+    buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        gval = str(r.get(field) or "Sin asignar")
+        buckets[gval].append(r)
+
+    groups: List[Dict[str, Any]] = []
+    for gkey, items in sorted(buckets.items(), key=lambda kv: kv[0].lower()):
+        groups.append(
+            {
+                "key": gkey,
+                "label": gkey,
+                "count": len(items),
+                "row_ids": [i["id"] for i in items],
+                "subtotals": {
+                    "available_today": round(sum(float(i.get("available_today") or 0) for i in items), 1),
+                    "incoming_qty": round(sum(float(i.get("incoming_qty") or 0) for i in items), 1),
+                    "total_to_sell": round(sum(float(i.get("total_to_sell") or 0) for i in items), 1),
+                    "order_qty": int(round(sum(float(i.get("order_qty") or 0) for i in items))),
+                    "order_cbm": round(sum(float(i.get("order_cbm") or 0) for i in items), 2),
+                    "order_cost": round(sum(float(i.get("order_cost") or 0) for i in items), 2),
+                },
+            }
+        )
+    return groups
+
+
+# ---------------------------------------------------------------------------
+# 1. Inicio ("¿qué tengo que hacer hoy?")
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/inicio", methods=["GET"])
+@auth_required("inicio")
+def get_inicio():
+    conn = get_db()
+    user = g.current_user
+    role = user["role"]
+
+    def _build():
+        pipe = get_cached_pipeline(conn)
+        rows = pipe["panel_rows"]
+        kpis = dict(pipe["summary_kpis"])
+        overdue_orders = pipe["overdue_orders"]
+        budgets = pipe["budgets"]["categories"]
+        exh = pipe["exhibition"]
+        disc = pipe["discounts"]
+
+        # Métricas complementarias para los 4 indicadores de salud de Inicio
+        total_top = sum(1 for r in rows if r["is_top"])
+        top_avail = sum(1 for r in rows if r["is_top"] and float(r.get("available_today") or 0) > 0)
+        kpis["top_availability_pct"] = round((top_avail / total_top * 100.0), 1) if total_top else 100.0
+        total_monthly_cogs = sum(
+            float(r.get("avg_monthly_sales") or 0) * float(r.get("landed_cost") or 0) for r in rows
+        )
+        kpis["inventory_days"] = (
+            int(round((kpis["total_inventory_cost"] / (total_monthly_cogs / 30.0))))
+            if total_monthly_cogs > 0
+            else 0
+        )
+
+        # Conteos para las 10 tarjetas por rol (Manual Sec. 3 y PM Sec. 7.1)
+        top_stockout = sum(1 for r in rows if r["is_top"] and (r["available_today"] <= 0 or (r["semaphore"]["color"] == "rojo")))
+        over_90 = sum(1 for o in overdue_orders if o["over_90_days"])
+        pending_proposals = int(
+            conn.execute("SELECT COUNT(*) FROM order_proposals WHERE status = 'enviado'").fetchone()[0]
+        )
+        oob_top_count = sum(1 for r in rows if r.get("out_of_budget"))
+        overstock_count = sum(1 for r in rows if (r.get("indicators") or {}).get("exceso", {}).get("color") == "rojo")
+        trial_due = sum(
+            1 for r in rows if r["status"] == "Prueba" and (r.get("trial_evaluation") or {}).get("ready_for_decision")
+        )
+        rezagado_cand = sum(1 for r in rows if r.get("days_on_floor_no_sale", 0) >= 100 and r["status"] not in ("Rezagado", "Outlet", "Baja"))
+        rezagados_clock = len(disc.get("rezagado_clock") or [])
+        dynamic_adj = len(disc.get("dynamic_adjustments") or [])
+        unclassified_peaks = int(kpis.get("unclassified_peaks_count") or 0)
+        pending_exchanges = int(
+            conn.execute("SELECT COUNT(*) FROM exchange_requests WHERE status = 'enviada'").fetchone()[0]
+        )
+        uncertified_prods = sum(1 for r in rows if not r.get("certified"))
+        red_budgets = sum(1 for b in budgets.values() if (b.get("semaphore") or {}).get("color") == "rojo")
+        upcoming_15d = len(pipe.get("upcoming_arrivals_15d") or [])
+
+        def _card(cid, title, count, sev, detail, target_view, filter_params):
+            sev_labels = {"rojo": "Requiere acción hoy", "ámbar": "Atender esta semana", "verde": "Al día", "gris": "Sin certificar"}
+            return {
+                "id": cid,
+                "title": title,
+                "count": count,
+                "severity": sev if count > 0 else "verde",
+                "severity_label": sev_labels.get(sev if count > 0 else "verde", "Al día"),
+                "detail": detail,
+                "target_view": target_view,
+                "filter_params": filter_params,
+            }
+
+        all_cards = [
+            _card("top_quiebre", "Top en riesgo de quiebre", top_stockout, "rojo", "Productos Top sin existencia o con cobertura crítica", "panel_maestro", {"is_top": 1, "only_red": 1}),
+            _card("ordenes_vencidas", "Órdenes vencidas más de 90 días", over_90, "rojo", "Excluidas de Por llegar; cancelar o exigir fecha", "panel_maestro", {"only_red": 1, "alert": "vencida"}),
+            _card("pedidos_aprobar", "Pedidos por aprobar", pending_proposals, "rojo" if pending_proposals else "verde", "Propuestas enviadas por Compras pendientes de Dirección", "presupuesto", {"tab": "aprobacion"}),
+            _card("fuera_presupuesto", "Top fuera de presupuesto", oob_top_count, "rojo", "Excepciones Top que exceden el tope de su categoría", "presupuesto", {"tab": "resumen"}),
+            _card("categorias_excedidas", "Categorías con presupuesto excedido", red_budgets, "rojo", "Revisar lista de liberación para liberar capital", "presupuesto", {"tab": "liberacion"}),
+            _card("picos_clasificar", "Picos de venta por clasificar", unclassified_peaks, "ámbar", "Clasificar como Proyecto, Promoción, Tendencia o Atípico", "analisis", {"report": "picos_proyectos"}),
+            _card("ajustes_dinamicos", "Ajustes dinámicos sugeridos", dynamic_adj, "ámbar", "Productos con desviación semanal en la promoción en curso", "promociones", {"tab": "ajustes"}),
+            _card("reloj_rezagados", "Rezagados y candidatos (>100 días)", rezagado_cand + rezagados_clock, "ámbar", "Reloj de rezagados y piso sin venta", "promociones", {"tab": "rezagados"}),
+            _card("intercambios_pendientes", "Solicitudes de intercambio", pending_exchanges, "ámbar", "Intercambios de exhibición enviados por tiendas", "tiendas", {"tab": "intercambios"}),
+            _card("pruebas_evaluar", "Productos en prueba por evaluar", trial_due, "ámbar", "Cumplieron 60 días de prueba en piso", "panel_maestro", {"tab": "candidatos", "status": "Prueba"}),
+            _card("sobrestock", "Exceso de inventario (>240 días)", overstock_count, "ámbar", "Productos con sobrestock severo o sin venta en 12 meses", "panel_maestro", {"only_red": 1}),
+            _card("llegadas_15d", "Llegadas próximas (15 días)", upcoming_15d, "verde", "Mercancía programada para arribo en las próximas 2 semanas", "promociones", {"tab": "calendario"}),
+            _card("sin_certificar", "Datos pendientes / Sin certificar", uncertified_prods, "gris", "Productos con CBM, costo o días de producción sin certificar", "configuracion", {"tab": "pendientes"}),
+        ]
+
+        role_card_ids = {
+            "direccion": ["pedidos_aprobar", "fuera_presupuesto", "categorias_excedidas", "top_quiebre", "ordenes_vencidas", "sobrestock", "pruebas_evaluar", "picos_clasificar", "sin_certificar", "llegadas_15d"],
+            "compras": ["top_quiebre", "ordenes_vencidas", "fuera_presupuesto", "categorias_excedidas", "llegadas_15d", "sin_certificar", "sobrestock", "pedidos_aprobar", "pruebas_evaluar", "picos_clasificar"],
+            "gerente_comercial": ["top_quiebre", "picos_clasificar", "ajustes_dinamicos", "reloj_rezagados", "intercambios_pendientes", "pruebas_evaluar", "sobrestock", "categorias_excedidas", "sin_certificar", "llegadas_15d"],
+            "almacen": ["llegadas_15d", "ordenes_vencidas", "intercambios_pendientes", "top_quiebre", "sobrestock", "sin_certificar"],
+            "administrador": ["sin_certificar", "ordenes_vencidas", "pedidos_aprobar", "picos_clasificar", "top_quiebre"],
+        }
+
+        store_home = None
+        if role == "gerente_tienda":
+            sid = user.get("store_id")
+            store_obj = next((s for s in exh.get("stores", []) if s["id"] == sid), None)
+            sug_in = exh.get("suggested_in_by_store", {}).get(sid, [])
+            sug_out = exh.get("suggested_out_by_store", {}).get(sid, [])
+            top_miss = exh.get("top_missing_by_store", {}).get(sid, [])
+            on_floor_rows = []
+            without_backup = []
+            for r in rows:
+                st_entry = (r.get("exhibition_status_by_store_id") or {}).get(sid)
+                if st_entry and st_entry.get("state") == "En piso":
+                    on_floor_rows.append(r)
+                    backup = float(r.get("cedis_available") or 0) + float(st_entry.get("warehouse_qty") or 0)
+                    if backup <= 0:
+                        without_backup.append({"id": r["id"], "sku": r["sku"], "name": r["name"], "detail": "Sin respaldo en bodega ni CEDIS"})
+            recent_disc = conn.execute(
+                """
+                SELECT dbl.product_id, p.sku, p.name, dbl.new_discount_pct, db.start_date
+                FROM discount_batch_lines dbl
+                JOIN discount_batches db ON db.id = dbl.batch_id
+                JOIN products p ON p.id = dbl.product_id
+                WHERE db.status IN ('programado', 'vigente')
+                ORDER BY db.id DESC LIMIT 8
+                """
+            ).fetchall()
+            store_home = {
+                "store_id": sid,
+                "store_name": store_obj["name"] if store_obj else user.get("store_name"),
+                "on_floor_count": len(on_floor_rows),
+                "entering_this_week": sug_in[:6],
+                "leaving_this_week": sug_out[:6],
+                "without_backup": without_backup[:8],
+                "recent_price_changes": [
+                    {"id": x["product_id"], "sku": x["sku"], "name": x["name"], "new_discount_pct": x["new_discount_pct"], "detail": f"Vigencia desde {x['start_date']}"}
+                    for x in recent_disc
+                ],
+            }
+            cards = [
+                _card("top_faltantes_tienda", "Top que faltan en piso", len(top_miss), "rojo", "Productos Top permitidos para tu tienda sin exhibición", "tiendas", {"tab": "sugeridos"}),
+                _card("sin_respaldo_tienda", "En piso sin respaldo en bodega/CEDIS", len(without_backup), "rojo", "Evita vender la última pieza sin aviso", "tiendas", {"tab": "mi_piso"}),
+                _card("sugeridos_intercambio", "Sugeridos Sale / Entra esta semana", len(sug_in) + len(sug_out), "ámbar", "Propuestas para renovar tu piso", "tiendas", {"tab": "sugeridos"}),
+                _card("intercambios_tienda", "Solicitudes de intercambio", pending_exchanges, "ámbar", "Seguimiento de traslados de exhibición", "tiendas", {"tab": "intercambios"}),
+            ]
+        else:
+            wanted = role_card_ids.get(role, [c["id"] for c in all_cards[:10]])
+            by_id = {c["id"]: c for c in all_cards}
+            cards = [by_id[cid] for cid in wanted if cid in by_id]
+
+        return {
+            "role": role,
+            "as_of_date": pipe["as_of"],
+            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
+            "kpis": kpis,
+            "overdue_orders": [] if role == "gerente_tienda" else overdue_orders,
+            "cards": cards,
+            "store_home": store_home,
+        }
+
+    return cached_json_ok("inicio", _build, user, conn=conn)
+
+
+# ---------------------------------------------------------------------------
+# 2. Panel Maestro principal (GET /api/panel)
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/panel", methods=["GET"])
+@auth_required("panel_maestro")
+def get_panel():
+    conn = get_db()
+    user = g.current_user
+    qs_key = "&".join(f"{k}={v}" for k, v in sorted(request.args.items()))
+    can_undo = len(_UNDO_STACK.get(user["id"], [])) > 0
+    photo_st = get_photo_index().get_status()
+    photo_stamp = (photo_st.get("last_sync_at"), photo_st.get("local_last_scan_at"))
+
+    def _build():
+        cached_rows, sku_by_id, budgets = get_cached_panel_rows(conn)
+        filtered_raw = _filter_panel_rows(cached_rows, request.args, user)
+
+        group_by = (request.args.get("group_by") or "").strip()
+        groups = _build_groups(filtered_raw, group_by)
+        top_bar = _compute_top_bar(cached_rows, budgets)
+
+        total_count = len(filtered_raw)
+        page_arg = request.args.get("page", "").strip()
+        page_size_arg = (request.args.get("page_size") or request.args.get("limit") or "").strip()
+        page_num = int(page_arg) if page_arg.isdigit() and int(page_arg) > 0 else 1
+        page_size = int(page_size_arg) if page_size_arg.isdigit() and int(page_size_arg) > 0 else 0
+
+        if page_size > 0:
+            start_idx = (page_num - 1) * page_size
+            slice_raw = filtered_raw[start_idx : start_idx + page_size]
+            has_more = (start_idx + page_size) < total_count
+        else:
+            slice_raw = filtered_raw
+            has_more = False
+
+        # Enriquecer y compactar (sin blobs de Ficha) solo las filas devueltas
+        overlay_now = len(slice_raw) <= 300
+        paged_rows = [
+            _enrich_row_for_ui(r, sku_by_id, overlay_photos=overlay_now, slim_for_table=True)
+            for r in slice_raw
+        ]
+
+        totals = {
+            "count": total_count,
+            "available_today": round(sum(float(r.get("available_today") or 0) for r in filtered_raw), 1),
+            "incoming_qty": round(sum(float(r.get("incoming_qty") or 0) for r in filtered_raw), 1),
+            "total_to_sell": round(sum(float(r.get("total_to_sell") or 0) for r in filtered_raw), 1),
+            "order_qty": int(round(sum(float(r.get("order_qty") or 0) for r in filtered_raw))),
+            "order_cbm": round(sum(float(r.get("order_cbm") or 0) for r in filtered_raw), 2),
+            "order_cost": round(sum(float(r.get("order_cost") or 0) for r in filtered_raw), 2),
+        }
+
+        stores_rows = conn.execute("SELECT id, code, name, format, city FROM stores WHERE active = 1 ORDER BY id").fetchall()
+        stores_list = [dict(s) for s in stores_rows]
+        if user["role"] == "gerente_tienda" and user.get("store_id"):
+            stores_list = [s for s in stores_list if s["id"] == int(user["store_id"])]
+
+        filter_options = {
+            "categories": sorted({r["category"] for r in cached_rows if r.get("category")}),
+            "subcategories": sorted({r["subcategory"] for r in cached_rows if r.get("subcategory")}),
+            "suppliers": sorted({r["supplier_name"] for r in cached_rows if r.get("supplier_name")}),
+            "statuses": sorted({r["status"] for r in cached_rows if r.get("status")}),
+            "formats": ["Creata", "Living", "Casa"],
+            "cities": ["Cancún", "Playa del Carmen"],
+            "stores": stores_list,
+        }
+
+        return {
+            "tab": request.args.get("tab", "panel_maestro"),
+            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
+            "top_bar": top_bar,
+            "columns": _build_columns_for_user(conn, user),
+            "rows": paged_rows,
+            "total_count": total_count,
+            "returned_count": len(paged_rows),
+            "page": page_num,
+            "page_size": page_size or total_count,
+            "has_more": has_more,
+            "groups": groups,
+            "totals": totals,
+            "filter_options": filter_options,
+            "can_undo": can_undo,
+        }
+
+    return cached_json_ok(
+        f"panel:{qs_key}",
+        _build,
+        user,
+        conn=conn,
+        extra_stamp=(can_undo, photo_stamp),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Ficha completa del producto (GET /api/products/<id>) — lectura puntual O(1)
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/products/<int:product_id>", methods=["GET"])
+@auth_required("panel_maestro")
+def get_product_detail(product_id: int):
+    conn = get_db()
+    user = g.current_user
+
+    # Hidratación puntual de UN solo producto vía engines.pipeline.get_product_detail (<10 ms)
+    raw_prod = engine_get_product_detail(conn, product_id)
+    if raw_prod is None:
+        return json_ok({"error": "Producto no encontrado.", "code": "not_found"}, user, status=404)
+
+    sku_by_id: Dict[int, str] = {}
+    rep_id = raw_prod.get("replaces_product_id")
+    if rep_id:
+        rep_row = conn.execute("SELECT sku FROM products WHERE id = ?", (int(rep_id),)).fetchone()
+        if rep_row:
+            sku_by_id[int(rep_id)] = rep_row["sku"]
+
+    prod = _enrich_row_for_ui(raw_prod, sku_by_id, overlay_photos=True, slim_for_table=False)
+
+    prev_row = conn.execute(
+        "SELECT MAX(product_id) FROM panel_cache WHERE product_id < ?", (product_id,)
+    ).fetchone()
+    next_row = conn.execute(
+        "SELECT MIN(product_id) FROM panel_cache WHERE product_id > ?", (product_id,)
+    ).fetchone()
+    prev_id = int(prev_row[0]) if prev_row and prev_row[0] is not None else None
+    next_id = int(next_row[0]) if next_row and next_row[0] is not None else None
+
+    # Historial en bitácora del producto
+    hist_rows = conn.execute(
+        """
+        SELECT id, created_at, username, user_role, on_behalf_of, field_name, old_value, new_value, reason
+        FROM audit_log
+        WHERE product_id = ?
+        ORDER BY id DESC LIMIT 80
+        """,
+        (product_id,),
+    ).fetchall()
+    history = [
+        {
+            "id": h["id"],
+            "created_at": h["created_at"],
+            "username": h["username"],
+            "role": h["user_role"],
+            "on_behalf_of": h["on_behalf_of"],
+            "field": h["field_name"],
+            "old_value": h["old_value"],
+            "new_value": h["new_value"],
+            "reason": h["reason"],
+        }
+        for h in hist_rows
+    ]
+
+    # Comentarios y tareas
+    comm_rows = conn.execute(
+        """
+        SELECT id, entry_type, text, author_name, assignee_name, due_date, status, created_at
+        FROM comments_tasks
+        WHERE product_id = ?
+        ORDER BY id DESC LIMIT 60
+        """,
+        (product_id,),
+    ).fetchall()
+    comments = [
+        {
+            "id": c["id"],
+            "created_at": c["created_at"],
+            "username": c["author_name"],
+            "body": c["text"],
+            "comment_type": c["entry_type"],
+            "is_task": c["entry_type"] == "tarea",
+            "assigned_to": c["assignee_name"],
+            "due_date": c["due_date"],
+            "resolved": c["status"] == "cerrada",
+            "status": c["status"],
+        }
+        for c in comm_rows
+    ]
+
+    # Desempeño por tienda (combinando exhibition_status_by_store_id/by_store + per_store_sales)
+    st_perf: List[Dict[str, Any]] = []
+    st_map = prod.get("exhibition_status_by_store_id") or {
+        v.get("store_id"): v
+        for v in (prod.get("exhibition_status_by_store") or {}).values()
+        if isinstance(v, dict) and v.get("store_id") is not None
+    }
+    sales_by_st = prod.get("per_store_sales") or {}
+    sell_through = prod.get("sell_through") or {}
+    for sid_key, st_info in st_map.items():
+        sid = int(sid_key)
+        if user["role"] == "gerente_tienda" and user.get("store_id") and sid != int(user["store_id"]):
+            continue
+        s_sales = sales_by_st.get(sid) or sales_by_st.get(str(sid)) or {}
+        st_perf.append(
+            {
+                "store_id": sid,
+                "store_code": st_info.get("store_code"),
+                "store_name": st_info.get("store_name"),
+                "exhibition_state": st_info.get("state"),
+                "allowed": st_info.get("allowed"),
+                "floor_qty": st_info.get("floor_qty", 0),
+                "warehouse_qty": st_info.get("warehouse_qty", 0),
+                "units_6m": s_sales.get("units_6m", 0),
+                "avg_monthly": s_sales.get("avg_monthly", 0),
+                "days_on_floor": st_info.get("days_on_floor_no_sale", 0),
+                "days_no_sale": st_info.get("days_on_floor_no_sale", 0),
+                "sell_through_30d": sell_through.get("d30_pct"),
+                "sell_through_60d": sell_through.get("d60_pct"),
+                "sell_through_90d": sell_through.get("d90_pct"),
+            }
+        )
+
+    return json_ok(
+        {
+            "product": prod,
+            "how_calculated": prod.get("how_calculated") or {},
+            "chart_24m": prod.get("chart_24m") or [],
+            "inventory_by_location": prod.get("inventory_by_location") or [],
+            "open_orders": prod.get("open_orders") or [],
+            "store_performance": st_perf,
+            "sell_through": sell_through,
+            "substitute_comparison": prod.get("substitute_comparison"),
+            "commercial_analysis": prod.get("commercial_analysis") or {},
+            "history": history,
+            "comments": comments,
+            "prev_id": prev_id,
+            "next_id": next_id,
+        },
+        user,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Edición de celdas (normal, protegida, en bloque, regresar al sugerido) y Deshacer
+# ---------------------------------------------------------------------------
+
+def _coerce_edit_value(db_col: str, value: Any, revert_to_suggested: bool) -> Any:
+    if revert_to_suggested:
+        if db_col in ("manual_order_qty", "manual_discount_pct", "is_top_manual"):
+            return None
+    if db_col in ("manual_order_qty", "manual_discount_pct", "cost", "list_price", "cbm"):
+        if value is None or str(value).strip() == "":
+            return None if db_col.startswith("manual_") else 0.0
+        val = float(value)
+        if val < 0:
+            raise ValidationSecurityError(f"El valor de '{db_col}' no puede ser negativo.")
+        return val
+    if db_col in ("min_order_qty", "order_multiple", "production_days", "simplified_min_qty", "simplified_max_qty", "set_qty_per_set"):
+        if value is None or str(value).strip() == "":
+            return None if db_col in ("production_days", "simplified_min_qty", "simplified_max_qty") else 1
+        val = int(round(float(value)))
+        if val < 0:
+            raise ValidationSecurityError(f"El valor de '{db_col}' no puede ser negativo.")
+        return val
+    if db_col == "status":
+        sval = str(value or "").strip()
+        if sval not in VALID_STATUSES:
+            raise ValidationSecurityError(f"Estatus no válido: {sval}")
+        return sval
+    if db_col in ("allowed_formats_json", "allowed_cities_json", "characteristics_json"):
+        if isinstance(value, list):
+            items = [str(x).strip() for x in value if str(x).strip()]
+        else:
+            items = [x.strip() for x in str(value or "").split(",") if x.strip()]
+        return json.dumps(items, ensure_ascii=False)
+    if db_col == "is_top_manual":
+        if value is None or str(value).strip() in ("", "auto", "automatico"):
+            return None
+        sval = str(value).strip().lower()
+        return 1 if sval in ("1", "true", "si", "sí", "yes") else 0
+    if db_col == "replaces_product_id":
+        if value is None or str(value).strip() == "":
+            return None
+        return int(value)
+    return str(value).strip() if value is not None else None
+
+
+@panel_bp.route("/api/panel/edit", methods=["POST"])
+@auth_required("panel_maestro")
+def edit_panel_cells():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    raw_edits = data.get("edits")
+    if raw_edits is None and data.get("product_id") and data.get("field"):
+        raw_edits = [
+            {
+                "product_id": data.get("product_id"),
+                "field": data.get("field"),
+                "value": data.get("value"),
+                "revert_to_suggested": bool(data.get("revert_to_suggested")),
+            }
+        ]
+    if not isinstance(raw_edits, list) or not raw_edits:
+        raise ValidationSecurityError("No se recibieron cambios para guardar.")
+
+    password = data.get("password")
+    reason = data.get("reason") or ""
+
+    # 1. Validar permisos de TODOS los campos antes de escribir nada (atomicidad + RBAC estricto)
+    any_protected = False
+    on_behalf_of: Optional[str] = None
+    cleaned_reason = reason.strip()
+    validated_plan: List[Dict[str, Any]] = []
+
+    for ed in raw_edits:
+        pid = ed.get("product_id")
+        ui_field = (ed.get("field") or "").strip()
+        revert = bool(ed.get("revert_to_suggested"))
+        if not pid or not ui_field:
+            raise ValidationSecurityError("Cada edición requiere product_id y field.")
+        mapping = EDIT_FIELD_MAP.get(ui_field)
+        if not mapping:
+            raise PermissionDeniedError(f"El campo '{ui_field}' no es editable desde el panel.")
+        sec_field, db_col = mapping
+        auth_info = authorize_field_edit(
+            conn,
+            user,
+            sec_field,
+            password=password,
+            reason=reason,
+        )
+        if auth_info["level"] == "protegida":
+            any_protected = True
+            cleaned_reason = auth_info["reason"]
+        if auth_info.get("on_behalf_of"):
+            on_behalf_of = auth_info["on_behalf_of"]
+
+        prod = conn.execute("SELECT * FROM products WHERE id = ?", (int(pid),)).fetchone()
+        if not prod:
+            raise ValidationSecurityError(f"Producto #{pid} no encontrado.")
+
+        new_val = _coerce_edit_value(db_col, ed.get("value"), revert)
+        old_val = prod[db_col]
+        validated_plan.append(
+            {
+                "product_id": int(pid),
+                "ui_field": ui_field,
+                "sec_field": sec_field,
+                "db_col": db_col,
+                "old_val": old_val,
+                "new_val": new_val,
+                "revert": revert,
+            }
+        )
+
+    # 2. Aplicar actualizaciones y registrar 1 renglón por producto en `audit_log`
+    now = now_iso()
+    today = today_iso()
+    audit_entries: List[Dict[str, Any]] = []
+    undo_items: List[Dict[str, Any]] = []
+    updated_ids: List[int] = []
+
+    for step in validated_plan:
+        pid = step["product_id"]
+        db_col = step["db_col"]
+        new_val = step["new_val"]
+
+        if db_col == "manual_order_qty":
+            if new_val is None:
+                conn.execute(
+                    "UPDATE products SET manual_order_qty = NULL, manual_order_qty_by = NULL, manual_order_qty_at = NULL, manual_order_reason = NULL WHERE id = ?",
+                    (pid,),
+                )
+            else:
+                conn.execute(
+                    "UPDATE products SET manual_order_qty = ?, manual_order_qty_by = ?, manual_order_qty_at = ?, manual_order_reason = ? WHERE id = ?",
+                    (new_val, user["username"], now, cleaned_reason, pid),
+                )
+        elif db_col == "manual_discount_pct":
+            if new_val is None:
+                conn.execute(
+                    "UPDATE products SET manual_discount_pct = NULL, manual_discount_by = NULL, manual_discount_at = NULL, manual_discount_reason = NULL WHERE id = ?",
+                    (pid,),
+                )
+            else:
+                conn.execute(
+                    "UPDATE products SET manual_discount_pct = ?, manual_discount_by = ?, manual_discount_at = ?, manual_discount_reason = ? WHERE id = ?",
+                    (new_val, user["username"], now, cleaned_reason, pid),
+                )
+        elif db_col == "status":
+            extra_sql = ""
+            extra_params: List[Any] = []
+            if new_val == "Prueba":
+                extra_sql = ", trial_start_date = COALESCE(trial_start_date, ?)"
+                extra_params.append(today)
+            elif new_val == "Rezagado":
+                extra_sql = ", rezagado_start_date = COALESCE(rezagado_start_date, ?)"
+                extra_params.append(today)
+            elif new_val == "Baja":
+                extra_sql = ", baja_date = COALESCE(baja_date, ?), baja_closing_note = ?"
+                extra_params.extend([today, cleaned_reason])
+            conn.execute(
+                f"UPDATE products SET status = ?{extra_sql} WHERE id = ?",
+                [new_val] + extra_params + [pid],
+            )
+        else:
+            conn.execute(f"UPDATE products SET {db_col} = ? WHERE id = ?", (new_val, pid))
+
+        updated_ids.append(pid)
+        audit_entries.append(
+            {
+                "entity_type": "product",
+                "entity_id": pid,
+                "product_id": pid,
+                "field_name": step["sec_field"],
+                "old_value": step["old_val"],
+                "new_value": new_val,
+            }
+        )
+        undo_items.append({"product_id": pid, "db_col": db_col, "sec_field": step["sec_field"], "prev_val": step["old_val"]})
+
+    _, audit_ids = record_bulk_audit(
+        conn,
+        user=user,
+        entries=audit_entries,
+        reason=cleaned_reason or ("Regresar al sugerido" if any(s["revert"] for s in validated_plan) else "Edición en Panel Maestro"),
+        on_behalf_of=on_behalf_of,
+    )
+    conn.commit()
+
+    # Solo apilar en undo si no fueron celdas protegidas
+    undo_token = None
+    if not any_protected:
+        undo_token = str(uuid.uuid4())
+        stack = _UNDO_STACK[user["id"]]
+        stack.append({"token": undo_token, "items": undo_items})
+        if len(stack) > 25:
+            del stack[:-25]
+
+    updated_set = set(updated_ids)
+    recompute_products_incremental(
+        conn,
+        updated_set,
+        schedule_full_bg=not current_app.config.get("TESTING", False),
+    )
+    invalidate_caches()
+    cached_rows, sku_by_id, budgets = get_cached_panel_rows(conn)
+    updated_rows = [
+        _enrich_row_for_ui(r, sku_by_id, overlay_photos=True, slim_for_table=True)
+        for r in cached_rows
+        if r["id"] in updated_set
+    ]
+    top_bar = _compute_top_bar(cached_rows, budgets)
+
+    return json_ok(
+        {
+            "ok": True,
+            "updated_ids": sorted(updated_set),
+            "rows": updated_rows,
+            "top_bar": top_bar,
+            "undo_token": undo_token,
+            "audit_ids": audit_ids,
+            "can_undo": len(_UNDO_STACK.get(user["id"], [])) > 0,
+        },
+        user,
+    )
+
+
+@panel_bp.route("/api/panel/undo", methods=["POST"])
+@auth_required("panel_maestro")
+def undo_panel_edit():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    req_token = data.get("undo_token")
+
+    stack = _UNDO_STACK.get(user["id"], [])
+    if not stack:
+        raise ValidationSecurityError("No hay cambios recientes para deshacer.")
+
+    entry = None
+    if req_token:
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx]["token"] == req_token:
+                entry = stack.pop(idx)
+                break
+    if entry is None:
+        entry = stack.pop()
+
+    reverted_ids: List[int] = []
+    audit_entries: List[Dict[str, Any]] = []
+    for item in entry["items"]:
+        pid = item["product_id"]
+        db_col = item["db_col"]
+        prev_val = item["prev_val"]
+        cur_row = conn.execute(f"SELECT {db_col} FROM products WHERE id = ?", (pid,)).fetchone()
+        cur_val = cur_row[db_col] if cur_row else None
+        conn.execute(f"UPDATE products SET {db_col} = ? WHERE id = ?", (prev_val, pid))
+        reverted_ids.append(pid)
+        audit_entries.append(
+            {
+                "entity_type": "product",
+                "entity_id": pid,
+                "product_id": pid,
+                "field_name": item["sec_field"],
+                "old_value": cur_val,
+                "new_value": prev_val,
+            }
+        )
+
+    record_bulk_audit(conn, user=user, entries=audit_entries, reason="Deshacer cambio en Panel Maestro")
+    conn.commit()
+    recompute_products_incremental(
+        conn,
+        set(reverted_ids),
+        schedule_full_bg=not current_app.config.get("TESTING", False),
+    )
+    invalidate_caches()
+    cached_rows, _, budgets = get_cached_panel_rows(conn)
+    top_bar = _compute_top_bar(cached_rows, budgets)
+
+    return json_ok(
+        {
+            "ok": True,
+            "reverted_ids": sorted(set(reverted_ids)),
+            "top_bar": top_bar,
+            "can_undo": len(stack) > 0,
+        },
+        user,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Vistas guardadas por rol y personales
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/views", methods=["GET"])
+@auth_required("panel_maestro")
+def list_saved_views():
+    conn = get_db()
+    user = g.current_user
+    rows = conn.execute(
+        """
+        SELECT * FROM saved_views
+        WHERE owner_user_id = ? OR role_scope = ? OR role_scope IS NULL
+        ORDER BY is_default DESC, id ASC
+        """,
+        (user["id"], user["role"]),
+    ).fetchall()
+    views = []
+    for r in rows:
+        try:
+            cfg = json.loads(r["config_json"] or "{}")
+        except Exception:
+            cfg = {}
+        views.append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "scope": "personal" if r["owner_user_id"] else "role",
+                "role_scope": r["role_scope"],
+                "is_default": bool(r["is_default"]),
+                "can_delete": r["owner_user_id"] == user["id"] or user["role"] == "administrador",
+                **cfg,
+            }
+        )
+    return json_ok({"views": views}, user)
+
+
+@panel_bp.route("/api/views", methods=["POST"])
+@auth_required("panel_maestro")
+def save_view():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValidationSecurityError("Indica un nombre para la vista.")
+
+    scope = (data.get("scope") or "personal").strip().lower()
+    if scope != "personal" and user["role"] not in ("direccion", "administrador"):
+        raise PermissionDeniedError(
+            "Solo Dirección o Administrador pueden crear vistas compartidas por rol."
+        )
+    owner_user_id = user["id"] if scope == "personal" else None
+    role_scope = None if scope == "personal" else (data.get("role") or user["role"])
+    cfg = {
+        "columns": data.get("columns") or [],
+        "open_blocks": data.get("open_blocks") or [],
+        "filters": data.get("filters") or {},
+        "sort": data.get("sort") or [],
+        "group_by": data.get("group_by") or "",
+    }
+    now = now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO saved_views (name, owner_user_id, role_scope, is_default, config_json, created_at, updated_at)
+        VALUES (?, ?, ?, 0, ?, ?, ?)
+        """,
+        (name, owner_user_id, role_scope, json.dumps(cfg, ensure_ascii=False), now, now),
+    )
+    conn.commit()
+    return json_ok({"ok": True, "id": int(cur.lastrowid), "name": name, "scope": scope, **cfg}, user, status=201)
+
+
+@panel_bp.route("/api/views/<int:view_id>", methods=["DELETE"])
+@auth_required("panel_maestro")
+def delete_view(view_id: int):
+    conn = get_db()
+    user = g.current_user
+    row = conn.execute("SELECT * FROM saved_views WHERE id = ?", (view_id,)).fetchone()
+    if not row:
+        return json_ok({"error": "Vista no encontrada.", "code": "not_found"}, user, status=404)
+    if row["owner_user_id"] != user["id"] and user["role"] != "administrador":
+        raise PermissionDeniedError("Solo puedes eliminar tus propias vistas guardadas.")
+    conn.execute("DELETE FROM saved_views WHERE id = ?", (view_id,))
+    conn.commit()
+    return json_ok({"ok": True, "id": view_id}, user)
+
+
+# ---------------------------------------------------------------------------
+# 6. Alta de producto / candidato (pasa por odoo_adapter sandbox)
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/products", methods=["POST"])
+@auth_required("panel_maestro")
+def create_product():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    auth_info = authorize_action(
+        conn,
+        user,
+        "product_create",
+        password=data.get("password"),
+        reason=data.get("reason") or "Alta de producto en Panel Maestro",
+    )
+
+    sku = (data.get("sku") or "").strip().upper()
+    name = (data.get("name") or "").strip()
+    category = (data.get("category") or "").strip()
+    model_name = (data.get("model") or data.get("model_name") or name).strip()
+    supplier_id = data.get("supplier_id")
+    if not sku or not name or not category:
+        raise ValidationSecurityError("Faltan campos obligatorios: clave (sku), nombre y categoría.")
+
+    if not supplier_id:
+        sup_row = conn.execute("SELECT id FROM suppliers ORDER BY id LIMIT 1").fetchone()
+        supplier_id = sup_row["id"] if sup_row else None
+    if not supplier_id:
+        raise ValidationSecurityError("No hay proveedor asignado para el producto.")
+
+    status = (data.get("status") or "Candidato").strip()
+    if status not in VALID_STATUSES:
+        status = "Candidato"
+
+    list_price = float(data.get("list_price") or 0.0)
+    cost = float(data.get("supplier_cost") or data.get("cost") or 0.0)
+    cbm = float(data["cbm"]) if data.get("cbm") not in (None, "") else None
+    prod_days = int(data["production_days"]) if data.get("production_days") not in (None, "") else None
+    replaces_id = int(data["replaces_product_id"]) if data.get("replaces_product_id") not in (None, "") else None
+
+    cur = conn.execute(
+        """
+        INSERT INTO products (
+            sku, supplier_sku, photo_key, name, dimensions, category, catalog_subcategory,
+            model_name, collection_name, supplier_id, cost, list_price, cbm, production_days,
+            min_order_qty, order_multiple, status, replaces_product_id, created_at, onboarding_approved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        """,
+        (
+            sku,
+            data.get("supplier_sku") or sku,
+            data.get("photo_key") or sku.lower(),
+            name,
+            data.get("dimensions") or "",
+            category,
+            data.get("subcategory") or "",
+            model_name,
+            data.get("collection") or "",
+            int(supplier_id),
+            cost,
+            list_price,
+            cbm,
+            prod_days,
+            int(data.get("min_order_qty") or 1),
+            int(data.get("order_multiple") or 1),
+            status,
+            replaces_id,
+            now_iso(),
+        ),
+    )
+    new_pid = int(cur.lastrowid)
+
+    sandbox_doc = get_odoo_adapter().register_product_sync(
+        conn,
+        product_id=new_pid,
+        sku=sku,
+        name=name,
+        created_by=user["username"],
+    )
+    record_audit(
+        conn,
+        user=user,
+        entity_type="product",
+        entity_id=new_pid,
+        product_id=new_pid,
+        field_name="product_create",
+        old_value="",
+        new_value=f"{sku} — {name} ({status})",
+        reason=auth_info["reason"] or "Alta de producto",
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    pipe = trigger_recompute(conn)
+    new_row = pipe["panel_by_product"].get(new_pid, {"id": new_pid, "sku": sku, "name": name})
+    return json_ok({"ok": True, "product": new_row, "sandbox_doc": sandbox_doc}, user, status=201)
+
+
+# ---------------------------------------------------------------------------
+# 7. Comentarios / tareas y retroalimentación de Análisis comercial
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/products/<int:product_id>/comments", methods=["POST"])
+@auth_required("panel_maestro")
+def add_product_comment(product_id: int):
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    body = (data.get("body") or data.get("text") or "").strip()
+    if not body:
+        raise ValidationSecurityError("Escribe un comentario antes de guardar.")
+
+    authorize_field_edit(conn, user, "comments")
+    prod = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+    if not prod:
+        return json_ok({"error": "Producto no encontrado.", "code": "not_found"}, user, status=404)
+
+    is_task = bool(data.get("is_task"))
+    entry_type = "tarea" if is_task else "comentario"
+    assignee_name = (data.get("assigned_role") or data.get("assigned_to") or "").strip() or None
+    due_date = (data.get("due_date") or "").strip() or None
+    now = now_iso()
+
+    cur = conn.execute(
+        """
+        INSERT INTO comments_tasks (
+            product_id, entry_type, text, author_id, author_name,
+            assignee_name, due_date, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'abierta', ?, ?)
+        """,
+        (product_id, entry_type, body, user["id"], user["full_name"] or user["username"], assignee_name, due_date, now, now),
+    )
+    cid = int(cur.lastrowid)
+    record_audit(
+        conn,
+        user=user,
+        entity_type="comment",
+        entity_id=cid,
+        product_id=product_id,
+        field_name=entry_type,
+        old_value="",
+        new_value=body[:200],
+        reason="Registro de comentario/tarea",
+    )
+    conn.commit()
+    invalidate_caches()
+    return json_ok(
+        {
+            "ok": True,
+            "comment": {
+                "id": cid,
+                "product_id": product_id,
+                "created_at": now,
+                "username": user["full_name"] or user["username"],
+                "body": body,
+                "is_task": is_task,
+                "assigned_to": assignee_name,
+                "due_date": due_date,
+                "status": "abierta",
+            },
+        },
+        user,
+        status=201,
+    )
+
+
+@panel_bp.route("/api/products/<int:product_id>/analysis-feedback", methods=["POST"])
+@auth_required("panel_maestro")
+def save_analysis_feedback(product_id: int):
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    useful = 1 if data.get("useful", data.get("helpful", True)) else 0
+    note = (data.get("note") or data.get("comment") or "").strip()
+    tag = (data.get("analysis_tag") or "").strip()
+
+    cur = conn.execute(
+        """
+        INSERT INTO analysis_feedback (product_id, analysis_tag, helpful, comment, user_id, username, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (product_id, tag, useful, note, user["id"], user["username"], now_iso()),
+    )
+    conn.commit()
+    return json_ok({"ok": True, "id": int(cur.lastrowid), "useful": bool(useful)}, user, status=201)
+
+
+# ---------------------------------------------------------------------------
+# 8. Exportación a Excel (.xlsx) con las 2 fotos embebidas en memoria
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/export/excel", methods=["GET"])
+@auth_required("panel_maestro")
+def export_panel_excel():
+    conn = get_db()
+    user = g.current_user
+    cached_rows = load_cached_panel(conn)
+    sku_by_id = {r["id"]: r["sku"] for r in cached_rows}
+    enriched = [_enrich_row_for_ui(r, sku_by_id) for r in cached_rows]
+    filtered = _filter_panel_rows(enriched, request.args, user)
+
+    # Sanitizar filas para gerente_tienda ANTES de armar el Excel
+    sanitized_rows = sanitize_payload_for_user(filtered, user)
+    columns = _build_columns_for_user(conn, user)
+
+    req_cols = request.args.get("columns", "").strip()
+    if req_cols:
+        wanted = {c.strip() for c in req_cols.split(",") if c.strip()}
+        export_cols = [c for c in columns if c["key"] in wanted]
+    else:
+        export_cols = [c for c in columns if c["default_visible"]]
+    if not export_cols:
+        export_cols = [c for c in columns if c["default_visible"]]
+
+    include_photos = request.args.get("include_photos", "1").strip().lower() not in ("0", "false", "no")
+    # Resolver local/Drive en RAM para URLs `/api/photos/local/<rel>` y `/api/photos/drive/<file_id>` (cero copias en disco)
+    photo_idx = get_photo_index()
+    drive_id_re = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+    def _resolve_local_photo_bytes(url: str) -> Optional[bytes]:
+        if url.startswith("/api/photos/local/"):
+            rel = url[len("/api/photos/local/"):]
+            thumb = photo_idx.get_local_thumbnail_bytes(rel, max_size=(80, 80))
+            return thumb[0] if thumb else None
+        if url.startswith("/api/photos/drive/"):
+            fid = url[len("/api/photos/drive/"):].split("?", 1)[0]
+            if not drive_id_re.fullmatch(fid):
+                return None
+            thumb = photo_idx.get_drive_thumbnail_bytes(fid, max_size=(80, 80))
+            return thumb[0] if thumb else None
+        return None
+
+    # Evitar tiempos excesivos si se exportan miles de filas sin filtrar
+    effective_photos = include_photos and len(sanitized_rows) <= 250
+    stream = export_panel_to_excel(
+        sanitized_rows,
+        export_cols,
+        include_photos=effective_photos,
+        title=f"Panel Maestro CREATA ({request.args.get('tab', 'panel_maestro')})",
+        local_photo_resolver=_resolve_local_photo_bytes,
+    )
+    filename = f"panel_maestro_creata_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    return send_file(
+        stream,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=filename,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. Fotos en solo lectura desde GitHub MCP-REPOCITORIO y streaming local en RAM
+# ---------------------------------------------------------------------------
+
+@panel_bp.route("/api/photos/sync", methods=["POST"])
+@auth_required()
+def sync_github_photos():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    include_local = bool(data.get("include_local", True))
+
+    idx = get_photo_index()
+    status = idx.sync_now(timeout=12.0, include_local=include_local)
+    invalidate_caches()
+
+    # Contar cuántos productos del catálogo hacen match en vivo (Prioridad 1 GitHub / Prioridad 2 Cotizacipón)
+    prods = conn.execute("SELECT sku, photo_key, supplier_sku, name FROM products WHERE archived = 0").fetchall()
+    matched = 0
+    matched_github = 0
+    matched_local = 0
+    matched_drive = 0
+    matched_finish = 0
+    for p in prods:
+        info = idx.get_photos_for_product(
+            p["sku"],
+            photo_key=p["photo_key"],
+            supplier_sku=p["supplier_sku"],
+            product_name=p["name"] or "",
+            auto_sync=False,
+        )
+        if info.get("has_product_photo"):
+            matched += 1
+            if info.get("source") == "github":
+                matched_github += 1
+            elif info.get("source") == "local_cotizacion":
+                matched_local += 1
+            elif info.get("source") == "google_drive":
+                matched_drive += 1
+        if info.get("has_finish_photo"):
+            matched_finish += 1
+
+    return json_ok(
+        {
+            "ok": True,
+            "repo": status["repo"],
+            "indexed_count": status["indexed_files"],
+            "indexed_files": status["indexed_files"],
+            "indexed_keys": status["indexed_keys"],
+            "keys_with_finish": status["keys_with_finish"],
+            "local_indexed_files": status.get("local_indexed_files", 0),
+            "local_indexed_skus": status.get("local_indexed_skus", 0),
+            "local_last_scan_at": status.get("local_last_scan_at"),
+            "drive_photos": status.get("drive_photos", {}),
+            "matched_products": matched,
+            "matched_github": matched_github,
+            "matched_local": matched_local,
+            "matched_drive": matched_drive,
+            "matched_with_finish": matched_finish,
+            "last_sync_at": status["last_sync_at"],
+            "not_modified": status.get("not_modified", False),
+            "last_error": status.get("last_error"),
+        },
+        user,
+    )
+
+
+_DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
+@panel_bp.route("/api/photos/drive/<file_id>", methods=["GET"])
+@auth_required()
+def stream_drive_photo(file_id: str):
+    """Streaming SOLO LECTURA desde Google Drive (nube/Render): miniatura WebP/JPEG en RAM, 0 copias."""
+    if not _DRIVE_FILE_ID_RE.fullmatch(file_id or ""):
+        abort(404)
+    idx = get_photo_index()
+    max_sz = (1200, 1200) if request.args.get("full") in ("1", "true", "si") else (360, 360)
+    thumb = idx.get_drive_thumbnail_bytes(file_id, max_size=max_sz)
+    if thumb is None:
+        abort(404)
+    data_bytes, mimetype = thumb
+    return Response(
+        data_bytes,
+        mimetype=mimetype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@panel_bp.route("/api/photos/local/<path:rel_path>", methods=["GET"])
+@auth_required()
+def stream_local_photo(rel_path: str):
+    """Streaming SOLO LECTURA desde Cotizacipón: miniatura en RAM por defecto, o full si `?full=1`."""
+    idx = get_photo_index()
+    if request.args.get("full") in ("1", "true", "si"):
+        resolved = idx.resolve_local_readonly_path(rel_path)
+        if resolved is None:
+            abort(404)
+        resp = send_file(str(resolved), conditional=True)
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
+    thumb = idx.get_local_thumbnail_bytes(rel_path, max_size=(360, 360))
+    if thumb is None:
+        resolved = idx.resolve_local_readonly_path(rel_path)
+        if resolved is None:
+            abort(404)
+        resp = send_file(str(resolved), conditional=True)
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+        return resp
+
+    data_bytes, mimetype = thumb
+    return Response(
+        data_bytes,
+        mimetype=mimetype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )

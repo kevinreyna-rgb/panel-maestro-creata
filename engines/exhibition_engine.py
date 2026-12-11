@@ -1,0 +1,941 @@
+"""Motor de Exhibición, Pruebas, Semáforo (9 indicadores) y Alertas (PM Sec. 8, 9.6, 9.7, 16).
+
+Implementa:
+- Tiendas permitidas calculadas por (formato, ciudad) + excepciones vigentes.
+- Estado en cada tienda (`En piso`, `Falta`, `Sin espacio`, `En camino`, `No aplica`).
+- Ocupación del piso vs capacidad por tienda y categoría (`store_capacities`).
+- Sugeridos semanales `Sale` y `Entra` por tienda y Top faltantes.
+- Evaluación de Prueba (60 días, >= 90% promedio subcategoría Top + propuesta salida Maestra).
+- Comparativa Nuevo contra viejo a la misma edad de exhibición (`mejor`/`igual`/`peor`).
+- Los 9 indicadores del Semáforo (`verde`, `ámbar`, `rojo`, `gris` con palabra, ícono y acción en rojo).
+- Todas las alertas de PM Sec. 9.7 + Sec. 16 + D2 (`Orden vencida más de 90 días`).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+from db import rows_to_dicts
+from engines import ParamResolver, get_as_of_date, json_list, parse_date
+
+SEMAPHORE_ICONS = {
+    "verde": "check_circle",
+    "ámbar": "warning",
+    "rojo": "error",
+    "gris": "help_outline",
+}
+
+SEMAPHORE_SEVERITY = {
+    "rojo": 3,
+    "ámbar": 2,
+    "gris": 1,
+    "verde": 0,
+}
+
+NO_EXHIBITION_STATUSES = {"Bajo pedido", "Baja", "Outlet", "Candidato", "Sin definir"}
+
+
+def compute_allowed_stores(
+    product: Dict[str, Any],
+    stores: List[Dict[str, Any]],
+    exceptions: List[Dict[str, Any]],
+    as_of: date,
+) -> Dict[int, Dict[str, Any]]:
+    """Calcula las tiendas permitidas y obligación de exhibición por (formato, ciudad) + excepciones."""
+    formats = set(json_list(product.get("allowed_formats_json")))
+    cities = set(json_list(product.get("allowed_cities_json")))
+    status = product.get("status", "")
+
+    exc_by_store: Dict[int, Dict[str, Any]] = {}
+    for ex in exceptions:
+        if ex["product_id"] != product["id"] or not ex.get("active"):
+            continue
+        exp_dt = parse_date(ex.get("expires_at"))
+        if exp_dt and exp_dt < as_of:
+            continue
+        exc_by_store[ex["store_id"]] = ex
+
+    result: Dict[int, Dict[str, Any]] = {}
+    for st in stores:
+        sid = st["id"]
+        matches_fmt = st["format"] in formats
+        matches_city = ("Todas" in cities) or (st["city"] in cities)
+        allowed = matches_fmt and matches_city
+        ex = exc_by_store.get(sid)
+        exception_note = None
+        if ex:
+            if ex["exception_type"] == "include":
+                allowed = True
+                exception_note = f"Incluida por excepción: {ex['reason']}"
+            elif ex["exception_type"] == "exclude":
+                allowed = False
+                exception_note = f"Excluida por excepción: {ex['reason']}"
+
+        if not allowed or status in NO_EXHIBITION_STATUSES:
+            obligation = "no_aplica"
+        elif status == "Maestra":
+            obligation = "obligatoria"
+        elif status == "Prueba":
+            obligation = "prueba"
+        elif status == "Rezagado":
+            obligation = "obligatoria"
+        else:
+            obligation = "permitida"  # Complemento, Sustituto
+
+        result[sid] = {
+            "store_id": sid,
+            "store_code": st["code"],
+            "store_name": st["name"],
+            "format": st["format"],
+            "city": st["city"],
+            "allowed": allowed and status not in NO_EXHIBITION_STATUSES,
+            "obligation": obligation,
+            "exception_note": exception_note,
+        }
+    return result
+
+
+def compute_exhibition_state(
+    conn: sqlite3.Connection,
+    params: ParamResolver,
+    sales_result: Dict[str, Any],
+    as_of: Optional[date] = None,
+    *,
+    shared_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Calcula tiendas permitidas, ocupación vs capacidad, estado por tienda, sugeridos Sale/Entra,
+    evaluación de Prueba y comparativa Nuevo contra viejo."""
+    as_of = as_of or get_as_of_date(conn)
+    days_per_month = float(params("days_per_month"))
+    sd = shared_data or {}
+
+    stores = sd.get("stores") if "stores" in sd else rows_to_dicts(conn.execute("SELECT * FROM stores WHERE active = 1 ORDER BY id").fetchall())
+    stores_by_id = {s["id"]: s for s in stores}
+    locations = sd.get("locations") if "locations" in sd else rows_to_dicts(conn.execute("SELECT * FROM locations WHERE active = 1").fetchall())
+    products = sd.get("products") if "products" in sd else rows_to_dicts(conn.execute("SELECT * FROM products WHERE archived = 0").fetchall())
+    products_by_id = sd.get("products_by_id") if "products_by_id" in sd else {p["id"]: p for p in products}
+    exceptions = sd.get("exceptions") if "exceptions" in sd else rows_to_dicts(conn.execute("SELECT * FROM product_store_exceptions WHERE active = 1").fetchall())
+    cap_rows = sd.get("cap_rows") if "cap_rows" in sd else rows_to_dicts(conn.execute("SELECT * FROM store_capacities").fetchall())
+    inv_rows = sd.get("inv_rows") if "inv_rows" in sd else rows_to_dicts(conn.execute("SELECT * FROM inventory_balances").fetchall())
+    reservations = (
+        sd["reservations"]
+        if "reservations" in sd
+        else rows_to_dicts(conn.execute("SELECT * FROM exhibition_reservations WHERE status = 'apartado'").fetchall())
+    )
+
+    # Órdenes abiertas destinadas a exhibición por tienda (respetando D2)
+    exclude_90_enabled = bool(params("exclude_po_overdue_enabled"))
+    exclude_90_days = int(params("exclude_po_overdue_days"))
+    po_exh_rows = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT pol.product_id, pol.target_store_id, pol.qty_ordered, pol.qty_received,
+                   po.current_promised_date, po.status
+            FROM purchase_order_lines pol
+            JOIN purchase_orders po ON po.id = pol.po_id
+            WHERE po.status IN ('open', 'partial')
+              AND pol.line_status IN ('open', 'partial')
+              AND pol.for_exhibition = 1
+              AND pol.target_store_id IS NOT NULL
+            """
+        ).fetchall()
+    )
+    en_camino_exh: Dict[Tuple[int, int], float] = defaultdict(float)
+    for pr in po_exh_rows:
+        rem = max(0.0, float(pr["qty_ordered"] or 0.0) - float(pr["qty_received"] or 0.0))
+        if rem <= 0:
+            continue
+        prom = parse_date(pr["current_promised_date"])
+        days_over = (as_of - prom).days if prom else 0
+        if exclude_90_enabled and days_over > exclude_90_days:
+            continue
+        en_camino_exh[(pr["product_id"], pr["target_store_id"])] += rem
+
+    reserved_pairs: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    reserved_slots_by_store_cat: Dict[Tuple[int, str], int] = defaultdict(int)
+    for res in reservations:
+        reserved_pairs[(res["enter_product_id"], res["store_id"])] = res
+        reserved_slots_by_store_cat[(res["store_id"], res["category"])] += 1
+
+    # Mapeo de ubicaciones
+    floor_loc_to_store = {
+        l["id"]: l["store_id"] for l in locations if l["location_type"] == "store_floor" and l["store_id"]
+    }
+    wh_loc_to_store = {
+        l["id"]: l["store_id"] for l in locations if l["location_type"] == "store_warehouse" and l["store_id"]
+    }
+    cedis_loc_ids = {l["id"] for l in locations if l["location_type"] == "cedis"}
+    repair_loc_ids = {l["id"] for l in locations if l["location_type"] == "reparaciones"}
+
+    floor_qty_by_prod_store: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    wh_qty_by_prod_store: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    cedis_avail_by_prod: Dict[int, float] = defaultdict(float)
+    repair_qty_by_prod: Dict[int, float] = defaultdict(float)
+    occ_by_store_cat: Dict[Tuple[int, str], float] = defaultdict(float)
+
+    for inv in inv_rows:
+        pid = inv["product_id"]
+        if pid not in products_by_id:
+            continue
+        lid = inv["location_id"]
+        phys = float(inv["qty_physical"] or 0.0)
+        resv = float(inv["qty_reserved"] or 0.0)
+        avail = max(0.0, phys - resv)
+        cat = products_by_id[pid]["category"]
+        if lid in floor_loc_to_store:
+            sid = floor_loc_to_store[lid]
+            floor_qty_by_prod_store[pid][sid] += phys
+            occ_by_store_cat[(sid, cat)] += phys
+        elif lid in wh_loc_to_store:
+            sid = wh_loc_to_store[lid]
+            wh_qty_by_prod_store[pid][sid] += avail
+        elif lid in cedis_loc_ids:
+            cedis_avail_by_prod[pid] += avail
+        elif lid in repair_loc_ids:
+            repair_qty_by_prod[pid] += phys
+
+    capacities: Dict[Tuple[int, str], int] = {
+        (c["store_id"], c["category"]): int(c["capacity_pieces"] or 0) for c in cap_rows
+    }
+
+    # Días en piso sin venta por producto y tienda (basado en snapshots y última venta en esa tienda)
+    snap_floor_days = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT ds.product_id, l.store_id, MIN(ds.snapshot_date) AS first_snap, COUNT(*) AS snap_days
+            FROM daily_snapshots ds
+            JOIN locations l ON l.id = ds.location_id
+            WHERE l.location_type = 'store_floor' AND ds.qty_physical > 0
+            GROUP BY ds.product_id, l.store_id
+            """
+        ).fetchall()
+    )
+    snap_floor_info: Dict[Tuple[int, int], Dict[str, Any]] = {
+        (r["product_id"], r["store_id"]): r for r in snap_floor_days
+    }
+
+    # Días en reparación (desde primer snapshot en reparaciones)
+    snap_repairs = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT ds.product_id, MIN(ds.snapshot_date) AS first_repair_date, COUNT(*) AS repair_days
+            FROM daily_snapshots ds
+            JOIN locations l ON l.id = ds.location_id
+            WHERE l.location_type = 'reparaciones' AND ds.qty_physical > 0
+            GROUP BY ds.product_id
+            """
+        ).fetchall()
+    )
+    repair_days_by_prod: Dict[int, int] = {
+        r["product_id"]: int(r["repair_days"] or 0) for r in snap_repairs
+    }
+
+    sales_by_prod = sales_result["by_product"]
+    subcats = sales_result["subcategories"]
+
+    # 1. Calcular tiendas permitidas y días en piso sin venta por producto y tienda
+    exceptions_by_prod: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for ex in exceptions:
+        exceptions_by_prod[ex["product_id"]].append(ex)
+
+    allowed_by_prod: Dict[int, Dict[int, Dict[str, Any]]] = {}
+    days_no_sale_by_prod_store: Dict[int, Dict[int, int]] = defaultdict(dict)
+    max_days_no_sale_by_prod: Dict[int, int] = {}
+    mandatory_count_by_store_cat: Dict[Tuple[int, str], int] = defaultdict(int)
+
+    for p in products:
+        pid = p["id"]
+        cat = p["category"]
+        allowed_map = compute_allowed_stores(p, stores, exceptions_by_prod.get(pid, []), as_of)
+        allowed_by_prod[pid] = allowed_map
+        s_info = sales_by_prod.get(pid, {})
+        per_store_sales = s_info.get("per_store_sales", {})
+
+        max_dns = 0
+        for sid, ainfo in allowed_map.items():
+            if ainfo["obligation"] == "obligatoria":
+                mandatory_count_by_store_cat[(sid, cat)] += 1
+
+            on_floor = floor_qty_by_prod_store[pid].get(sid, 0.0) > 0
+            if not on_floor:
+                days_no_sale_by_prod_store[pid][sid] = 0
+                continue
+
+            sf = snap_floor_info.get((pid, sid))
+            first_exh = parse_date(p.get("first_exhibition_date"))
+            last_sale_str = (per_store_sales.get(sid) or {}).get("last_sale_date")
+            last_sale_dt = parse_date(last_sale_str)
+            if last_sale_dt:
+                dns = max(0, (as_of - last_sale_dt).days)
+            elif first_exh:
+                dns = max(0, (as_of - first_exh).days)
+            elif sf:
+                dns = int(sf["snap_days"] or 0)
+            else:
+                dns = 0
+            days_no_sale_by_prod_store[pid][sid] = dns
+            if dns > max_dns:
+                max_dns = dns
+        max_days_no_sale_by_prod[pid] = max_dns
+
+    # 2. Ocupación vs capacidad por tienda y categoría
+    store_occupation: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    store_has_space: Dict[Tuple[int, str], bool] = {}
+    categories_all = sorted({p["category"] for p in products} | {c["category"] for c in cap_rows})
+
+    for st in stores:
+        sid = st["id"]
+        for cat in categories_all:
+            cap = capacities.get((sid, cat), 0)
+            occ = int(round(occ_by_store_cat.get((sid, cat), 0.0)))
+            rsv = reserved_slots_by_store_cat.get((sid, cat), 0)
+            mand = mandatory_count_by_store_cat.get((sid, cat), 0)
+            free_slots = max(0, cap - occ - rsv)
+            store_has_space[(sid, cat)] = (cap == 0) or (free_slots > 0)
+            pct = round((occ / cap * 100.0), 1) if cap > 0 else 0.0
+            store_occupation[sid].append({
+                "store_id": sid,
+                "store_name": st["name"],
+                "category": cat,
+                "occupied_pieces": occ,
+                "reserved_slots": rsv,
+                "capacity_pieces": cap,
+                "free_slots": free_slots,
+                "occupancy_pct": pct,
+                "mandatory_products_count": mand,
+                "mandatory_exceeds_capacity": cap > 0 and mand > cap,
+            })
+
+    # 3. Evaluación de productos en Prueba (PM Sec. 9.6)
+    trial_duration = int(params("trial_duration_days"))
+    trial_ratio_pct = float(params("trial_to_maestra_ratio_pct"))
+    trial_ext_days = int(params("trial_extension_days"))
+    trial_eval_by_prod: Dict[int, Dict[str, Any]] = {}
+
+    # Identificar el Maestra de menor rotación por subcategoría (candidato a salir si Prueba pasa)
+    worst_maestra_by_subcat: Dict[Optional[int], Optional[Dict[str, Any]]] = {}
+    for sc_id in subcats:
+        maestra_prods = [
+            p for p in products
+            if p.get("top_subcategory_id") == sc_id and p["status"] == "Maestra"
+            and not sales_by_prod.get(p["id"], {}).get("is_top", False)
+        ]
+        if maestra_prods:
+            maestra_prods.sort(
+                key=lambda x: (
+                    sales_by_prod.get(x["id"], {}).get("pieces_per_month_exhibited_6m_numeric", 0.0),
+                    sales_by_prod.get(x["id"], {}).get("units_12m_clean", 0.0),
+                )
+            )
+            wm = maestra_prods[0]
+            worst_maestra_by_subcat[sc_id] = {"product_id": wm["id"], "sku": wm["sku"], "name": wm["name"]}
+        else:
+            worst_maestra_by_subcat[sc_id] = None
+
+    for p in products:
+        if p["status"] != "Prueba":
+            continue
+        pid = p["id"]
+        start_dt = parse_date(p.get("trial_start_date")) or parse_date(p.get("first_exhibition_date"))
+        elapsed = (as_of - start_dt).days if start_dt else 0
+        sc_id = p.get("top_subcategory_id")
+        sc_top_avg = (subcats.get(sc_id) or {}).get("top_avg_pieces_per_month_exhibited", 1.0) or 1.0
+        prod_rate = sales_by_prod.get(pid, {}).get("pieces_per_month_exhibited_6m_numeric", 0.0)
+        if prod_rate <= 0:
+            prod_rate = sales_by_prod.get(pid, {}).get("avg_monthly_sales", 0.0)
+        ratio = round((prod_rate / sc_top_avg) * 100.0, 1) if sc_top_avg > 0 else 0.0
+        at_close = elapsed >= trial_duration
+        passed = ratio >= trial_ratio_pct
+
+        if passed:
+            recommendation = "Pasar a Maestra"
+            exit_candidate = worst_maestra_by_subcat.get(sc_id)
+        elif at_close:
+            recommendation = f"Extender {trial_ext_days} días en otra tienda o salir"
+            exit_candidate = None
+        else:
+            recommendation = f"En prueba (faltan {max(0, trial_duration - elapsed)} días)"
+            exit_candidate = None
+
+        trial_eval_by_prod[pid] = {
+            "product_id": pid,
+            "days_elapsed": elapsed,
+            "duration_days": trial_duration,
+            "at_close": at_close,
+            "ready_for_decision": at_close,
+            "product_rate": round(prod_rate, 2),
+            "subcat_top_avg_rate": round(sc_top_avg, 2),
+            "ratio_pct": ratio,
+            "threshold_pct": trial_ratio_pct,
+            "passed": passed,
+            "recommendation": recommendation,
+            "proposed_maestra_exit": exit_candidate,
+        }
+
+    # 4. Sugeridos semanales Sale y Entra por tienda (PM Sec. 9.6)
+    rez_cand_days = int(params("rezagado_candidate_days"))
+    suggested_out_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    suggested_in_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    top_missing_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    exit_candidates_by_store_cat: Dict[Tuple[int, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for st in stores:
+        sid = st["id"]
+        # Productos permitidos con stock en CEDIS y NO en piso en esta tienda
+        cedis_candidates_by_cat: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for p in products:
+            pid = p["id"]
+            ainfo = allowed_by_prod[pid][sid]
+            if not ainfo["allowed"]:
+                continue
+            on_floor = floor_qty_by_prod_store[pid].get(sid, 0.0) > 0
+            if not on_floor and (cedis_avail_by_prod.get(pid, 0.0) > 0 or wh_qty_by_prod_store[pid].get(sid, 0.0) > 0):
+                cedis_candidates_by_cat[p["category"]].append(p)
+
+        # Evaluar SALE
+        for p in products:
+            pid = p["id"]
+            if floor_qty_by_prod_store[pid].get(sid, 0.0) <= 0:
+                continue
+            # Producto en Prueba dentro de su ventana: NO se mueve (PM Sec. 9.6)
+            if p["status"] == "Prueba":
+                te = trial_eval_by_prod.get(pid)
+                if te and not te["at_close"]:
+                    continue
+
+            cat = p["category"]
+            dns = days_no_sale_by_prod_store[pid].get(sid, 0)
+            s_info = sales_by_prod.get(pid, {})
+            has_backup = (
+                cedis_avail_by_prod.get(pid, 0.0) > 0
+                or wh_qty_by_prod_store[pid].get(sid, 0.0) > 0
+            )
+
+            # Caso A: >= 100 días en piso sin venta aquí
+            if dns >= rez_cand_days:
+                # Buscar si rota en otra tienda
+                other_stores_rot = [
+                    (osid, odata["units_6m"])
+                    for osid, odata in s_info.get("per_store_sales", {}).items()
+                    if osid != sid and odata["units_6m"] > 0
+                ]
+                other_stores_rot.sort(key=lambda x: x[1], reverse=True)
+                if other_stores_rot:
+                    target_sid, target_u = other_stores_rot[0]
+                    target_name = stores_by_id[target_sid]["name"]
+                    reason = (
+                        f"{dns} días en piso sin venta en {st['name']}; "
+                        f"en {target_name} vendió {int(round(target_u))} pzas en 6 meses. Sugerido: traslado."
+                    )
+                    action_type = "traslado_otra_tienda"
+                else:
+                    reason = f"{dns} días en piso sin venta en {st['name']}; liberar espacio."
+                    action_type = "salir_sin_venta"
+                item = {
+                    "product_id": pid,
+                    "sku": p["sku"],
+                    "name": p["name"],
+                    "category": cat,
+                    "status": p["status"],
+                    "days_on_floor_no_sale": dns,
+                    "action_type": action_type,
+                    "reason": reason,
+                }
+                suggested_out_by_store[sid].append(item)
+                exit_candidates_by_store_cat[(sid, cat)].append(item)
+                continue
+
+            # Caso B: Exhibido sin respaldo ni por llegar cuando hay otro permitido con inventario en CEDIS
+            if not has_backup and cedis_candidates_by_cat.get(cat) and p["status"] not in ("Maestra",):
+                item = {
+                    "product_id": pid,
+                    "sku": p["sku"],
+                    "name": p["name"],
+                    "category": cat,
+                    "status": p["status"],
+                    "days_on_floor_no_sale": dns,
+                    "action_type": "sin_respaldo",
+                    "reason": (
+                        f"Exhibido sin respaldo en CEDIS ni bodega; hay "
+                        f"{len(cedis_candidates_by_cat[cat])} productos permitidos con stock en CEDIS."
+                    ),
+                }
+                suggested_out_by_store[sid].append(item)
+                exit_candidates_by_store_cat[(sid, cat)].append(item)
+
+        # Evaluar ENTRA y TOP FALTANTES
+        enter_candidates = []
+        for p in products:
+            pid = p["id"]
+            ainfo = allowed_by_prod[pid][sid]
+            if not ainfo["allowed"]:
+                continue
+            if floor_qty_by_prod_store[pid].get(sid, 0.0) > 0:
+                continue
+            s_info = sales_by_prod.get(pid, {})
+            is_top = bool(s_info.get("is_top", False))
+            cedis_qty = cedis_avail_by_prod.get(pid, 0.0)
+            wh_qty = wh_qty_by_prod_store[pid].get(sid, 0.0)
+            other_rate = s_info.get("pieces_per_month_exhibited_6m_numeric", 0.0) or s_info.get("avg_monthly_sales", 0.0)
+
+            if is_top:
+                top_missing_by_store[sid].append({
+                    "product_id": pid,
+                    "sku": p["sku"],
+                    "name": p["name"],
+                    "category": p["category"],
+                    "cedis_available": int(round(cedis_qty)),
+                    "store_warehouse_available": int(round(wh_qty)),
+                    "other_stores_monthly_rate": round(other_rate, 1),
+                    "reason": (
+                        f"Top de la categoría permitido en {st['name']} y no está en piso"
+                        + (f" ({int(round(cedis_qty))} pzas en CEDIS)." if cedis_qty > 0 else " (sin respaldo en CEDIS).")
+                    ),
+                })
+
+            if cedis_qty > 0 or wh_qty > 0:
+                cat = p["category"]
+                has_sp = store_has_space.get((sid, cat), True)
+                has_exit = len(exit_candidates_by_store_cat.get((sid, cat), [])) > 0
+                if is_top or has_sp or has_exit:
+                    priority = 0 if is_top else (1 if ainfo["obligation"] == "obligatoria" else 2)
+                    reason = (
+                        f"Top de la categoría, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
+                        if is_top
+                        else f"Rota a {other_rate:.1f} pzas/mes exhibido en otras tiendas; {int(round(cedis_qty + wh_qty))} pzas disponibles."
+                    )
+                    enter_candidates.append({
+                        "priority": priority,
+                        "other_rate": other_rate,
+                        "product_id": pid,
+                        "sku": p["sku"],
+                        "name": p["name"],
+                        "category": cat,
+                        "is_top": is_top,
+                        "cedis_available": int(round(cedis_qty)),
+                        "store_warehouse_available": int(round(wh_qty)),
+                        "reason": reason,
+                    })
+
+        enter_candidates.sort(key=lambda x: (x["priority"], -x["other_rate"]))
+        suggested_in_by_store[sid] = enter_candidates[:15]
+
+    # 5. Estado en cada tienda por producto (PM Sec. 16 p. 26: En piso, Falta, Sin espacio, En camino, No aplica)
+    store_status_by_prod: Dict[int, Dict[int, Dict[str, Any]]] = {}
+    for p in products:
+        pid = p["id"]
+        cat = p["category"]
+        per_store: Dict[int, Dict[str, Any]] = {}
+        for st in stores:
+            sid = st["id"]
+            ainfo = allowed_by_prod[pid][sid]
+            f_qty = floor_qty_by_prod_store[pid].get(sid, 0.0)
+            wh_qty = wh_qty_by_prod_store[pid].get(sid, 0.0)
+            in_transit = en_camino_exh.get((pid, sid), 0.0) > 0 or (pid, sid) in reserved_pairs
+            has_sp = store_has_space.get((sid, cat), True) or len(exit_candidates_by_store_cat.get((sid, cat), [])) > 0
+
+            if f_qty > 0:
+                st_label = "En piso"
+            elif not ainfo["allowed"]:
+                st_label = "No aplica"
+            elif in_transit:
+                st_label = "En camino"
+            elif not has_sp:
+                st_label = "Sin espacio"
+            else:
+                st_label = "Falta"
+
+            exit_c = (exit_candidates_by_store_cat.get((sid, cat)) or [None])[0]
+            per_store[sid] = {
+                "store_id": sid,
+                "store_code": st["code"],
+                "store_name": st["name"],
+                "allowed": ainfo["allowed"],
+                "obligation": ainfo["obligation"],
+                "state": st_label,
+                "floor_qty": int(round(f_qty)),
+                "warehouse_qty": int(round(wh_qty)),
+                "days_on_floor_no_sale": days_no_sale_by_prod_store[pid].get(sid, 0),
+                "has_space_or_exit": has_sp,
+                "exit_candidate": (
+                    {"product_id": exit_c["product_id"], "sku": exit_c["sku"], "name": exit_c["name"]}
+                    if (exit_c and ainfo["allowed"])
+                    else None
+                ),
+            }
+        store_status_by_prod[pid] = per_store
+
+    # 6. Comparativa Nuevo contra viejo (PM Sec. 9.6)
+    substitute_comparisons: Dict[int, Dict[str, Any]] = {}
+    for p in products:
+        rep_id = p.get("replaces_product_id")
+        if not rep_id or rep_id not in products_by_id:
+            continue
+        pid = p["id"]
+        old_p = products_by_id[rep_id]
+        new_s = sales_by_prod.get(pid, {})
+        old_s = sales_by_prod.get(rep_id, {})
+
+        new_first = parse_date(p.get("first_exhibition_date"))
+        age_days = max(30, (as_of - new_first).days) if new_first else 90
+        new_rate = new_s.get("pieces_per_month_exhibited_6m_numeric", 0.0) or new_s.get("avg_monthly_sales", 0.0)
+        old_rate = old_s.get("pieces_per_month_exhibited_12m_numeric", 0.0) or old_s.get("avg_monthly_sales", 0.0)
+        new_disc = new_s.get("avg_discount_6m", float(p.get("current_discount_pct") or 20.0))
+        old_disc = old_s.get("avg_discount_12m", float(old_p.get("current_discount_pct") or 20.0))
+        new_margin = new_s.get("margin_generated_12m", 0.0)
+        old_margin = old_s.get("margin_generated_12m", 0.0)
+
+        new_stores_rot = [
+            d["store_name"] for d in (new_s.get("per_store_sales") or {}).values() if d["units_12m"] > 0
+        ]
+        old_stores_rot = [
+            d["store_name"] for d in (old_s.get("per_store_sales") or {}).values() if d["units_12m"] > 0
+        ]
+
+        if old_rate > 0:
+            ratio = new_rate / old_rate
+            if ratio >= 1.10:
+                rating = "mejor"
+            elif ratio <= 0.90:
+                rating = "peor"
+            else:
+                rating = "igual"
+        else:
+            rating = "mejor" if new_rate > 0 else "igual"
+
+        substitute_comparisons[pid] = {
+            "new_product_id": pid,
+            "new_sku": p["sku"],
+            "new_name": p["name"],
+            "old_product_id": rep_id,
+            "old_sku": old_p["sku"],
+            "old_name": old_p["name"],
+            "comparison_age_days": age_days,
+            "new_rate": round(new_rate, 2),
+            "old_rate": round(old_rate, 2),
+            "new_avg_discount": round(new_disc, 1),
+            "old_avg_discount": round(old_disc, 1),
+            "new_margin_generated": round(new_margin, 2),
+            "old_margin_generated": round(old_margin, 2),
+            "new_stores_rotating": new_stores_rot,
+            "old_stores_rotating": old_stores_rot,
+            "rating": rating,
+            "comment": (
+                f"A {age_days} días de edad, {p['name']} rota {new_rate:.1f} pzas/mes vs "
+                f"{old_rate:.1f} pzas/mes de {old_p['name']} ({rating})."
+            ),
+        }
+
+    return {
+        "stores": stores,
+        "store_occupation": dict(store_occupation),
+        "allowed_by_product": allowed_by_prod,
+        "store_status_by_product": store_status_by_prod,
+        "days_no_sale_by_product_store": dict(days_no_sale_by_prod_store),
+        "max_days_no_sale_by_product": max_days_no_sale_by_prod,
+        "repair_qty_by_product": dict(repair_qty_by_prod),
+        "repair_days_by_product": repair_days_by_prod,
+        "trial_eval_by_product": trial_eval_by_prod,
+        "suggested_out_by_store": dict(suggested_out_by_store),
+        "suggested_in_by_store": dict(suggested_in_by_store),
+        "top_missing_by_store": dict(top_missing_by_store),
+        "substitute_comparisons": substitute_comparisons,
+    }
+
+
+def _sem(color: str, label: str, detail: str, action: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "color": color,
+        "label": label,
+        "icon": SEMAPHORE_ICONS[color],
+        "detail": detail,
+        "action": action if color == "rojo" else None,
+    }
+
+
+def evaluate_semaphores_and_alerts(
+    product: Dict[str, Any],
+    sales_info: Dict[str, Any],
+    repl_info: Dict[str, Any],
+    disc_info: Dict[str, Any],
+    exh_state: Dict[str, Any],
+    budget_cat_info: Optional[Dict[str, Any]],
+    params: ParamResolver,
+    has_photos: Dict[str, bool],
+    as_of: date,
+) -> Dict[str, Any]:
+    """Calcula los 9 indicadores de Semáforo (PM Sec. 8) y todas las alertas (PM Sec. 9.7 + 16 + D2)."""
+    pid = product["id"]
+    cat = product["category"]
+    status = product["status"]
+    days_per_month = float(params("days_per_month"))
+
+    avail_amber = int(params("semaphore_availability_amber_days", category=cat))
+    overstock_days = int(params("overstock_days", category=cat))
+    excess_red_days = int(params("semaphore_excess_red_days", category=cat))
+    floor_amber_days = int(params("semaphore_floor_amber_days", category=cat))
+    rez_cand_days = int(params("rezagado_candidate_days", category=cat))
+    baja_days = int(params("baja_suggestion_days", category=cat))
+    margin_green_pct = float(params("semaphore_margin_green_pct", category=cat))
+    margin_floor_pct = float(params("maestra_min_margin_pct", category=cat))
+    budget_amber_pct = float(params("semaphore_budget_amber_pct", category=cat))
+    trial_amber_pct = float(params("semaphore_trial_amber_pct", category=cat))
+    trial_pass_pct = float(params("trial_to_maestra_ratio_pct", category=cat))
+    repair_amber_days = int(params("semaphore_repair_amber_days", category=cat))
+    repair_red_days = int(params("repair_alert_days", category=cat))
+    new_days = int(params("new_product_inheritance_days", category=cat))
+
+    cov_months = repl_info.get("coverage_months")
+    cov_days = (cov_months * days_per_month) if cov_months is not None else None
+    lead_days = int(repl_info.get("lead_time_days") or 0)
+    next_arrival_days = repl_info.get("next_arrival_days")
+    horizon_days = next_arrival_days if next_arrival_days is not None else lead_days
+    avail_today = float(repl_info.get("available_today") or 0.0)
+    incoming_qty = float(repl_info.get("incoming_for_inventory") or 0.0)
+    suggested_qty = int(repl_info.get("suggested_order_qty") or 0)
+    missing_req = repl_info.get("missing_required_fields") or []
+    is_top = bool(sales_info.get("is_top", False))
+
+    # 1. Disponibilidad
+    if missing_req or status in ("Candidato", "Sin definir"):
+        ind_disp = _sem("gris", "Sin datos", "Faltan datos obligatorios para evaluar disponibilidad.")
+    elif status in ("Rezagado", "Outlet", "Baja", "Bajo pedido"):
+        ind_disp = _sem("verde", "No aplica", f"Estatus {status} fuera de resurtido.")
+    else:
+        has_demand = sales_info.get("weighted_monthly_demand", 0.0) > 0 or sales_info.get("units_12m_clean", 0.0) > 0
+        if avail_today <= 0 and has_demand:
+            # Regla 17.4: si sugerido == 0 porque orden viene tarde -> "Dar seguimiento"
+            act = "Dar seguimiento" if (suggested_qty == 0 and incoming_qty > 0) else "Pedir"
+            ind_disp = _sem("rojo", "Sin existencia", "0 piezas disponibles con demanda activa.", act)
+        elif cov_days is not None and cov_days < horizon_days:
+            act = "Dar seguimiento" if (suggested_qty == 0 and incoming_qty > 0) else "Pedir"
+            ind_disp = _sem(
+                "rojo",
+                "Se agota antes de llegada",
+                f"Cobertura {cov_months:.1f} meses menor a {horizon_days / days_per_month:.1f} meses de llegada.",
+                act,
+            )
+        elif cov_days is not None and cov_days < (horizon_days + avail_amber):
+            ind_disp = _sem(
+                "ámbar",
+                "Margen ajustado",
+                f"Menos de {avail_amber} días de margen hasta próxima llegada ({cov_months:.1f} meses).",
+            )
+        else:
+            ind_disp = _sem("verde", "Sano", "Alcanza hasta la próxima llegada con margen suficiente.")
+
+    # 2. Exceso
+    total_phys = float(repl_info.get("total_physical_sellable") or 0.0)
+    u12 = float(sales_info.get("units_12m_clean") or 0.0)
+    if missing_req:
+        ind_exc = _sem("gris", "Sin datos", "Faltan datos para calcular exceso.")
+    elif total_phys > 0 and u12 <= 0 and status not in ("Candidato", "Prueba"):
+        ind_exc = _sem("rojo", "Sin venta en 12 meses", f"{int(round(total_phys))} pzas sin venta en 12 meses.", "Enviar a liberación")
+    elif cov_days is not None and cov_days > excess_red_days:
+        ind_exc = _sem(
+            "rojo",
+            "Exceso crítico",
+            f"Cobertura de {cov_months:.1f} meses (mayor a {excess_red_days / days_per_month:.1f} meses).",
+            "Enviar a liberación",
+        )
+    elif cov_days is not None and cov_days > overstock_days:
+        ind_exc = _sem(
+            "ámbar",
+            "Sobrestock",
+            f"Cobertura de {cov_months:.1f} meses ({overstock_days / days_per_month:.1f} a {excess_red_days / days_per_month:.1f} meses).",
+        )
+    else:
+        ind_exc = _sem("verde", "Sano", "Cobertura dentro del rango objetivo.")
+
+    # 3. Días en piso sin venta
+    dns = exh_state["max_days_no_sale_by_product"].get(pid, 0)
+    if dns >= rez_cand_days:
+        ind_dns = _sem("rojo", f"{dns} días sin venta", f"Acumula {dns} días en piso sin venta.", "Mover de tienda o pasar a rezagado")
+    elif dns >= floor_amber_days:
+        ind_dns = _sem("ámbar", f"{dns} días sin venta", f"Entre {floor_amber_days} y {rez_cand_days - 1} días en piso sin venta.")
+    else:
+        ind_dns = _sem("verde", "Sano", f"{dns} días sin venta en piso.")
+
+    # 4. Exhibición
+    st_map = exh_state["store_status_by_product"].get(pid, {})
+    mandatory_stores = [s for s in st_map.values() if s["obligation"] == "obligatoria"]
+    allowed_stores = [s for s in st_map.values() if s["allowed"]]
+    on_floor_any = any(s["state"] == "En piso" for s in st_map.values())
+    missing_mandatory = [s for s in mandatory_stores if s["state"] != "En piso"]
+    no_space_mandatory = [s for s in mandatory_stores if s["state"] == "Sin espacio"]
+
+    if not allowed_stores and status in ("Sin definir", "Candidato"):
+        ind_exh = _sem("gris", "Sin definir", "Sin tiendas permitidas configuradas.")
+    elif total_phys > 0 and allowed_stores and not on_floor_any:
+        ind_exh = _sem("rojo", "No exhibido", "Tiene existencia pero no está en piso en ninguna tienda permitida.", "Exhibir")
+    elif missing_mandatory:
+        names = ", ".join(s["store_name"] for s in missing_mandatory)
+        ind_exh = _sem("ámbar", "Falta en tienda obligatoria", f"Falta en piso en: {names}.")
+    else:
+        ind_exh = _sem("verde", "Exhibido completo", "Exhibido en todas las tiendas obligatorias.")
+
+    # 5. Margen en Exhibición Maestra
+    curr_margin = float(disc_info.get("current_margin_supplier_pct") or 0.0)
+    if status != "Maestra":
+        ind_mgn = _sem("verde", "No aplica", f"Piso de margen aplica a Maestra (margen actual {curr_margin:.1f}%).")
+    elif float(product.get("cost") or 0.0) <= 0:
+        ind_mgn = _sem("gris", "Sin costo", "Falta costo de proveedor.")
+    elif float(product.get("list_price") or 0.0) <= 0:
+        ind_mgn = _sem("gris", "Sin precio de lista", "Falta precio de lista para calcular margen.")
+    elif curr_margin < margin_floor_pct:
+        ind_mgn = _sem("rojo", f"Margen {curr_margin:.1f}%", f"Debajo del piso de {margin_floor_pct:.0f}% en Maestra.", "Revisar precio o descuento")
+    elif curr_margin < margin_green_pct:
+        ind_mgn = _sem("ámbar", f"Margen {curr_margin:.1f}%", f"Entre {margin_floor_pct:.0f}% y {margin_green_pct:.0f}% sobre costo proveedor.")
+    else:
+        ind_mgn = _sem("verde", f"Margen {curr_margin:.1f}%", "Margen saludable sobre costo proveedor.")
+
+    # 6. Presupuesto de categoría
+    if budget_cat_info:
+        used_pct = float(budget_cat_info.get("used_pct") or 0.0)
+        avail_b = float(budget_cat_info.get("available") or 0.0)
+        if avail_b < 0 or used_pct > 100.0:
+            ind_bud = _sem("rojo", "Excedido", f"Presupuesto de {cat} excedido ({used_pct:.0f}% usado).", "Ver lista de liberación")
+        elif used_pct >= budget_amber_pct:
+            ind_bud = _sem("ámbar", f"{used_pct:.0f}% usado", f"Presupuesto de {cat} entre {budget_amber_pct:.0f}% y 100%.")
+        else:
+            ind_bud = _sem("verde", f"{used_pct:.0f}% usado", f"Presupuesto de {cat} disponible.")
+    else:
+        ind_bud = _sem("gris", "Sin datos", "Sin cálculo de presupuesto.")
+
+    # 7. Producto en prueba
+    te = exh_state["trial_eval_by_product"].get(pid)
+    if te:
+        if te["ratio_pct"] >= trial_pass_pct:
+            ind_tri = _sem("verde", f"Prueba {te['ratio_pct']:.0f}%", te["recommendation"])
+        elif te["at_close"] and te["ratio_pct"] < trial_amber_pct:
+            ind_tri = _sem("rojo", f"Prueba {te['ratio_pct']:.0f}%", te["recommendation"], "Extender o sacar")
+        else:
+            ind_tri = _sem("ámbar", f"Prueba {te['ratio_pct']:.0f}%", te["recommendation"])
+    else:
+        ind_tri = _sem("verde", "No aplica", "Producto fuera de estatus Prueba.")
+
+    # 8. Orden con proveedor
+    has_overdue_90 = bool(repl_info.get("has_overdue_po_90d", False))
+    has_overdue = bool(repl_info.get("has_overdue_po", False))
+    if has_overdue_90:
+        ind_po = _sem(
+            "rojo",
+            "Orden vencida más de 90 días",
+            f"Orden vencida hace más de {int(params('exclude_po_overdue_days'))} días (excluida del inventario por llegar).",
+            "Cancelar orden",
+        )
+    elif has_overdue:
+        ind_po = _sem("rojo", "Orden atrasada", "Fecha compromiso vencida con proveedor.", "Dar seguimiento")
+    elif incoming_qty > 0 and ind_disp["color"] == "ámbar":
+        ind_po = _sem("ámbar", "Cobertura baja en tránsito", "Orden en fecha pero cobertura ajustada.")
+    else:
+        ind_po = _sem("verde", "En tiempo", "Sin atrasos en órdenes abiertas.")
+
+    # 9. Reparaciones
+    rep_qty = exh_state["repair_qty_by_product"].get(pid, 0.0)
+    rep_days = exh_state["repair_days_by_product"].get(pid, 0)
+    if rep_qty > 0 and rep_days > repair_red_days:
+        ind_rep = _sem("rojo", f"Reparación {rep_days}d", f"{int(round(rep_qty))} pza(s) con más de {repair_red_days} días en reparación.", "Resolver o rematar")
+    elif rep_qty > 0 and rep_days >= repair_amber_days:
+        ind_rep = _sem("ámbar", f"Reparación {rep_days}d", f"{int(round(rep_qty))} pza(s) entre {repair_amber_days} y {repair_red_days} días.")
+    else:
+        ind_rep = _sem("verde", "Sano", "Sin piezas detenidas en reparación.")
+
+    indicators = {
+        "disponibilidad": ind_disp,
+        "exceso": ind_exc,
+        "dias_sin_venta": ind_dns,
+        "exhibicion": ind_exh,
+        "margen_maestra": ind_mgn,
+        "presupuesto": ind_bud,
+        "prueba": ind_tri,
+        "orden_proveedor": ind_po,
+        "reparaciones": ind_rep,
+    }
+
+    # Semáforo general del producto (el más grave entre los propios del producto; no cuenta presupuesto salvo que afecte)
+    own_keys = [
+        "disponibilidad", "exceso", "dias_sin_venta", "exhibicion",
+        "margen_maestra", "prueba", "orden_proveedor", "reparaciones",
+    ]
+    worst_ind = max((indicators[k] for k in own_keys), key=lambda x: SEMAPHORE_SEVERITY[x["color"]])
+    overall = dict(worst_ind)
+
+    # Lista de alertas (PM Sec. 9.7 + Sec. 16 + D2)
+    alerts: List[Dict[str, Any]] = []
+
+    def _add_alert(name: str, severity: str, detail: str, actions: Optional[List[str]] = None) -> None:
+        alerts.append({"name": name, "severity": severity, "detail": detail, "actions": actions or []})
+
+    if is_top and avail_today <= 0:
+        _add_alert("Top en quiebre", "rojo", "Producto Top sin existencia disponible.", ["Pedir"])
+    elif ind_disp["color"] == "rojo" or (is_top and cov_days is not None and cov_days < avail_amber):
+        _add_alert("Quiebre próximo", "rojo", ind_disp["detail"], [ind_disp["action"] or "Pedir"])
+
+    if not missing_req and ((cov_days is not None and cov_days > overstock_days) or (total_phys > 0 and u12 <= 0 and status not in ("Candidato", "Prueba", "Sin definir"))):
+        _add_alert("Sobrestock", "rojo" if ind_exc["color"] == "rojo" else "ámbar", ind_exc["detail"], ["Enviar a liberación"])
+        if incoming_qty > 0:
+            _add_alert(
+                "Pausar o cancelar orden abierta",
+                "rojo",
+                f"Tiene sobrestock y además {int(round(incoming_qty))} pzas por llegar.",
+                ["Cancelar orden"],
+            )
+
+    if dns >= baja_days:
+        _add_alert("Sugerencia de baja", "rojo", f"{dns} días en piso sin venta (≥{baja_days}).", ["Mover de tienda o pasar a rezagado"])
+    elif dns >= rez_cand_days:
+        _add_alert("Candidato a rezagado", "rojo", f"{dns} días en piso sin venta (≥{rez_cand_days}).", ["Mover de tienda o pasar a rezagado"])
+
+    if ind_exh["color"] == "rojo":
+        _add_alert("No exhibido", "rojo", ind_exh["detail"], ["Exhibir"])
+    if no_space_mandatory:
+        names = ", ".join(s["store_name"] for s in no_space_mandatory)
+        _add_alert("Maestra sin espacio en tienda", "ámbar", f"Exhibición obligatoria sin espacio en: {names}.")
+
+    first_exh_dt = parse_date(product.get("first_exhibition_date"))
+    if first_exh_dt and (as_of - first_exh_dt).days < new_days:
+        _add_alert("Nuevo", "verde", f"Menos de {new_days} días desde primera exhibición.")
+
+    if u12 <= 0 and sales_info.get("stockout_days_6m", 0) >= 30 and total_phys <= 0:
+        _add_alert("Sin venta por falta de existencia", "ámbar", "Sin venta debido a falta de inventario.")
+    elif not missing_req and total_phys > 0 and sales_info.get("units_6m_clean", 0.0) <= 0 and status not in ("Candidato", "Prueba", "Sin definir"):
+        _add_alert("Con existencia y sin venta", "ámbar", f"{int(round(total_phys))} pzas disponibles sin venta en 6 meses.")
+
+    if repl_info.get("is_set_incomplete"):
+        _add_alert("Set incompleto", "ámbar", repl_info.get("set_incomplete_detail") or "Piezas desbalanceadas en set/modular.")
+
+    if ind_mgn["color"] == "rojo":
+        _add_alert("Margen bajo el piso", "rojo", ind_mgn["detail"], ["Revisar precio o descuento"])
+
+    if has_overdue_90:
+        _add_alert(
+            "Orden vencida más de 90 días",
+            "rojo",
+            ind_po["detail"],
+            ["Cancelar orden", "Exigir fecha al proveedor"],
+        )
+    elif has_overdue:
+        _add_alert("Orden atrasada", "rojo", ind_po["detail"], ["Dar seguimiento", "Exigir fecha al proveedor"])
+
+    if sales_info.get("unclassified_peaks_count", 0) > 0:
+        _add_alert("Pico por clasificar", "ámbar", f"{sales_info['unclassified_peaks_count']} pico(s) pendiente(s) de clasificación comercial.")
+
+    if ind_rep["color"] == "rojo":
+        _add_alert("Más de 30 días en reparación", "rojo", ind_rep["detail"], ["Resolver o rematar"])
+
+    if missing_req:
+        _add_alert("Sin datos", "gris", f"Faltan datos obligatorios: {', '.join(missing_req)}.")
+
+    if not has_photos.get("product"):
+        _add_alert("Sin foto", "gris", "Falta foto del producto en el repositorio.")
+
+    return {
+        "overall": overall,
+        "indicators": indicators,
+        "alerts": alerts,
+        "alert_names": [a["name"] for a in alerts],
+    }

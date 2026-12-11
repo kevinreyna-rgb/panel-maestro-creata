@@ -1,0 +1,316 @@
+"""Rutas de autenticación, sesión, perfiles de demostración y suplentes (RBAC D3)."""
+
+from __future__ import annotations
+
+from flask import Blueprint, jsonify, request, session
+
+from connectors.odoo_adapter import get_odoo_adapter
+from db import now_iso
+from routes import auth_required, get_current_user, get_db, invalidate_caches
+from security import (
+    AuthenticationFailedError,
+    PermissionDeniedError,
+    ROLE_LABELS,
+    ValidationSecurityError,
+    authorize_action,
+    check_panel_access,
+    get_active_delegations,
+    get_role_capabilities_matrix,
+    get_user_by_id,
+    get_user_by_username,
+    public_user_view,
+    record_audit,
+    verify_personal_password,
+)
+from seed_data import DEMO_USERS_CREDENTIALS
+from services.github_photos import get_photo_index
+
+auth_bp = Blueprint("auth_api", __name__)
+
+
+def _build_user_payload(conn, user):
+    delegations = get_active_delegations(conn, user["id"])
+    view = public_user_view(user, active_delegations=delegations)
+    view["permissions"] = get_role_capabilities_matrix(conn, user)
+    view["is_sandbox"] = get_odoo_adapter().mode == "sandbox"
+    return view
+
+
+@auth_bp.route("/api/auth/demo-users", methods=["GET"])
+def list_demo_users():
+    """Devuelve perfiles demo SOLO si no existen usuarios reales con correo activo (D3)."""
+    conn = get_db()
+    is_sandbox = get_odoo_adapter().mode == "sandbox"
+    real_cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM users WHERE active = 1 AND username LIKE '%@%'"
+        ).fetchone()[0]
+    )
+    if real_cnt > 0:
+        return jsonify({"users": [], "real_users_active": True, "sandbox_mode": is_sandbox})
+
+    rows = conn.execute(
+        """
+        SELECT u.id, u.username, u.full_name, u.role, u.store_id, u.active,
+               s.code AS store_code, s.name AS store_name
+        FROM users u
+        LEFT JOIN stores s ON s.id = u.store_id
+        WHERE u.active = 1
+        ORDER BY u.id
+        """
+    ).fetchall()
+
+    demo_passwords = {u["username"]: u["password"] for u in DEMO_USERS_CREDENTIALS}
+    users_out = []
+    for r in rows:
+        item = {
+            "id": r["id"],
+            "username": r["username"],
+            "full_name": r["full_name"],
+            "role": r["role"],
+            "role_label": ROLE_LABELS.get(r["role"], r["role"]),
+            "store_id": r["store_id"],
+            "store_code": r["store_code"],
+            "store_name": r["store_name"],
+            "blocked": r["role"] == "asesor_ventas",
+        }
+        if is_sandbox and r["username"] in demo_passwords:
+            item["demo_password_hint"] = demo_passwords[r["username"]]
+        users_out.append(item)
+
+    return jsonify({"users": users_out, "real_users_active": False, "sandbox_mode": is_sandbox})
+
+
+@auth_bp.route("/api/auth/login", methods=["POST"])
+def login():
+    """Autenticación real con correo/usuario (o alt_email) y contraseña personal (PBKDF2)."""
+    data = request.get_json(silent=True) or {}
+    username = (data.get("username") or "").strip().lower()
+    password = data.get("password") or ""
+
+    if not username or not password:
+        raise ValidationSecurityError("Ingresa usuario y contraseña.")
+
+    conn = get_db()
+    user = get_user_by_username(conn, username)
+    if not user or int(user.get("active", 0)) != 1 or not verify_personal_password(user, password):
+        raise AuthenticationFailedError("Usuario o contraseña incorrectos.")
+
+    # Bloqueo estricto para asesor_ventas (403)
+    check_panel_access(user)
+
+    session.clear()
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["role"] = user["role"]
+    session.permanent = True
+
+    record_audit(
+        conn,
+        user=user,
+        entity_type="session",
+        entity_id=user["id"],
+        field_name="login",
+        old_value="",
+        new_value="sesion_iniciada",
+        reason="Inicio de sesión en Panel Maestro",
+    )
+    conn.commit()
+
+    return jsonify(
+        {
+            "ok": True,
+            "user": _build_user_payload(conn, user),
+            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
+        }
+    )
+
+
+@auth_bp.route("/api/auth/logout", methods=["POST"])
+def logout():
+    """Cierra la sesión actual."""
+    conn = get_db()
+    user = get_current_user(conn)
+    if user:
+        record_audit(
+            conn,
+            user=user,
+            entity_type="session",
+            entity_id=user["id"],
+            field_name="logout",
+            old_value="sesion_iniciada",
+            new_value="sesion_cerrada",
+            reason="Cierre de sesión",
+        )
+        conn.commit()
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@auth_bp.route("/api/me", methods=["GET"])
+def me():
+    """Devuelve el usuario autenticado, su matriz de permisos y estado del entorno."""
+    conn = get_db()
+    user = get_current_user(conn)
+    if not user:
+        return jsonify({"authenticated": False, "user": None, "sandbox_mode": True}), 401
+
+    check_panel_access(user)
+    photo_status = get_photo_index().get_status()
+    odoo_status = get_odoo_adapter().get_status(conn)
+    return jsonify(
+        {
+            "authenticated": True,
+            "user": _build_user_payload(conn, user),
+            "sandbox_mode": odoo_status["is_sandbox"],
+            "odoo_status": odoo_status,
+            "photos_sync": {
+                "repo": photo_status["repo"],
+                "indexed_files": photo_status["indexed_files"],
+                "indexed_keys": photo_status["indexed_keys"],
+                "indexed_count": photo_status["indexed_files"],
+                "last_sync_at": photo_status["last_sync_at"],
+                "last_error": photo_status["last_error"],
+            },
+        }
+    )
+
+
+@auth_bp.route("/api/auth/delegates", methods=["GET"])
+@auth_required("configuracion")
+def list_auth_delegates():
+    """Lista las suplencias registradas."""
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT d.*,
+               u1.username AS delegator_username, u1.full_name AS delegator_full_name, u1.role AS delegator_role,
+               u2.username AS delegate_username, u2.full_name AS delegate_full_name, u2.role AS delegate_role
+        FROM approval_delegates d
+        JOIN users u1 ON u1.id = d.delegator_user_id
+        JOIN users u2 ON u2.id = d.delegate_user_id
+        ORDER BY d.active DESC, d.start_date DESC, d.id DESC
+        """
+    ).fetchall()
+    return jsonify({"delegates": [dict(r) for r in rows]})
+
+
+@auth_bp.route("/api/auth/delegates", methods=["POST"])
+@auth_required("configuracion")
+def save_auth_delegate():
+    """Crea o desactiva un suplente de aprobación con vigencia de fechas (protegido)."""
+    from flask import g
+
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    auth_info = authorize_action(
+        conn,
+        user,
+        "admin_manage_delegates",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+
+    delegate_record_id = data.get("id")
+    if delegate_record_id and data.get("action") == "deactivate":
+        existing = conn.execute(
+            "SELECT * FROM approval_delegates WHERE id = ?", (int(delegate_record_id),)
+        ).fetchone()
+        if not existing:
+            raise ValidationSecurityError("Suplencia no encontrada.")
+        conn.execute(
+            "UPDATE approval_delegates SET active = 0 WHERE id = ?", (int(delegate_record_id),)
+        )
+        record_audit(
+            conn,
+            user=user,
+            entity_type="approval_delegate",
+            entity_id=int(delegate_record_id),
+            field_name="active",
+            old_value="1",
+            new_value="0",
+            reason=auth_info["reason"],
+            on_behalf_of=auth_info["on_behalf_of"],
+        )
+        conn.commit()
+        invalidate_caches()
+        return jsonify({"ok": True, "id": int(delegate_record_id), "active": False})
+
+    delegator_user_id = data.get("delegator_user_id") or user["id"]
+    delegate_user_id = data.get("delegate_user_id")
+    start_date = (data.get("start_date") or data.get("valid_from") or "").strip()
+    end_date = (data.get("end_date") or data.get("valid_to") or "").strip()
+    scope_role = (data.get("scope_role") or "").strip()
+
+    if not delegator_user_id or not delegate_user_id or not start_date or not end_date:
+        raise ValidationSecurityError(
+            "Faltan datos obligatorios: titular, suplente, fecha de inicio y fecha de fin."
+        )
+    if int(delegator_user_id) == int(delegate_user_id):
+        raise ValidationSecurityError("El suplente no puede ser el mismo usuario titular.")
+    if start_date > end_date:
+        raise ValidationSecurityError("La fecha de inicio no puede ser posterior a la fecha de fin.")
+
+    delegator = get_user_by_id(conn, int(delegator_user_id))
+    delegate = get_user_by_id(conn, int(delegate_user_id))
+    if not delegator or not delegate:
+        raise ValidationSecurityError("Titular o suplente no encontrado.")
+    if delegate["role"] == "asesor_ventas":
+        raise PermissionDeniedError("Un asesor de ventas no puede ser suplente en el Panel Maestro.")
+
+    if not scope_role:
+        scope_role = delegator["role"]
+    if scope_role not in ("direccion", "gerente_comercial"):
+        raise ValidationSecurityError(
+            "Solo se pueden configurar suplentes de aprobación para Dirección o Gerente comercial."
+        )
+    if user["role"] != "administrador" and user["id"] != delegator["id"]:
+        raise PermissionDeniedError("Solo el titular o el administrador pueden configurar esta suplencia.")
+
+    cur = conn.execute(
+        """
+        INSERT INTO approval_delegates (
+            delegator_user_id, delegate_user_id, scope_role,
+            start_date, end_date, active, reason, created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+        """,
+        (
+            int(delegator_user_id),
+            int(delegate_user_id),
+            scope_role,
+            start_date,
+            end_date,
+            auth_info["reason"],
+            user["username"],
+            now_iso(),
+        ),
+    )
+    new_id = int(cur.lastrowid)
+    record_audit(
+        conn,
+        user=user,
+        entity_type="approval_delegate",
+        entity_id=new_id,
+        field_name="delegate_assigned",
+        old_value="",
+        new_value=f"{delegate['username']} suple a {delegator['username']} ({scope_role}) {start_date}..{end_date}",
+        reason=auth_info["reason"],
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    invalidate_caches()
+    return jsonify(
+        {
+            "ok": True,
+            "delegate": {
+                "id": new_id,
+                "delegator_user_id": int(delegator_user_id),
+                "delegate_user_id": int(delegate_user_id),
+                "scope_role": scope_role,
+                "start_date": start_date,
+                "end_date": end_date,
+                "active": 1,
+            },
+        }
+    ), 201

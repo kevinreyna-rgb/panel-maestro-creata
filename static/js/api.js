@@ -1,0 +1,465 @@
+/* ==========================================================================
+   api.js — Cliente HTTP con AbortController, caché SWR en memoria, utilidades
+   de formato y componentes base (imágenes lazy/async + esqueletos sin texto)
+   ========================================================================== */
+
+(function (window) {
+  'use strict';
+
+  const READONLY_POST_URLS = new Set([
+    '/api/budget/simulate',
+    '/api/config/parameters/preview',
+  ]);
+
+  const API = {
+    _cache: new Map(), // fullUrl -> { data, sig, ts }
+    _controllers: new Map(), // key -> AbortController
+    _defaultTtlMs: 90000,
+
+    buildUrl(url, params) {
+      let fullUrl = url;
+      if (params) {
+        const qs = new URLSearchParams();
+        Object.keys(params)
+          .sort()
+          .forEach((k) => {
+            const v = params[k];
+            if (v !== undefined && v !== null && v !== '') {
+              qs.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+            }
+          });
+        const str = qs.toString();
+        if (str) fullUrl += (fullUrl.includes('?') ? '&' : '?') + str;
+      }
+      return fullUrl;
+    },
+
+    isAbortError(err) {
+      return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+    },
+
+    abort(key) {
+      const ctrl = this._controllers.get(key);
+      if (ctrl) {
+        try { ctrl.abort(); } catch (_) {}
+        this._controllers.delete(key);
+      }
+    },
+
+    abortAll() {
+      this._controllers.forEach((ctrl) => {
+        try { ctrl.abort(); } catch (_) {}
+      });
+      this._controllers.clear();
+    },
+
+    invalidateCache(prefix) {
+      if (!prefix) {
+        this._cache.clear();
+        return;
+      }
+      Array.from(this._cache.keys()).forEach((k) => {
+        if (k.startsWith(prefix)) this._cache.delete(k);
+      });
+    },
+
+    getCached(url, params, maxAgeMs) {
+      const fullUrl = this.buildUrl(url, params);
+      const entry = this._cache.get(fullUrl);
+      if (!entry) return null;
+      const limit = maxAgeMs !== undefined ? maxAgeMs : this._defaultTtlMs;
+      if (limit > 0 && Date.now() - entry.ts > limit) return null;
+      return entry.data;
+    },
+
+    _setCache(fullUrl, data) {
+      let sig = '';
+      try { sig = JSON.stringify(data); } catch (_) { sig = String(Date.now()); }
+      const prev = this._cache.get(fullUrl);
+      const changed = !prev || prev.sig !== sig;
+      this._cache.set(fullUrl, { data, sig, ts: Date.now() });
+      // Limitar tamaño máximo del caché en memoria
+      if (this._cache.size > 120) {
+        const oldestKey = this._cache.keys().next().value;
+        if (oldestKey) this._cache.delete(oldestKey);
+      }
+      return changed;
+    },
+
+    async request(url, options) {
+      const opts = Object.assign(
+        {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: {},
+        },
+        options || {}
+      );
+
+      if (opts.body && !(opts.body instanceof FormData) && typeof opts.body === 'object') {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(opts.body);
+      }
+
+      const resp = await fetch(url, opts);
+      const ct = resp.headers.get('content-type') || '';
+      let data = null;
+      if (ct.includes('application/json')) {
+        data = await resp.json();
+      } else {
+        data = await resp.text();
+      }
+
+      if (!resp.ok) {
+        const err = new Error(
+          (data && data.error) || (typeof data === 'string' && data) || `Error HTTP ${resp.status}`
+        );
+        err.status = resp.status;
+        err.code = data && data.code ? data.code : null;
+        err.payload = data;
+        const cleanPath = String(url || '').split('?')[0];
+        if (
+          resp.status === 401 &&
+          err.code !== 'invalid_password' &&
+          cleanPath !== '/api/auth/login' &&
+          window.App &&
+          typeof window.App.onUnauthorized === 'function'
+        ) {
+          window.App.onUnauthorized();
+        }
+        throw err;
+      }
+
+      const method = String(opts.method || 'GET').toUpperCase();
+      if ((method === 'POST' || method === 'DELETE' || method === 'PUT' || method === 'PATCH') && !READONLY_POST_URLS.has(url.split('?')[0])) {
+        this.invalidateCache();
+      }
+
+      return data;
+    },
+
+    async get(url, params, opts) {
+      const fullUrl = this.buildUrl(url, params);
+      const data = await this.request(fullUrl, Object.assign({ method: 'GET' }, opts || {}));
+      if (!opts || opts.cache !== false) {
+        this._setCache(fullUrl, data);
+      }
+      return data;
+    },
+
+    async getCancellable(key, url, params, opts) {
+      this.abort(key);
+      const ctrl = new AbortController();
+      this._controllers.set(key, ctrl);
+      const fullUrl = this.buildUrl(url, params);
+      try {
+        const data = await this.request(fullUrl, Object.assign({ method: 'GET', signal: ctrl.signal }, opts || {}));
+        if (!opts || opts.cache !== false) {
+          this._setCache(fullUrl, data);
+        }
+        return data;
+      } finally {
+        if (this._controllers.get(key) === ctrl) {
+          this._controllers.delete(key);
+        }
+      }
+    },
+
+    /**
+     * Stale-While-Revalidate con cancelación automática:
+     * 1) Si existe en caché en memoria, invoca `onData(cached, true)` al instante (0 ms).
+     * 2) Lanza GET cancelable en segundo plano y solo vuelve a invocar `onData(fresh, false)`
+     *    si no había caché o si el contenido realmente cambió.
+     */
+    async fetchSWR(key, url, params, { onData, onError, maxAgeMs } = {}) {
+      const fullUrl = this.buildUrl(url, params);
+      const cached = this.getCached(url, params, maxAgeMs !== undefined ? maxAgeMs : 300000);
+      let hadCache = false;
+      if (cached && typeof onData === 'function') {
+        hadCache = true;
+        onData(cached, true);
+      }
+
+      this.abort(key);
+      const ctrl = new AbortController();
+      this._controllers.set(key, ctrl);
+
+      try {
+        const fresh = await this.request(fullUrl, { method: 'GET', signal: ctrl.signal });
+        const changed = this._setCache(fullUrl, fresh);
+        if ((!hadCache || changed) && typeof onData === 'function') {
+          onData(fresh, false);
+        }
+        return fresh;
+      } catch (err) {
+        if (this.isAbortError(err)) return null;
+        if (!hadCache) {
+          if (typeof onError === 'function') onError(err);
+          else throw err;
+        }
+        return null;
+      } finally {
+        if (this._controllers.get(key) === ctrl) {
+          this._controllers.delete(key);
+        }
+      }
+    },
+
+    post(url, body) {
+      return this.request(url, { method: 'POST', body });
+    },
+
+    del(url) {
+      return this.request(url, { method: 'DELETE' });
+    },
+
+    /* ---- Auth ---- */
+    getDemoUsers() { return this.get('/api/auth/demo-users', null, { cache: false }); },
+    login(username, password) { return this.post('/api/auth/login', { username, password }); },
+    logout() { return this.post('/api/auth/logout', {}); },
+    me() { return this.get('/api/me', null, { cache: false }); },
+
+    /* ---- Inicio y Panel Maestro ---- */
+    getInicio(key) { return key ? this.getCancellable(key, '/api/inicio') : this.get('/api/inicio'); },
+    getPanel(params, key) { return key ? this.getCancellable(key, '/api/panel', params) : this.get('/api/panel', params); },
+    getProduct(id, params, key) {
+      const u = `/api/products/${encodeURIComponent(id)}`;
+      return key ? this.getCancellable(key, u, params) : this.get(u, params);
+    },
+    editPanel(payload) { return this.post('/api/panel/edit', payload); },
+    undoPanel(undoToken) { return this.post('/api/panel/undo', undoToken ? { undo_token: undoToken } : {}); },
+    getViews() { return this.get('/api/views'); },
+    saveView(payload) { return this.post('/api/views', payload); },
+    deleteView(id) { return this.del(`/api/views/${encodeURIComponent(id)}`); },
+    createProduct(payload) { return this.post('/api/products', payload); },
+    addComment(productId, payload) { return this.post(`/api/products/${encodeURIComponent(productId)}/comments`, payload); },
+    sendAnalysisFeedback(productId, payload) { return this.post(`/api/products/${encodeURIComponent(productId)}/analysis-feedback`, payload); },
+    syncPhotos() { return this.post('/api/photos/sync', {}); },
+    exportExcelUrl(params) {
+      const qs = new URLSearchParams();
+      if (params) {
+        Object.keys(params).forEach((k) => {
+          const v = params[k];
+          if (v !== undefined && v !== null && v !== '') {
+            qs.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+          }
+        });
+      }
+      const str = qs.toString();
+      return '/api/export/excel' + (str ? '?' + str : '');
+    },
+
+    /* ---- Presupuesto y Pedidos ---- */
+    getBudget(key) { return key ? this.getCancellable(key, '/api/budget') : this.get('/api/budget'); },
+    simulateBudget(payload) { return this.post('/api/budget/simulate', payload); },
+    applyBudgetSimulator(payload) { return this.post('/api/budget/apply-simulator', payload); },
+    submitProposal(payload) { return this.post('/api/proposals/submit', payload); },
+    getProposalPreview(proposalId) { return this.get('/api/proposals/preview', proposalId ? { proposal_id: proposalId } : null); },
+    decideProposal(id, payload) { return this.post(`/api/proposals/${encodeURIComponent(id)}/decide`, payload); },
+    cancelOrder(id, payload) { return this.post(`/api/orders/${encodeURIComponent(id)}/cancel`, payload); },
+    requestOrderDate(id, payload) { return this.post(`/api/orders/${encodeURIComponent(id)}/request-date`, payload); },
+
+    /* ---- Promociones ---- */
+    getPromotions(key) { return key ? this.getCancellable(key, '/api/promotions') : this.get('/api/promotions'); },
+    schedulePromotion(payload) { return this.post('/api/promotions/schedule', payload); },
+    applyDynamicPromotion(payload) { return this.post('/api/promotions/apply-dynamic', payload); },
+    actRezagado(id, payload) { return this.post(`/api/promotions/rezagados/${encodeURIComponent(id)}`, payload); },
+    cancelPromoBatch(id, payload) { return this.post(`/api/promotions/batches/${encodeURIComponent(id)}/cancel`, payload); },
+    printablePromoBatchUrl(id) { return `/api/promotions/batches/${encodeURIComponent(id)}/printable`; },
+
+    /* ---- Tiendas ---- */
+    getStores(storeId, key) {
+      const p = storeId ? { store_id: storeId } : null;
+      return key ? this.getCancellable(key, '/api/stores', p) : this.get('/api/stores', p);
+    },
+    compareStores(key) { return key ? this.getCancellable(key, '/api/stores/compare') : this.get('/api/stores/compare'); },
+    moveFloor(payload) { return this.post('/api/stores/move-floor', payload); },
+    notifyStockout(payload) { return this.post('/api/stores/stockout-notice', payload); },
+    submitExchange(payload) { return this.post('/api/exchanges/submit', payload); },
+    approveExchange(id, payload) { return this.post(`/api/exchanges/${encodeURIComponent(id)}/approve`, payload); },
+
+    /* ---- Análisis y Picos ---- */
+    getAnalytics(report, key) {
+      const p = report ? { report } : null;
+      return key ? this.getCancellable(key, '/api/analytics', p) : this.get('/api/analytics', p);
+    },
+    getPeaks(key) { return key ? this.getCancellable(key, '/api/peaks') : this.get('/api/peaks'); },
+    classifyPeak(id, payload) { return this.post(`/api/peaks/${encodeURIComponent(id)}/classify`, payload); },
+
+    /* ---- Configuración ---- */
+    getParameters(key) { return key ? this.getCancellable(key, '/api/config/parameters') : this.get('/api/config/parameters'); },
+    previewParameter(payload) { return this.post('/api/config/parameters/preview', payload); },
+    updateParameter(payload) { return this.post('/api/config/parameters/update', payload); },
+    getUsers() { return this.get('/api/config/users'); },
+    saveUser(payload) { return this.post('/api/config/users', payload); },
+    getDelegates() { return this.get('/api/config/delegates'); },
+    saveDelegate(payload) { return this.post('/api/config/delegates', payload); },
+    getAuditLog(params, key) { return key ? this.getCancellable(key, '/api/config/audit-log', params) : this.get('/api/config/audit-log', params); },
+    exportAuditLogUrl(params, format) {
+      const p = Object.assign({}, params || {}, { format: format || 'csv' });
+      const qs = new URLSearchParams();
+      Object.keys(p).forEach((k) => {
+        if (p[k] !== undefined && p[k] !== null && p[k] !== '') qs.append(k, String(p[k]));
+      });
+      return '/api/config/audit-log?' + qs.toString();
+    },
+    importExcel(file, password, reason) {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('password', password || '');
+      fd.append('reason', reason || '');
+      return this.request('/api/config/import-excel', { method: 'POST', body: fd });
+    },
+    getCertifications(key) { return key ? this.getCancellable(key, '/api/config/certifications') : this.get('/api/config/certifications'); },
+    certifyProduct(payload) { return this.post('/api/config/certifications/certify', payload); },
+    getSandboxLog(key) { return key ? this.getCancellable(key, '/api/sandbox/odoo-log') : this.get('/api/sandbox/odoo-log'); },
+    getSyncStatus(key) { return key ? this.getCancellable(key, '/api/sync/status') : this.get('/api/sync/status'); },
+    extractLiveData() { return this.post('/api/sync/extract', {}); },
+  };
+
+  /* ========================================================================
+     Utilidades de formato (español de México, MXN sin IVA, semáforo)
+     ======================================================================== */
+
+  const fmtInt = new Intl.NumberFormat('es-MX', { maximumFractionDigits: 0 });
+  const fmtDec1 = new Intl.NumberFormat('es-MX', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const fmtDec2 = new Intl.NumberFormat('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  const UI = {
+    esc(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    },
+
+    num(val, decimals) {
+      if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '—';
+      const n = Number(val);
+      if (decimals === 1) return fmtDec1.format(n);
+      if (decimals === 2) return fmtDec2.format(n);
+      return fmtInt.format(n);
+    },
+
+    money(val, kindLabel) {
+      if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '—';
+      const n = Number(val);
+      const sign = n < 0 ? '-' : '';
+      const formatted = `${sign}$${fmtInt.format(Math.round(Math.abs(n)))}`;
+      if (!kindLabel) return formatted;
+      return `<span>${formatted}</span><span class="money-tag">${this.esc(kindLabel)} sin IVA</span>`;
+    },
+
+    moneyInline(val, kindLabel) {
+      if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '—';
+      const n = Number(val);
+      const sign = n < 0 ? '-' : '';
+      const base = `${sign}$${fmtInt.format(Math.round(Math.abs(n)))}`;
+      return kindLabel ? `${base} (${kindLabel} sin IVA)` : base;
+    },
+
+    pct(val, decimals) {
+      if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) return '—';
+      const n = Number(val);
+      const formatted = decimals === 1 ? fmtDec1.format(n) : fmtInt.format(Math.round(n));
+      return `${formatted}%`;
+    },
+
+    months(val) {
+      if (val === null || val === undefined || val === '') return '—';
+      if (val === Infinity || val === 'inf' || val === 'Infinita' || Number(val) >= 999) return 'Sin venta (∞)';
+      const n = Number(val);
+      if (Number.isNaN(n)) return this.esc(val);
+      return `${fmtDec1.format(n)} meses`;
+    },
+
+    semColor(raw) {
+      const c = String(raw || 'gris').toLowerCase();
+      if (c === 'red' || c === 'rojo') return 'rojo';
+      if (c === 'amber' || c === 'ambar' || c === 'ámbar' || c === 'yellow') return 'ambar';
+      if (c === 'green' || c === 'verde') return 'verde';
+      return 'gris';
+    },
+
+    semIcon(color) {
+      const c = this.semColor(color);
+      if (c === 'rojo') return '▲';
+      if (c === 'ambar') return '◆';
+      if (c === 'verde') return '●';
+      return '○';
+    },
+
+    semDefaultWord(color) {
+      const c = this.semColor(color);
+      if (c === 'rojo') return 'Requiere acción hoy';
+      if (c === 'ambar') return 'Atender esta semana';
+      if (c === 'verde') return 'Sano';
+      return 'Sin datos';
+    },
+
+    semBadge(color, word, customIcon) {
+      const c = this.semColor(color);
+      const icon = customIcon || this.semIcon(c);
+      const text = word || this.semDefaultWord(c);
+      return `<span class="sem-badge sem-${c}"><span aria-hidden="true">${this.esc(icon)}</span><span>${this.esc(text)}</span></span>`;
+    },
+
+    dualPhotos(productUrl, finishUrl, name, productId) {
+      const pidAttr = productId !== undefined && productId !== null ? ` data-product-id="${this.esc(productId)}"` : '';
+      const altProd = this.esc(name || 'Producto');
+      const imgProd = productUrl
+        ? `<img src="${this.esc(productUrl)}" alt="${altProd}" width="42" height="42" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin foto</div>'">`
+        : `<div class="thumb-missing">Sin foto</div>`;
+      const imgFinish = finishUrl
+        ? `<img src="${this.esc(finishUrl)}" alt="Tela o acabado de ${altProd}" width="42" height="42" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin tela</div>'">`
+        : `<div class="thumb-missing">Sin tela</div>`;
+
+      return `<div class="dual-photos"${pidAttr}>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto del producto">${imgProd}</div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto de la tela o acabado">${imgFinish}<span class="thumb-tag">Tela</span></div>
+      </div>`;
+    },
+
+    /** Esqueleto visual puro (sin textos nuevos) */
+    skeleton(kind) {
+      if (kind === 'table') {
+        const rows = Array.from({ length: 8 })
+          .map(
+            () => `<div class="skeleton-table-row">
+              <div style="display:flex;gap:5px;"><div class="skeleton-block" style="width:42px;height:42px;"></div><div class="skeleton-block" style="width:42px;height:42px;"></div></div>
+              <div class="skeleton-block skeleton-line full"></div>
+              <div class="skeleton-block skeleton-line"></div>
+              <div class="skeleton-block skeleton-line"></div>
+              <div class="skeleton-block skeleton-line"></div>
+              <div class="skeleton-block skeleton-line"></div>
+            </div>`
+          )
+          .join('');
+        return `<div class="card" style="padding:0;overflow:hidden;" aria-busy="true">${rows}</div>`;
+      }
+      if (kind === 'drawer') {
+        return `<div class="stack-md" aria-busy="true">
+          <div class="drawer-photos">
+            <div class="skeleton-block" style="height:180px;"></div>
+            <div class="skeleton-block" style="height:180px;"></div>
+          </div>
+          <div class="skeleton-card"><div class="skeleton-line skeleton-block"></div><div class="skeleton-line full skeleton-block"></div><div class="skeleton-line full skeleton-block"></div></div>
+          <div class="skeleton-block" style="height:180px;"></div>
+        </div>`;
+      }
+      const kpis = Array.from({ length: 4 })
+        .map(() => '<div class="skeleton-card"><div class="skeleton-block skeleton-line"></div><div class="skeleton-block skeleton-line lg"></div></div>')
+        .join('');
+      const cards = Array.from({ length: 6 })
+        .map(() => '<div class="skeleton-card"><div class="skeleton-block skeleton-line"></div><div class="skeleton-block skeleton-line lg"></div><div class="skeleton-block skeleton-line full"></div></div>')
+        .join('');
+      return `<div aria-busy="true"><div class="skeleton-kpi-grid">${kpis}</div><div class="action-cards-grid">${cards}</div></div>`;
+    },
+  };
+
+  window.API = API;
+  window.UI = UI;
+})(window);

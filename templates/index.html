@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="es-MX" data-asset-v="{{ static_version | default(asset_version | default('')) }}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Panel Maestro — CREATA</title>
+  <link rel="icon" type="image/png" href="/static/img/logo-creata.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Raleway:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/app.css{{ '?v=' ~ (static_version or asset_version) if (static_version or asset_version) else '' }}">
+</head>
+<body>
+  <!-- Pantalla de inicio de sesión -->
+  <div id="login-screen" class="login-screen hidden" aria-label="Iniciar sesión">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/static/img/logo-creata.png" alt="CREATA Muebles" class="login-logo">
+        <div class="login-product">Panel Maestro</div>
+      </div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <div class="field-group">
+          <label for="login-username">Correo</label>
+          <input type="text" id="login-username" name="username" autocomplete="username" required>
+        </div>
+        <div class="field-group">
+          <label for="login-password">Contraseña</label>
+          <input type="password" id="login-password" name="password" autocomplete="current-password" required>
+        </div>
+        <div id="login-error" class="form-error hidden" role="alert"></div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-block">Entrar</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Aplicación principal -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Menú lateral (7 espacios) -->
+    <aside id="sidebar" class="sidebar" aria-label="Espacios del sistema">
+      <div class="sidebar-header">
+        <img src="/static/img/logo-creata.png" alt="CREATA Muebles" class="sidebar-logo">
+        <button type="button" id="sidebar-close-btn" class="icon-btn mobile-only" aria-label="Cerrar menú">✕</button>
+      </div>
+
+      <nav id="main-nav" class="sidebar-nav">
+        <button type="button" class="nav-item" data-space="inicio">
+          <span class="nav-icon" aria-hidden="true">⌂</span>
+          <span class="nav-label">Inicio</span>
+        </button>
+        <button type="button" class="nav-item" data-space="panel_maestro">
+          <span class="nav-icon" aria-hidden="true">▦</span>
+          <span class="nav-label">Panel maestro</span>
+        </button>
+        <button type="button" class="nav-item" data-space="presupuesto">
+          <span class="nav-icon" aria-hidden="true">$</span>
+          <span class="nav-label">Presupuesto</span>
+        </button>
+        <button type="button" class="nav-item" data-space="promociones">
+          <span class="nav-icon" aria-hidden="true">%</span>
+          <span class="nav-label">Promociones</span>
+        </button>
+        <button type="button" class="nav-item" data-space="tiendas">
+          <span class="nav-icon" aria-hidden="true">⊞</span>
+          <span class="nav-label">Tiendas</span>
+        </button>
+        <button type="button" class="nav-item" data-space="analisis">
+          <span class="nav-icon" aria-hidden="true">◫</span>
+          <span class="nav-label">Análisis</span>
+        </button>
+        <button type="button" class="nav-item" data-space="configuracion">
+          <span class="nav-icon" aria-hidden="true">⚙</span>
+          <span class="nav-label">Configuración</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="sandbox-pill" class="sandbox-pill hidden" title="Modo sandbox local">Modo sandbox</div>
+        <div class="user-card">
+          <div class="user-meta">
+            <div id="user-display-name" class="user-name"></div>
+            <div id="user-display-role" class="user-role"></div>
+          </div>
+          <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">Salir</button>
+        </div>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Área principal -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Abrir menú">☰</button>
+          <h2 id="space-title" class="space-title">Inicio</h2>
+          <span id="currency-badge" class="meta-badge">MXN · sin IVA</span>
+        </div>
+        <div id="topbar-actions" class="topbar-actions"></div>
+      </header>
+
+      <main id="view-container" class="view-container" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- Vista rápida de producto (hover 0.5 s / 1 toque en móvil) -->
+  <div id="quick-view-popover" class="quick-view hidden" role="dialog" aria-label="Vista rápida"></div>
+
+  <!-- Ficha completa del producto (panel lateral fijo) -->
+  <aside id="product-drawer" class="product-drawer hidden" aria-label="Ficha de producto"></aside>
+
+  <!-- Modal reutilizable (contraseña, confirmación irreversible, cómo se calculó, formularios) -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="modal-dialog" class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title" class="modal-title"></h3>
+        <button type="button" id="modal-close-btn" class="icon-btn" aria-label="Cerrar">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Notificaciones breves -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Scripts núcleo diferidos (las 8 vistas se cargan bajo demanda) -->
+  <script defer src="/static/js/api.js{{ '?v=' ~ (static_version or asset_version) if (static_version or asset_version) else '' }}"></script>
+  <script defer src="/static/js/app.js{{ '?v=' ~ (static_version or asset_version) if (static_version or asset_version) else '' }}"></script>
+</body>
+</html>

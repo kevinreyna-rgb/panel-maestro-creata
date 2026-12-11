@@ -1,0 +1,561 @@
+/* ==========================================================================
+   views/presupuesto.js — Presupuesto por categoría, cálculo A–G, simulador,
+   lista de liberación, calendario de pagos y previsualización de aprobación
+   ========================================================================== */
+
+(function (window) {
+  'use strict';
+
+  const STEP_LABELS = {
+    A: 'Inventario en CEDIS y rezagados',
+    B: 'Inventario en bodega de tiendas (piso no cuenta)',
+    C: 'Por llegar para inventario',
+    D: 'Venta estimada de los meses de espera',
+    E: 'Inventario disponible al inicio del periodo (A + B + C − D)',
+    F: 'Pronóstico de costo de venta del periodo',
+    G: 'Inventario objetivo al cierre',
+  };
+
+  const PresupuestoView = {
+    container: null,
+    state: {
+      tab: 'resumen', // resumen | simulador | liberacion | pagos | aprobacion
+      selectedCategory: null,
+      data: null,
+      simResult: null,
+      simParams: { target_days: 60, growth_pct: 10, scenario: 'base' },
+      previewData: null,
+    },
+
+    async render(container, params, navToken) {
+      this.container = container;
+      this._navToken = navToken;
+      if (params && params.tab) this.state.tab = params.tab;
+      if (!window.API.getCached('/api/budget', null, 300000)) {
+        container.innerHTML = window.UI.skeleton('cards');
+      }
+      await window.API.fetchSWR('space', '/api/budget', null, {
+        onData: async (data) => {
+          if (navToken && !window.App.isCurrentNav(navToken)) return;
+          this.state.data = data;
+          const cats = (data && data.categories) || [];
+          if (!this.state.selectedCategory && cats.length) {
+            this.state.selectedCategory = cats[0].category;
+          }
+          if (this.state.tab === 'aprobacion') {
+            await this.loadPreview();
+            if (navToken && !window.App.isCurrentNav(navToken)) return;
+          }
+          this.renderAll();
+        },
+        onError: (err) => {
+          if (navToken && !window.App.isCurrentNav(navToken)) return;
+          container.innerHTML = `<div class="empty-state"><div class="empty-state-title">No se pudo cargar Presupuesto</div><div>${window.UI.esc(err.message)}</div></div>`;
+        },
+      });
+    },
+
+    async loadPreview(proposalId) {
+      try {
+        this.state.previewData = await window.API.getProposalPreview(proposalId);
+      } catch (_) {
+        this.state.previewData = null;
+      }
+    },
+
+    renderAll() {
+      const c = this.container;
+      const d = this.state.data || {};
+      const cats = Array.isArray(d.categories) ? d.categories : [];
+      const proposals = Array.isArray(d.proposals) ? d.proposals : [];
+      const pendingProps = proposals.filter((p) => ['enviado', 'pendiente', 'submitted'].includes(String(p.status || '').toLowerCase()));
+
+      c.innerHTML = `
+        <div class="tabs-bar" id="bud-tabs">
+          <button type="button" class="tab-btn ${this.state.tab === 'resumen' ? 'active' : ''}" data-tab="resumen">Categorías y cálculo A–G</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'simulador' ? 'active' : ''}" data-tab="simulador">Simulador</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'liberacion' ? 'active' : ''}" data-tab="liberacion">Lista de liberación</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'pagos' ? 'active' : ''}" data-tab="pagos">Calendario de pagos</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'aprobacion' ? 'active' : ''}" data-tab="aprobacion">Previsualización de aprobación ${pendingProps.length ? `<span class="tab-count">${pendingProps.length}</span>` : ''}</button>
+        </div>
+        <div id="bud-content"></div>
+      `;
+
+      c.querySelectorAll('#bud-tabs .tab-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          this.state.tab = btn.getAttribute('data-tab');
+          if (this.state.tab === 'aprobacion') await this.loadPreview();
+          this.renderAll();
+        });
+      });
+
+      const body = c.querySelector('#bud-content');
+      if (this.state.tab === 'resumen') this.renderResumen(body, cats);
+      else if (this.state.tab === 'simulador') this.renderSimulador(body);
+      else if (this.state.tab === 'liberacion') this.renderLiberacion(body, d.release_list || []);
+      else if (this.state.tab === 'pagos') this.renderPagos(body, d.payment_calendar || []);
+      else if (this.state.tab === 'aprobacion') this.renderAprobacion(body);
+    },
+
+    renderResumen(el, cats) {
+      if (!cats.length) {
+        el.innerHTML = '<div class="empty-state"><div class="empty-state-title">Sin categorías de presupuesto</div></div>';
+        return;
+      }
+
+      const selected = cats.find((x) => x.category === this.state.selectedCategory) || cats[0];
+      const steps = selected.steps || {};
+
+      el.innerHTML = `
+        <div class="stack-lg">
+          <div class="three-col-grid" id="bud-cat-cards">
+            ${cats
+              .map((cat) => {
+                const st = cat.steps || {};
+                const cap = Number(st.available ?? cat.cap ?? 0);
+                const usedPct = Number(cat.used_pct ?? 0);
+                const col = window.UI.semColor((cat.semaphore && cat.semaphore.color) || (cap < 0 || usedPct > 100 ? 'rojo' : usedPct >= 80 ? 'ambar' : 'verde'));
+                const isSel = cat.category === selected.category;
+                return `<div class="card js-cat-card" data-cat="${window.UI.esc(cat.category)}" style="cursor:pointer;${isSel ? 'border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft);' : ''}">
+                  <div class="row-between" style="margin-bottom:8px;">
+                    <strong>${window.UI.esc(cat.category)}</strong>
+                    ${window.UI.semBadge(col, col === 'rojo' ? 'Excedido' : col === 'ambar' ? '80% a 100%' : 'Menos de 80%')}
+                  </div>
+                  <div class="progress-track" style="margin-bottom:10px;">
+                    <div class="progress-fill ${col}" style="width:${Math.min(100, Math.max(0, usedPct))}%;"></div>
+                  </div>
+                  <div class="kv-grid" style="grid-template-columns:1fr 1fr;">
+                    <div class="kv-item"><div class="kv-label">Tope / Disponible</div><div class="kv-value money">${window.UI.money(cap, 'costo')}</div></div>
+                    <div class="kv-item"><div class="kv-label">Pedido en curso</div><div class="kv-value money">${window.UI.money(cat.used_cost ?? cat.draft_order_cost ?? 0, 'costo')}</div></div>
+                    <div class="kv-item"><div class="kv-label">Comprometido</div><div class="kv-value money">${window.UI.money(st.C ?? cat.committed_cost ?? 0, 'costo')}</div></div>
+                    <div class="kv-item"><div class="kv-label">Usado</div><div class="kv-value num">${window.UI.pct(usedPct, 1)}</div></div>
+                  </div>
+                  ${cat.novelty_reserve ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">Reserva novedades: ${window.UI.moneyInline(cat.novelty_reserve, 'costo')}</div>` : ''}
+                  ${col === 'rojo' ? `<div style="margin-top:10px;"><button type="button" class="btn btn-xs btn-danger js-goto-release" data-cat="${window.UI.esc(cat.category)}">Ver lista de liberación</button></div>` : ''}
+                </div>`;
+              })
+              .join('')}
+          </div>
+
+          <!-- Cálculo paso a paso A–G -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Cálculo paso a paso · ${window.UI.esc(selected.category)}</h3>
+              <button type="button" class="btn btn-xs" id="bud-open-panel">Abrir en Panel maestro</button>
+            </div>
+            <div>
+              ${['A', 'B', 'C', 'D', 'E', 'F', 'G']
+                .map(
+                  (code) => `<div class="step-row">
+                    <div class="step-code">${code}</div>
+                    <div>${window.UI.esc(STEP_LABELS[code])}</div>
+                    <div class="money"><strong>${window.UI.money(steps[code], 'costo')}</strong></div>
+                  </div>`
+                )
+                .join('')}
+              <div class="step-row step-total">
+                <div class="step-code">=</div>
+                <div>Disponible para comprar (F + G − E)</div>
+                <div class="money" style="${Number(steps.available) < 0 ? 'color:var(--red);' : ''}"><strong>${window.UI.money(steps.available, 'costo')}</strong></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      el.querySelectorAll('.js-cat-card').forEach((card) => {
+        card.addEventListener('click', (e) => {
+          if (e.target.closest('.js-goto-release')) return;
+          this.state.selectedCategory = card.getAttribute('data-cat');
+          this.renderAll();
+        });
+      });
+
+      el.querySelectorAll('.js-goto-release').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.state.selectedCategory = btn.getAttribute('data-cat');
+          this.state.tab = 'liberacion';
+          this.renderAll();
+        });
+      });
+
+      const openPanelBtn = el.querySelector('#bud-open-panel');
+      if (openPanelBtn) {
+        openPanelBtn.addEventListener('click', () => {
+          window.App.navigate('panel_maestro', { category: selected.category });
+        });
+      }
+    },
+
+    renderSimulador(el) {
+      const sp = this.state.simParams;
+      const canApply = window.App.canApproveRole('direccion');
+      const sim = this.state.simResult;
+      const simCats = (sim && sim.categories) || (this.state.data && this.state.data.categories) || [];
+
+      el.innerHTML = `
+        <div class="stack-md">
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Simulador en memoria</h3>
+              <div class="row-gap">
+                <button type="button" class="btn btn-sm" id="sim-run">Simular</button>
+                ${canApply ? '<button type="button" class="btn btn-sm btn-primary" id="sim-apply">Aplicar</button>' : ''}
+              </div>
+            </div>
+            <div class="three-col-grid">
+              <div class="field-group">
+                <label for="sim-days">Días de inventario objetivo</label>
+                <input type="number" id="sim-days" value="${window.UI.esc(sp.target_days)}" min="15" max="180" step="5">
+              </div>
+              <div class="field-group">
+                <label for="sim-growth">Crecimiento esperado (%)</label>
+                <input type="number" id="sim-growth" value="${window.UI.esc(sp.growth_pct)}" min="-30" max="60" step="1">
+              </div>
+              <div class="field-group">
+                <label for="sim-scenario">Escenario</label>
+                <select id="sim-scenario">
+                  <option value="conservador" ${sp.scenario === 'conservador' ? 'selected' : ''}>Conservador</option>
+                  <option value="base" ${sp.scenario === 'base' ? 'selected' : ''}>Base</option>
+                  <option value="optimista" ${sp.scenario === 'optimista' ? 'selected' : ''}>Optimista</option>
+                </select>
+              </div>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:8px;">Nada se guarda hasta pulsar Aplicar.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Resultado por categoría</h3>
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Categoría</th>
+                    <th class="money">Disponible simulado (costo sin IVA)</th>
+                    <th class="money">Pedido en curso (costo sin IVA)</th>
+                    <th class="num">Uso (%)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${simCats
+                    .map((cat) => {
+                      const avail = cat.steps ? cat.steps.available : cat.available;
+                      return `<tr>
+                        <td><strong>${window.UI.esc(cat.category)}</strong></td>
+                        <td class="money" style="${Number(avail) < 0 ? 'color:var(--red);' : ''}">${window.UI.money(avail, 'costo')}</td>
+                        <td class="money">${window.UI.money(cat.used_cost ?? 0, 'costo')}</td>
+                        <td class="num">${window.UI.pct(cat.used_pct, 1)}</td>
+                      </tr>`;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const readInputs = () => {
+        this.state.simParams = {
+          target_days: Number(el.querySelector('#sim-days').value) || 60,
+          growth_pct: Number(el.querySelector('#sim-growth').value) || 0,
+          scenario: el.querySelector('#sim-scenario').value || 'base',
+        };
+        return this.state.simParams;
+      };
+
+      el.querySelector('#sim-run').addEventListener('click', async () => {
+        const p = readInputs();
+        try {
+          this.state.simResult = await window.API.simulateBudget({
+            scenario: p.scenario,
+            growth_pct: p.growth_pct,
+            overrides: { target_inventory_days: p.target_days },
+          });
+          this.renderAll();
+        } catch (err) {
+          window.App.toast(err.message, 'error');
+        }
+      });
+
+      const applyBtn = el.querySelector('#sim-apply');
+      if (applyBtn) {
+        applyBtn.addEventListener('click', async () => {
+          const p = readInputs();
+          const auth = await window.App.promptProtectedAction({
+            title: 'Aplicar parámetros del simulador',
+            summaryHtml: `Se guardarán: días objetivo <strong>${p.target_days}</strong>, crecimiento <strong>${p.growth_pct}%</strong>, escenario <strong>${window.UI.esc(p.scenario)}</strong>.`,
+            confirmLabel: 'Aplicar',
+          });
+          if (!auth) return;
+          try {
+            await window.API.applyBudgetSimulator({
+              growth_pct: p.growth_pct,
+              overrides: { target_inventory_days: p.target_days, scenario: p.scenario },
+              password: auth.password,
+              reason: auth.reason,
+            });
+            window.App.toast('Parámetros de presupuesto aplicados.', 'success');
+            this.state.data = await window.API.getBudget();
+            this.state.simResult = null;
+            this.renderAll();
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
+    },
+
+    renderLiberacion(el, list) {
+      el.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Lista de liberación</h3>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-send-promos">Enviar a Promociones</button>
+          </div>
+          ${
+            list.length
+              ? `<div class="data-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Producto</th>
+                        <th>Categoría</th>
+                        <th class="num">Cobertura</th>
+                        <th class="money">Dinero detenido (costo sin IVA)</th>
+                        <th class="num">Descuento vigente</th>
+                        <th class="num">Descuento sugerido</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${list
+                        .map(
+                          (it) => `<tr>
+                            <td>
+                              <div class="row-gap">
+                                ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
+                                <div>
+                                  <button type="button" class="prod-name-btn js-lib-prod" data-pid="${window.UI.esc(it.product_id || it.id)}">${window.UI.esc(it.name)}</button>
+                                  <div class="prod-sku">${window.UI.esc(it.sku || '')}</div>
+                                </div>
+                              </div>
+                            </td>
+                            <td>${window.UI.esc(it.category || '')}</td>
+                            <td class="num">${window.UI.months(it.coverage_months)}</td>
+                            <td class="money">${window.UI.money(it.trapped_cost ?? it.inventory_cost, 'costo')}</td>
+                            <td class="num">${window.UI.pct(it.current_discount_pct)}</td>
+                            <td class="num"><strong>${window.UI.pct(it.suggested_discount_pct)}</strong></td>
+                          </tr>`
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>`
+              : '<div class="empty-state"><div class="empty-state-title">Sin productos en lista de liberación</div></div>'
+          }
+        </div>
+      `;
+
+      el.querySelector('#btn-send-promos').addEventListener('click', () => {
+        window.App.navigate('promociones', { from: 'liberacion' });
+      });
+      el.querySelectorAll('.js-lib-prod').forEach((b) => {
+        b.addEventListener('click', () => window.App.openProductDrawer(b.getAttribute('data-pid'), []));
+      });
+    },
+
+    renderPagos(el, calendar) {
+      const weeks = Array.isArray(calendar) ? calendar : (calendar && calendar.weeks) || [];
+      const maxTotal = Math.max(
+        1,
+        ...weeks.map((w) => (Number(w.committed) || 0) + (Number(w.draft) || 0) + (Number(w.freight_and_duties ?? w.freight) || 0))
+      );
+
+      el.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Calendario semanal de pagos (costo sin IVA)</h3>
+            <div class="chart-legend" style="margin:0;">
+              <span class="legend-item"><span class="legend-swatch" style="background:#a38251;"></span>Comprometido</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#e1dbc5;"></span>Pedido en curso</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#e09577;"></span>Gastos de traída</span>
+            </div>
+          </div>
+          ${
+            weeks.length
+              ? `<div class="cashflow-bars">
+                  ${weeks
+                    .map((w) => {
+                      const comm = Number(w.committed) || 0;
+                      const dr = Number(w.draft) || 0;
+                      const fr = Number(w.freight_and_duties ?? w.freight) || 0;
+                      const tot = comm + dr + fr;
+                      return `<div class="cashflow-row">
+                        <div><strong>${window.UI.esc(w.week || w.label)}</strong></div>
+                        <div class="cashflow-track" title="Comprometido: ${window.UI.moneyInline(comm)} · Pedido: ${window.UI.moneyInline(dr)} · Traída: ${window.UI.moneyInline(fr)}">
+                          <div class="cashflow-committed" style="width:${(comm / maxTotal) * 100}%;"></div>
+                          <div class="cashflow-draft" style="width:${(dr / maxTotal) * 100}%;"></div>
+                          <div class="cashflow-freight" style="width:${(fr / maxTotal) * 100}%;"></div>
+                        </div>
+                        <div class="money"><strong>${window.UI.money(tot, 'costo')}</strong></div>
+                      </div>`;
+                    })
+                    .join('')}
+                </div>`
+              : '<div class="empty-state"><div class="empty-state-title">Sin pagos programados en el calendario</div></div>'
+          }
+        </div>
+      `;
+    },
+
+    renderAprobacion(el) {
+      const pv = this.state.previewData;
+      const canApprove = window.App.canApproveRole('direccion');
+      if (!pv || !pv.proposal) {
+        el.innerHTML = `<div class="empty-state">
+          <div class="empty-state-title">Sin pedidos pendientes de aprobación</div>
+          <div>Compras envía el pedido desde el Panel maestro con "Enviar a aprobación".</div>
+        </div>`;
+        return;
+      }
+
+      const prop = pv.proposal;
+      const lines = Array.isArray(pv.lines) ? pv.lines : (prop.lines || []);
+      const exceptions = lines.filter((l) => l.out_of_budget || l.edited_by_compras || Number(l.final_qty) !== Number(l.suggested_qty));
+
+      el.innerHTML = `
+        <div class="stack-md">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Previsualización de aprobación · Pedido #${window.UI.esc(prop.id)}</h3>
+                <div class="muted" style="font-size:12px;">Estado: ${window.UI.esc(prop.status || 'Enviado')} · Enviado por: ${window.UI.esc(prop.created_by || 'Compras')}</div>
+              </div>
+              ${
+                canApprove
+                  ? `<div class="row-gap">
+                      <button type="button" class="btn btn-primary btn-sm" id="prop-approve-all">Aprobar</button>
+                      <button type="button" class="btn btn-sm" id="prop-adjust-all">Ajustar</button>
+                      <button type="button" class="btn btn-danger btn-sm" id="prop-reject-all">Rechazar</button>
+                    </div>`
+                  : ''
+              }
+            </div>
+
+            <div class="kpi-grid" style="margin-bottom:0;">
+              <div class="kpi-card"><div class="kpi-label">Total del pedido (costo sin IVA)</div><div class="kpi-value num">${window.UI.moneyInline(pv.total_cost ?? prop.total_cost)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Piezas</div><div class="kpi-value num">${window.UI.num(pv.total_units ?? prop.total_units, 0)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">CBM total</div><div class="kpi-value num">${window.UI.num(pv.total_cbm ?? prop.total_cbm, 2)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Excepciones / Cambios</div><div class="kpi-value num" style="${exceptions.length ? 'color:var(--red);' : ''}">${window.UI.num(exceptions.length, 0)}</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">Líneas por proveedor</h3></div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Proveedor</th>
+                    <th>Producto</th>
+                    <th class="num">Sugerido</th>
+                    <th class="num">Cantidad propuesta</th>
+                    <th class="money">Costo (sin IVA)</th>
+                    <th>Excepción</th>
+                    ${canApprove ? '<th>Decisión por línea</th>' : ''}
+                  </tr>
+                </thead>
+                <tbody>
+                  ${lines
+                    .map(
+                      (l) => `<tr>
+                        <td>${window.UI.esc(l.supplier_name || '')}</td>
+                        <td>
+                          <div class="row-gap">
+                            ${window.UI.dualPhotos(l.photo_product_url, l.photo_finish_url, l.product_name || l.name, l.product_id)}
+                            <div>
+                              <strong>${window.UI.esc(l.product_name || l.name)}</strong>
+                              <div class="prod-sku">${window.UI.esc(l.sku || '')}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td class="num muted">${window.UI.num(l.suggested_qty, 0)}</td>
+                        <td class="num">
+                          ${canApprove ? `<input type="number" class="cell-inline-input js-line-qty" data-lid="${window.UI.esc(l.id || l.product_id)}" value="${window.UI.esc(l.final_qty ?? l.qty)}" min="0">` : window.UI.num(l.final_qty ?? l.qty, 0)}
+                        </td>
+                        <td class="money">${window.UI.money(l.line_cost ?? l.cost, 'costo')}</td>
+                        <td>
+                          ${l.out_of_budget ? window.UI.semBadge('rojo', 'Fuera de presupuesto') : ''}
+                          ${Number(l.final_qty ?? l.qty) !== Number(l.suggested_qty) ? '<span class="pill pill-accent">Cambiado por Compras</span>' : ''}
+                        </td>
+                        ${
+                          canApprove
+                            ? `<td>
+                                <select class="js-line-dec" data-lid="${window.UI.esc(l.id || l.product_id)}">
+                                  <option value="aprobar">Aprobar</option>
+                                  <option value="ajustar">Ajustar</option>
+                                  <option value="rechazar">Rechazar</option>
+                                </select>
+                              </td>`
+                            : ''
+                        }
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const runDecision = async (decision) => {
+        const lineDecisions = [];
+        el.querySelectorAll('.js-line-dec').forEach((sel) => {
+          const lid = sel.getAttribute('data-lid');
+          const qtyInp = el.querySelector(`.js-line-qty[data-lid="${lid}"]`);
+          lineDecisions.push({
+            line_id: lid,
+            decision: decision === 'rechazar' ? 'rechazar' : sel.value,
+            qty: qtyInp ? Number(qtyInp.value) : undefined,
+          });
+        });
+
+        const labelMap = { aprobar: 'Aprobar pedido', ajustar: 'Ajustar pedido', rechazar: 'Rechazar pedido' };
+        const auth = await window.App.promptProtectedAction({
+          title: labelMap[decision],
+          summaryHtml: `Al confirmar (${decision}) sobre el pedido #${window.UI.esc(prop.id)}, el sistema registrará el resultado en bitácora y creará las solicitudes de cotización en borrador por proveedor (modo sandbox).`,
+          confirmLabel: labelMap[decision],
+          danger: decision === 'rechazar',
+        });
+        if (!auth) return;
+        try {
+          await window.API.decideProposal(prop.id, {
+            decision,
+            line_decisions: lineDecisions,
+            password: auth.password,
+            reason: auth.reason,
+          });
+          window.App.toast(`Pedido ${decision === 'rechazar' ? 'rechazado' : 'procesado'} correctamente.`, 'success');
+          this.state.data = await window.API.getBudget();
+          await this.loadPreview();
+          this.renderAll();
+        } catch (err) {
+          window.App.toast(err.message, 'error');
+        }
+      };
+
+      const btnApp = el.querySelector('#prop-approve-all');
+      const btnAdj = el.querySelector('#prop-adjust-all');
+      const btnRej = el.querySelector('#prop-reject-all');
+      if (btnApp) btnApp.addEventListener('click', () => runDecision('aprobar'));
+      if (btnAdj) btnAdj.addEventListener('click', () => runDecision('ajustar'));
+      if (btnRej) btnRej.addEventListener('click', () => runDecision('rechazar'));
+    },
+  };
+
+  window.PresupuestoView = PresupuestoView;
+})(window);

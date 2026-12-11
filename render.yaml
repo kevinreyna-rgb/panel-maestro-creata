@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: panel-maestro-creata
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 180
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: PANEL_MAESTRO_SECRET_KEY
+        generateValue: true
+      - key: PANEL_MAESTRO_DB_PATH
+        value: /tmp/panel_maestro.db
+      - key: PANEL_MAESTRO_AUTO_CLOUD_SYNC
+        value: "1"
+      - key: SMUEBLERIA_URL
+        value: https://sistema.smuebleria.com/Login.aspx
+      - key: SMUEBLERIA_USER
+        sync: false
+      - key: SMUEBLERIA_PASS
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: LPPT_SPREADSHEET_ID
+        value: 1t78KDg_DMbGfauNWRrjUc3ULh-SzrxO9XwOHPrtJtWE
+      - key: LPPT_SHEET_NAME
+        value: Principal
+      - key: USERS_SHEET_ID
+        value: 1x48d9K7fF5O9c2_M3InLhlZKU0EYmioutCyv0beLyWc
+      - key: USERS_SHEET_NAME
+        value: LINCENCIAS ODOO
+      - key: COTIZACION_DRIVE_FOLDER_ID
+        value: 1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg

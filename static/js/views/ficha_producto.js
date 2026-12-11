@@ -1,0 +1,685 @@
+/* ==========================================================================
+   views/ficha_producto.js — Vista rápida (hover 0.5 s / 1 toque) y Ficha
+   completa en panel lateral con gráfica 24 meses SVG y navegación ant/sig.
+   ========================================================================== */
+
+(function (window) {
+  'use strict';
+
+  const FichaProducto = {
+    hoverTimer: null,
+    activeQuickId: null,
+    drawerProductId: null,
+    drawerIdList: [],
+    lastTapId: null,
+    lastTapTime: 0,
+
+    isOpen() {
+      const el = document.getElementById('product-drawer');
+      return el && !el.classList.contains('hidden');
+    },
+
+    /* ---- Vista rápida (0.5 s hover en escritorio; 1er toque en móvil) ---- */
+    scheduleQuickView(rowData, anchorEl) {
+      this.cancelQuickViewTimer();
+      this.hoverTimer = setTimeout(() => {
+        this.showQuickView(rowData, anchorEl);
+      }, 500);
+    },
+
+    cancelQuickViewTimer() {
+      if (this.hoverTimer) {
+        clearTimeout(this.hoverTimer);
+        this.hoverTimer = null;
+      }
+    },
+
+    showQuickView(p, anchorEl) {
+      const pop = document.getElementById('quick-view-popover');
+      if (!pop || !p) return;
+      this.activeQuickId = p.id;
+
+      const isStore = window.App.isStoreManager();
+      const sales3m = Array.isArray(p.sales_6m)
+        ? p.sales_6m.slice(-3).reduce((acc, m) => acc + (Number(m.units) || 0), 0)
+        : (p.avg_monthly_sales !== undefined ? Math.round((Number(p.avg_monthly_sales) || 0) * 3) : null);
+
+      const prodImg = p.photo_product_url
+        ? `<img src="${window.UI.esc(p.photo_product_url)}" alt="${window.UI.esc(p.name)}" width="210" height="130" loading="lazy" decoding="async">`
+        : '<div class="thumb-missing">Sin foto</div>';
+      const finImg = p.photo_finish_url
+        ? `<img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="150" height="130" loading="lazy" decoding="async">`
+        : '<div class="thumb-missing">Sin tela</div>';
+
+      // Leer geometría ANTES de escribir en el DOM (evita layout thrashing / reflow)
+      const rect = anchorEl ? anchorEl.getBoundingClientRect() : { right: 260, left: 40, top: 120, bottom: 160 };
+      const popW = 400;
+      const estH = 348;
+      let left = rect.right + 12;
+      if (left + popW > window.innerWidth - 12) left = Math.max(12, rect.left - popW - 12);
+      let top = rect.top;
+      if (top + estH > window.innerHeight - 12) top = Math.max(12, window.innerHeight - estH - 12);
+
+      pop.innerHTML = `
+        <div class="qv-photos">
+          <div class="qv-photo-box">${prodImg}</div>
+          <div class="qv-photo-box">${finImg}</div>
+        </div>
+        <div class="row-between" style="margin-bottom:4px;">
+          <div>
+            <strong>${window.UI.esc(p.name)}</strong>
+            <div class="prod-sku">${window.UI.esc(p.sku)} · ${window.UI.esc(p.supplier_name || '')}</div>
+          </div>
+          <span class="pill">${window.UI.esc(p.status || '—')}</span>
+        </div>
+        <div class="qv-grid">
+          <div class="kv-item">
+            <div class="kv-label">Disponible hoy</div>
+            <div class="kv-value num">${window.UI.num(p.available_today, 0)}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Por llegar</div>
+            <div class="kv-value num">${window.UI.num(p.incoming_qty, 0)} ${p.next_arrival_date ? `<span class="muted" style="font-size:10.5px;">(${window.UI.esc(p.next_arrival_date)})</span>` : ''}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Venta 3 meses</div>
+            <div class="kv-value num">${sales3m !== null ? window.UI.num(sales3m, 0) : '—'}</div>
+          </div>
+          <div class="kv-item">
+            <div class="kv-label">Descuento vigente</div>
+            <div class="kv-value num">${window.UI.pct(p.current_discount_pct)}</div>
+          </div>
+          ${
+            !isStore
+              ? `<div class="kv-item">
+                  <div class="kv-label">Margen</div>
+                  <div class="kv-value num">${window.UI.pct(p.margin_pct, 1)}</div>
+                </div>`
+              : ''
+          }
+          <div class="kv-item">
+            <div class="kv-label">Cobertura</div>
+            <div class="kv-value num">${window.UI.months(p.coverage_months)}</div>
+          </div>
+        </div>
+        ${
+          p.analysis_short
+            ? `<div style="font-size:12px;background:var(--bg-canvas);padding:8px 10px;border-radius:6px;">
+                ${p.analysis_label ? `<strong>${window.UI.esc(p.analysis_label)}:</strong> ` : ''}${window.UI.esc(p.analysis_short)}
+              </div>`
+            : ''
+        }
+        <div style="margin-top:8px;text-align:right;">
+          <button type="button" class="btn btn-xs btn-primary" id="qv-open-full">Abrir ficha completa</button>
+        </div>
+      `;
+
+      pop.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      pop.classList.remove('hidden');
+
+      pop.onmouseenter = () => this.cancelQuickViewTimer();
+      pop.onmouseleave = () => this.hideQuickView();
+      const openBtn = pop.querySelector('#qv-open-full');
+      if (openBtn) {
+        openBtn.addEventListener('click', () => {
+          this.hideQuickView();
+          this.openDrawer(p.id, window.App.state.visibleProductIds || []);
+        });
+      }
+    },
+
+    hideQuickView(delayMs) {
+      this.cancelQuickViewTimer();
+      if (delayMs) {
+        this.hoverTimer = setTimeout(() => {
+          const pop = document.getElementById('quick-view-popover');
+          if (pop) pop.classList.add('hidden');
+          this.activeQuickId = null;
+        }, delayMs);
+      } else {
+        const pop = document.getElementById('quick-view-popover');
+        if (pop) pop.classList.add('hidden');
+        this.activeQuickId = null;
+      }
+    },
+
+    /**
+     * En tableta/celular: 1 toque abre Vista rápida, 2do toque abre Ficha completa.
+     */
+    handleTouchOrClick(rowData, anchorEl, isTouchDevice) {
+      if (!isTouchDevice) {
+        this.hideQuickView();
+        this.openDrawer(rowData.id, window.App.state.visibleProductIds || []);
+        return;
+      }
+      const now = Date.now();
+      if (this.lastTapId === rowData.id && now - this.lastTapTime < 2500) {
+        this.hideQuickView();
+        this.lastTapId = null;
+        this.openDrawer(rowData.id, window.App.state.visibleProductIds || []);
+      } else {
+        this.lastTapId = rowData.id;
+        this.lastTapTime = now;
+        this.showQuickView(rowData, anchorEl);
+      }
+    },
+
+    /* ---- Ficha completa (Panel lateral derecho fijo con SWR + AbortController) ---- */
+    async openDrawer(productId, idList) {
+      this.hideQuickView();
+      this.drawerProductId = productId;
+      if (Array.isArray(idList) && idList.length) {
+        this.drawerIdList = idList.slice();
+      }
+      const drawer = document.getElementById('product-drawer');
+      drawer.classList.remove('hidden');
+
+      const prodUrl = `/api/products/${encodeURIComponent(productId)}`;
+      const cached = window.API.getCached(prodUrl);
+      if (cached) {
+        this.renderDrawer(drawer, cached);
+      } else {
+        drawer.innerHTML = `
+          <div class="drawer-header">
+            <strong>Ficha de producto</strong>
+            <button type="button" class="icon-btn" id="drawer-close-loading" aria-label="Cerrar">✕</button>
+          </div>
+          <div class="drawer-body">${window.UI.skeleton('drawer')}</div>
+        `;
+        drawer.querySelector('#drawer-close-loading').addEventListener('click', () => this.closeDrawer());
+      }
+
+      try {
+        const data = await window.API.getProduct(productId, null, 'product_drawer');
+        if (String(this.drawerProductId) !== String(productId)) return;
+        this.renderDrawer(drawer, data);
+        this.prefetchNeighbor(data);
+      } catch (err) {
+        if (window.API.isAbortError(err)) return;
+        if (!cached) {
+          const body = drawer.querySelector('.drawer-body');
+          if (body) body.innerHTML = `<div class="form-error">${window.UI.esc(err.message)}</div>`;
+        }
+      }
+    },
+
+    prefetchNeighbor(data) {
+      const p = (data && data.product) || {};
+      const idx = this.drawerIdList.indexOf(p.id);
+      const nextId = idx >= 0 && idx < this.drawerIdList.length - 1 ? this.drawerIdList[idx + 1] : data && data.next_id;
+      if (nextId && !window.API.getCached(`/api/products/${encodeURIComponent(nextId)}`)) {
+        window.API.getProduct(nextId).catch(() => {});
+      }
+    },
+
+    closeDrawer() {
+      window.API.abort('product_drawer');
+      const drawer = document.getElementById('product-drawer');
+      if (drawer) drawer.classList.add('hidden');
+      this.drawerProductId = null;
+    },
+
+    renderDrawer(drawer, data) {
+      const p = data.product || {};
+      const isStore = window.App.isStoreManager();
+      const canFeedback = window.App.hasRole(['gerente_comercial', 'direccion']);
+      const canManageOrders = window.App.hasRole(['compras', 'direccion']);
+
+      const idx = this.drawerIdList.indexOf(p.id);
+      const prevId = idx > 0 ? this.drawerIdList[idx - 1] : data.prev_id;
+      const nextId = idx >= 0 && idx < this.drawerIdList.length - 1 ? this.drawerIdList[idx + 1] : data.next_id;
+
+      const invLoc = Array.isArray(data.inventory_by_location) ? data.inventory_by_location : [];
+      const openOrders = Array.isArray(data.open_orders) ? data.open_orders : [];
+      const storePerf = Array.isArray(data.store_performance) ? data.store_performance : [];
+      const subst = data.substitute_comparison || null;
+      const analysis = data.commercial_analysis || null;
+      const history = Array.isArray(data.history) ? data.history : [];
+      const comments = Array.isArray(data.comments) ? data.comments : [];
+      const sellThrough = data.sell_through || p.sell_through || null;
+      const sem = p.semaphore || {};
+
+      drawer.innerHTML = `
+        <div class="drawer-header">
+          <div style="min-width:0;">
+            <div class="row-gap">
+              <strong>${window.UI.esc(p.name || 'Producto')}</strong>
+              ${p.is_top ? '<span class="pill pill-top">Top</span>' : ''}
+              ${window.UI.semBadge(sem.color, sem.label, sem.icon)}
+            </div>
+            <div class="prod-sku">${window.UI.esc(p.sku || '')} · ${window.UI.esc(p.supplier_name || '')}</div>
+          </div>
+          <div class="drawer-nav">
+            <button type="button" class="btn btn-xs" id="drawer-prev" ${prevId ? '' : 'disabled'}>← Anterior</button>
+            <button type="button" class="btn btn-xs" id="drawer-next" ${nextId ? '' : 'disabled'}>Siguiente →</button>
+            <button type="button" class="icon-btn" id="drawer-close" aria-label="Cerrar">✕</button>
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <!-- Dos fotos obligatorias -->
+          <div class="drawer-photos">
+            <div class="drawer-photo-card">
+              ${p.photo_product_url ? `<img src="${window.UI.esc(p.photo_product_url)}" alt="${window.UI.esc(p.name)}" width="340" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto del producto</div>'}
+              <div class="drawer-photo-caption">Foto del producto</div>
+            </div>
+            <div class="drawer-photo-card">
+              ${p.photo_finish_url ? `<img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="220" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto de tela o acabado</div>'}
+              <div class="drawer-photo-caption">Foto de la tela o acabado</div>
+            </div>
+          </div>
+
+          <!-- Datos maestros -->
+          <div class="drawer-section">
+            <div class="row-between" style="margin-bottom:10px;">
+              <h4 style="margin:0;">Datos del producto</h4>
+              <button type="button" class="btn btn-xs" id="btn-drawer-how">Cómo se calculó</button>
+            </div>
+            <div class="kv-grid">
+              <div class="kv-item"><div class="kv-label">Categoría</div><div class="kv-value">${window.UI.esc(p.category || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Subcategoría</div><div class="kv-value">${window.UI.esc(p.subcategory || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Modelo</div><div class="kv-value">${window.UI.esc(p.model || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Estatus</div><div class="kv-value">${window.UI.esc(p.status || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Formato de tienda</div><div class="kv-value">${window.UI.esc(p.format || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Ciudad</div><div class="kv-value">${window.UI.esc(p.city || 'Todas')}</div></div>
+              <div class="kv-item"><div class="kv-label">Medidas</div><div class="kv-value">${window.UI.esc(p.dimensions || p.measures || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">CBM</div><div class="kv-value num">${window.UI.num(p.cbm, 2)}</div></div>
+              <div class="kv-item"><div class="kv-label">Set</div><div class="kv-value">${window.UI.esc(p.set_code || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Etiqueta de desempeño</div><div class="kv-value">${window.UI.esc(p.performance_label || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Etiqueta de rotación</div><div class="kv-value">${window.UI.esc(p.rotation_label || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Descuento vigente</div><div class="kv-value num">${window.UI.pct(p.current_discount_pct)}</div></div>
+              ${
+                !isStore
+                  ? `<div class="kv-item"><div class="kv-label">Costo proveedor sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.supplier_cost)}</div></div>
+                     <div class="kv-item"><div class="kv-label">Costo puesto sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.landed_cost)}</div></div>
+                     <div class="kv-item"><div class="kv-label">Precio de lista sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.list_price)}</div></div>
+                     <div class="kv-item"><div class="kv-label">Margen</div><div class="kv-value num">${window.UI.pct(p.margin_pct, 1)}</div></div>`
+                  : `<div class="kv-item"><div class="kv-label">Precio de lista sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.list_price)}</div></div>`
+              }
+            </div>
+          </div>
+
+          <!-- Análisis comercial -->
+          ${
+            analysis
+              ? `<div class="drawer-section">
+                  <div class="row-between" style="margin-bottom:8px;">
+                    <h4 style="margin:0;">Análisis comercial</h4>
+                    <div class="row-gap">
+                      <span class="pill pill-accent">${window.UI.esc(analysis.label || '—')}</span>
+                      ${analysis.confidence ? `<span class="pill">Confianza: ${window.UI.esc(analysis.confidence)}</span>` : ''}
+                    </div>
+                  </div>
+                  <p style="margin:0 0 8px;">${window.UI.esc(analysis.full_text || analysis.short_text || '')}</p>
+                  ${analysis.recommended_action ? `<div style="font-size:12.5px;"><strong>Acción sugerida:</strong> ${window.UI.esc(analysis.recommended_action)}</div>` : ''}
+                  ${
+                    canFeedback
+                      ? `<div class="row-gap" style="margin-top:10px;">
+                          <button type="button" class="btn btn-xs js-analysis-fb" data-useful="1">De acuerdo</button>
+                          <button type="button" class="btn btn-xs js-analysis-fb" data-useful="0">No aplica</button>
+                        </div>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+
+          <!-- Gráfica de 24 meses -->
+          <div class="drawer-section">
+            <h4>Gráfica de 24 meses</h4>
+            <div class="chart-24m-wrap">${this.renderChart24mSvg(data.chart_24m || [])}</div>
+            <div class="chart-legend">
+              <span class="legend-item"><span class="legend-swatch" style="background:#a38251;"></span>Venta mensual limpia</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#dc2626;height:3px;"></span>Descuento vigente (%)</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#fee2e2;border:1px solid #fecaca;"></span>Sin existencia o sin exhibición</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#e09577;border-radius:50%;"></span>Pico de venta</span>
+            </div>
+          </div>
+
+          <!-- Existencia por ubicación -->
+          <div class="drawer-section">
+            <h4>Existencia por ubicación</h4>
+            ${
+              invLoc.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Ubicación</th><th class="num">Física</th><th class="num">Apartada</th><th class="num">Disponible</th></tr></thead>
+                    <tbody>${invLoc
+                      .map(
+                        (loc) => `<tr>
+                          <td>${window.UI.esc(loc.location_name || loc.location)}</td>
+                          <td class="num">${window.UI.num(loc.physical_qty ?? loc.qty, 0)}</td>
+                          <td class="num">${window.UI.num(loc.reserved_qty ?? 0, 0)}</td>
+                          <td class="num"><strong>${window.UI.num(loc.available_qty ?? loc.qty, 0)}</strong></td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="muted">Sin existencias registradas.</div>'
+            }
+          </div>
+
+          <!-- Órdenes por llegar -->
+          <div class="drawer-section">
+            <h4>Órdenes por llegar</h4>
+            ${
+              openOrders.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Orden</th><th>Fecha compromiso</th><th class="num">Piezas</th><th>Estado</th>${canManageOrders ? '<th>Acción</th>' : ''}</tr></thead>
+                    <tbody>${openOrders
+                      .map((o) => {
+                        const isOver = Number(o.days_overdue) > 0;
+                        const is90 = Boolean(o.over_90_days || Number(o.days_overdue) > 90);
+                        return `<tr>
+                          <td><strong>${window.UI.esc(o.po_number || o.id)}</strong></td>
+                          <td>${window.UI.esc(o.expected_date || '—')}</td>
+                          <td class="num">${window.UI.num(o.qty, 0)}</td>
+                          <td>${is90 ? window.UI.semBadge('rojo', 'Orden vencida más de 90 días') : isOver ? window.UI.semBadge('rojo', `Atrasada (${o.days_overdue} d)`) : window.UI.semBadge('verde', 'En tiempo')}</td>
+                          ${
+                            canManageOrders && isOver
+                              ? `<td><div class="row-gap">
+                                  <button type="button" class="btn btn-xs btn-danger js-drawer-cancel-po" data-oid="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Cancelar orden</button>
+                                  <button type="button" class="btn btn-xs js-drawer-date-po" data-oid="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Exigir fecha al proveedor</button>
+                                </div></td>`
+                              : canManageOrders
+                                ? '<td>—</td>'
+                                : ''
+                          }
+                        </tr>`;
+                      })
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="muted">Sin órdenes abiertas por llegar.</div>'
+            }
+          </div>
+
+          <!-- Venta y días en piso por tienda + Venta sobre recibido 30/60/90 -->
+          <div class="drawer-section">
+            <h4>Venta y días en piso por tienda</h4>
+            ${
+              storePerf.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Tienda</th><th>Estado</th><th class="num">Días en piso</th><th class="num">Piezas / mes exhibido</th><th class="num">Venta 6 m</th></tr></thead>
+                    <tbody>${storePerf
+                      .map(
+                        (s) => `<tr>
+                          <td>${window.UI.esc(s.store_name || s.store)}</td>
+                          <td><span class="pill">${window.UI.esc(s.exhibition_status || s.status || '—')}</span></td>
+                          <td class="num">${window.UI.num(s.days_on_floor, 0)}</td>
+                          <td class="num">${s.sample_insufficient || s.units_per_exhibited_month === 'muestra insuficiente' ? '<span class="muted">muestra insuficiente</span>' : window.UI.num(s.units_per_exhibited_month, 1)}</td>
+                          <td class="num">${window.UI.num(s.sales_6m_units ?? s.units_6m, 0)}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="muted">Sin registros de exhibición por tienda.</div>'
+            }
+            ${
+              sellThrough
+                ? `<div class="kv-grid" style="margin-top:10px;">
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 30 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d30 ?? sellThrough.days_30, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 60 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d60 ?? sellThrough.days_60, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 90 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d90 ?? sellThrough.days_90, 1)}</div></div>
+                  </div>`
+                : ''
+            }
+          </div>
+
+          <!-- Comparativa contra sustituto -->
+          ${
+            subst
+              ? `<div class="drawer-section">
+                  <div class="row-between" style="margin-bottom:8px;">
+                    <h4 style="margin:0;">Comparativa contra producto sustituido</h4>
+                    ${subst.verdict || subst.rating ? `<span class="pill pill-accent">${window.UI.esc(subst.verdict || subst.rating)}</span>` : ''}
+                  </div>
+                  <div class="kv-grid">
+                    <div class="kv-item"><div class="kv-label">Sustituye a</div><div class="kv-value">${window.UI.esc(subst.old_product_name || subst.replaced_name || '—')}</div></div>
+                    <div class="kv-item"><div class="kv-label">Piezas / mes exhibido (nuevo vs anterior)</div><div class="kv-value num">${window.UI.num(subst.new_rate, 1)} vs ${window.UI.num(subst.old_rate, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Descuento promedio (nuevo vs anterior)</div><div class="kv-value num">${window.UI.pct(subst.new_discount_pct)} vs ${window.UI.pct(subst.old_discount_pct)}</div></div>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <!-- Comentarios y tareas -->
+          <div class="drawer-section">
+            <h4>Comentarios y tareas</h4>
+            <div class="stack-sm" style="margin-bottom:10px;">
+              ${
+                comments.length
+                  ? comments
+                      .map(
+                        (c) => `<div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg-canvas);">
+                          <div class="row-between" style="font-size:11.5px;margin-bottom:3px;">
+                            <strong>${window.UI.esc(c.author || c.username || '')}</strong>
+                            <span class="muted">${window.UI.esc(c.created_at || '')}</span>
+                          </div>
+                          <div>${window.UI.esc(c.body || c.text)}</div>
+                          ${c.is_task ? `<div style="margin-top:4px;font-size:11.5px;"><span class="pill pill-accent">Tarea</span> ${c.assigned_role ? `Responsable: ${window.UI.esc(c.assigned_role)}` : ''} ${c.due_date ? `· Compromiso: ${window.UI.esc(c.due_date)}` : ''}</div>` : ''}
+                        </div>`
+                      )
+                      .join('')
+                  : '<div class="muted">Sin comentarios ni tareas.</div>'
+              }
+            </div>
+            <form id="drawer-comment-form" class="stack-sm">
+              <textarea id="comment-body" rows="2" placeholder="Agregar comentario o tarea…" required></textarea>
+              <div class="row-gap">
+                <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;">
+                  <input type="checkbox" id="comment-is-task"> Tarea
+                </label>
+                <select id="comment-role" style="font-size:12px;padding:4px 7px;">
+                  <option value="">Responsable</option>
+                  <option value="compras">Compras</option>
+                  <option value="gerente_comercial">Gerente comercial</option>
+                  <option value="direccion">Dirección</option>
+                  <option value="almacen">Almacén</option>
+                </select>
+                <input type="date" id="comment-due" style="font-size:12px;padding:4px 7px;">
+                <button type="submit" class="btn btn-xs btn-primary">Guardar</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Historial completo (Bitácora del producto) -->
+          <div class="drawer-section">
+            <h4>Historial completo</h4>
+            ${
+              history.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Fecha</th><th>Usuario</th><th>Campo</th><th>Anterior</th><th>Nuevo</th><th>Motivo</th></tr></thead>
+                    <tbody>${history
+                      .map(
+                        (h) => `<tr>
+                          <td style="white-space:nowrap;">${window.UI.esc(h.created_at || h.timestamp || '')}</td>
+                          <td>${window.UI.esc(h.username || h.user || '')}</td>
+                          <td>${window.UI.esc(h.field || h.action || '')}</td>
+                          <td>${window.UI.esc(h.old_value ?? '—')}</td>
+                          <td><strong>${window.UI.esc(h.new_value ?? '—')}</strong></td>
+                          <td>${window.UI.esc(h.reason || '—')}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="muted">Sin cambios registrados en bitácora.</div>'
+            }
+          </div>
+        </div>
+      `;
+
+      // Bindings
+      drawer.querySelector('#drawer-close').addEventListener('click', () => this.closeDrawer());
+      if (prevId) drawer.querySelector('#drawer-prev').addEventListener('click', () => this.openDrawer(prevId, this.drawerIdList));
+      if (nextId) drawer.querySelector('#drawer-next').addEventListener('click', () => this.openDrawer(nextId, this.drawerIdList));
+
+      const howBtn = drawer.querySelector('#btn-drawer-how');
+      if (howBtn) {
+        howBtn.addEventListener('click', () => {
+          window.App.showHowCalculatedModal(`Cómo se calculó · ${p.name || p.sku}`, data.how_calculated || p.why_replenish);
+        });
+      }
+
+      drawer.querySelectorAll('.js-analysis-fb').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const useful = btn.getAttribute('data-useful') === '1';
+          const note = window.prompt(useful ? 'Comentario (opcional):' : 'Indica por qué no aplica:') || '';
+          try {
+            await window.API.sendAnalysisFeedback(p.id, { useful, note });
+            window.App.toast('Retroalimentación guardada.', 'success');
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      const commentForm = drawer.querySelector('#drawer-comment-form');
+      if (commentForm) {
+        commentForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const body = (drawer.querySelector('#comment-body').value || '').trim();
+          if (!body) return;
+          try {
+            await window.API.addComment(p.id, {
+              body,
+              is_task: drawer.querySelector('#comment-is-task').checked,
+              assigned_role: drawer.querySelector('#comment-role').value || null,
+              due_date: drawer.querySelector('#comment-due').value || null,
+            });
+            window.App.toast('Comentario guardado.', 'success');
+            this.openDrawer(p.id, this.drawerIdList);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
+
+      drawer.querySelectorAll('.js-drawer-cancel-po').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const oid = btn.getAttribute('data-oid');
+          const po = btn.getAttribute('data-po');
+          const auth = await window.App.promptProtectedAction({
+            title: 'Cancelar orden',
+            summaryHtml: `Cancelar orden <strong>${window.UI.esc(po)}</strong>.`,
+            confirmLabel: 'Cancelar orden',
+            danger: true,
+          });
+          if (!auth) return;
+          try {
+            await window.API.cancelOrder(oid, auth);
+            window.App.toast('Orden cancelada.', 'success');
+            this.openDrawer(p.id, this.drawerIdList);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      drawer.querySelectorAll('.js-drawer-date-po').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const oid = btn.getAttribute('data-oid');
+          const po = btn.getAttribute('data-po');
+          const iv = await window.App.ensureSpaceLoaded('inicio');
+          if (iv) iv.openRequestDateModal(oid, po, () => this.openDrawer(p.id, this.drawerIdList));
+        });
+      });
+    },
+
+    renderChart24mSvg(points) {
+      if (!Array.isArray(points) || !points.length) {
+        return '<div class="muted">Sin datos de 24 meses.</div>';
+      }
+      const W = 576;
+      const H = 200;
+      const padL = 34;
+      const padR = 34;
+      const padT = 18;
+      const padB = 34;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const n = points.length;
+      const step = plotW / Math.max(n, 1);
+      const barW = Math.max(6, Math.min(16, step * 0.58));
+
+      const maxUnits = Math.max(
+        1,
+        ...points.map((d) => (Number(d.units_clean) || 0) + (Number(d.units_excluded) || 0))
+      );
+      const maxDisc = 60;
+
+      const els = [];
+
+      // Líneas horizontales guía
+      [0, 0.5, 1].forEach((frac) => {
+        const y = padT + plotH * (1 - frac);
+        const val = Math.round(maxUnits * frac);
+        els.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#e4e7ec" stroke-width="1"/>`);
+        els.push(`<text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" fill="#667085">${val}</text>`);
+      });
+
+      // Eje derecho descuento %
+      [0, 30, 60].forEach((dv) => {
+        const y = padT + plotH * (1 - dv / maxDisc);
+        els.push(`<text x="${W - padR + 4}" y="${(y + 3).toFixed(1)}" text-anchor="start" font-size="9.5" fill="#b91c1c">${dv}%</text>`);
+      });
+
+      const discCoords = [];
+
+      points.forEach((d, i) => {
+        const cx = padL + i * step + step / 2;
+        const xLeft = padL + i * step;
+
+        // Sombreado sin existencia o sin exhibición
+        if (d.no_stock || d.no_exhibition) {
+          els.push(
+            `<rect x="${xLeft.toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${plotH}" fill="#fee2e2" opacity="0.6"><title>${window.UI.esc(d.month)}: ${d.no_stock ? 'Sin existencia' : 'Sin exhibición'}</title></rect>`
+          );
+        }
+
+        // Barra venta limpia
+        const uClean = Number(d.units_clean) || 0;
+        const hClean = (uClean / maxUnits) * plotH;
+        const yClean = padT + plotH - hClean;
+        els.push(
+          `<rect x="${(cx - barW / 2).toFixed(1)}" y="${yClean.toFixed(1)}" width="${barW.toFixed(1)}" height="${hClean.toFixed(1)}" rx="2" fill="#a38251"><title>${window.UI.esc(d.month)} · Venta limpia: ${uClean} pzas · Descuento: ${d.discount_pct ?? 0}%</title></rect>`
+        );
+
+        // Barra venta excluida (picos)
+        const uExcl = Number(d.units_excluded) || 0;
+        if (uExcl > 0) {
+          const hExcl = (uExcl / maxUnits) * plotH;
+          const yExcl = yClean - hExcl;
+          els.push(
+            `<rect x="${(cx - barW / 2).toFixed(1)}" y="${yExcl.toFixed(1)}" width="${barW.toFixed(1)}" height="${hExcl.toFixed(1)}" rx="2" fill="#e1dbc5" opacity="0.9"><title>${window.UI.esc(d.month)} · Venta excluida: ${uExcl} pzas</title></rect>`
+          );
+        }
+
+        // Marca de pico
+        if (d.has_peak) {
+          els.push(
+            `<circle cx="${cx.toFixed(1)}" cy="${Math.max(padT + 5, yClean - 6).toFixed(1)}" r="4" fill="#e09577" stroke="#ffffff" stroke-width="1.2"><title>Pico: ${window.UI.esc(d.peak_label || 'Por clasificar')}</title></circle>`
+          );
+        }
+
+        // Punto línea de descuento
+        if (d.discount_pct !== null && d.discount_pct !== undefined) {
+          const dy = padT + plotH * (1 - Math.min(maxDisc, Number(d.discount_pct) || 0) / maxDisc);
+          discCoords.push(`${cx.toFixed(1)},${dy.toFixed(1)}`);
+        }
+
+        // Etiqueta mes (cada 3 meses)
+        if (i % 3 === 0 || i === n - 1) {
+          const lbl = String(d.month || '').slice(2);
+          els.push(`<text x="${cx.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="9.5" fill="#667085">${window.UI.esc(lbl)}</text>`);
+        }
+      });
+
+      if (discCoords.length > 1) {
+        els.push(`<polyline fill="none" stroke="#dc2626" stroke-width="1.8" points="${discCoords.join(' ')}"/>`);
+      }
+
+      return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="200" role="img" aria-label="Gráfica de 24 meses">${els.join('')}</svg>`;
+    },
+  };
+
+  window.FichaProducto = FichaProducto;
+})(window);

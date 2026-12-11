@@ -1,0 +1,1737 @@
+/* ==========================================================================
+   views/panel_maestro.js — Tabla principal del Panel Maestro CREATA
+   ========================================================================== */
+
+(function (window) {
+  'use strict';
+
+  const BLOCKS = [
+    { id: 'Producto', label: 'Producto', alwaysOpen: true },
+    { id: 'Exhibición', label: 'Exhibición' },
+    { id: 'Venta', label: 'Venta' },
+    { id: 'Inventario', label: 'Inventario' },
+    { id: 'Resurtido', label: 'Resurtido' },
+    { id: 'Precio', label: 'Precio' },
+  ];
+
+  const TABS = [
+    { id: 'panel_maestro', label: 'Panel maestro' },
+    { id: 'candidatos', label: 'Candidatos y nuevos' },
+    { id: 'rezagados', label: 'Rezagados' },
+    { id: 'bajas', label: 'Bajas' },
+  ];
+
+  const ROLE_PRESET_VIEWS = {
+    Compras: { blocks: ['Producto', 'Venta', 'Inventario', 'Resurtido'], sort: [{ key: 'supplier_name', dir: 'asc' }] },
+    Comercial: { blocks: ['Producto', 'Exhibición', 'Venta', 'Precio'], sort: [{ key: 'coverage_months', dir: 'desc' }] },
+    Tienda: { blocks: ['Producto', 'Exhibición', 'Inventario'], sort: [{ key: 'name', dir: 'asc' }] },
+    Dirección: { blocks: ['Producto', 'Venta', 'Inventario', 'Resurtido', 'Precio'], sort: [{ key: 'inventory_cost', dir: 'desc' }] },
+    Completa: { blocks: ['Producto', 'Exhibición', 'Venta', 'Inventario', 'Resurtido', 'Precio'], sort: [{ key: 'name', dir: 'asc' }] },
+  };
+
+  // Definición base de las 23 columnas iniciales (Manual Sec. 15) + columnas extendidas
+  const DEFAULT_COLUMNS_SPEC = [
+    // Producto (6 columnas iniciales)
+    { key: 'photos', label: 'Fotos', block: 'Producto', default_visible: true, sticky: 1 },
+    { key: 'name', label: 'Producto y clave', block: 'Producto', default_visible: true, sticky: 2 },
+    { key: 'supplier_name', label: 'Proveedor', block: 'Producto', default_visible: true },
+    { key: 'is_top', label: 'Top', block: 'Producto', default_visible: true, protected: true, edit_field: 'is_top_manual' },
+    { key: 'alerts', label: 'Alertas y semáforo', block: 'Producto', default_visible: true },
+    // Exhibición (3 iniciales)
+    { key: 'exhibition_stores_allowed', label: 'Tiendas permitidas', block: 'Exhibición', default_visible: true, protected: true, edit_field: 'format' },
+    { key: 'status', label: 'Estatus', block: 'Exhibición', default_visible: true, protected: true, edit_field: 'status' },
+    { key: 'days_on_floor_no_sale', label: 'Días en piso', block: 'Exhibición', default_visible: true, align: 'right' },
+    // Venta (4 iniciales)
+    { key: 'sales_6m', label: 'Venta últimos 6 meses y promedio', block: 'Venta', default_visible: true, align: 'right' },
+    { key: 'units_per_exhibited_month', label: 'Piezas / mes exhibido', block: 'Venta', default_visible: true, align: 'right' },
+    { key: 'avg_sale_discount_pct', label: 'Descuento promedio venta', block: 'Venta', default_visible: true, align: 'right' },
+    { key: 'analysis_short', label: 'Análisis comercial', block: 'Venta', default_visible: true },
+    // Inventario (4 iniciales)
+    { key: 'available_today', label: 'Disponible hoy', block: 'Inventario', default_visible: true, align: 'right' },
+    { key: 'incoming_qty', label: 'Por llegar para inventario', block: 'Inventario', default_visible: true, align: 'right' },
+    { key: 'total_to_sell', label: 'Total para vender', block: 'Inventario', default_visible: true, align: 'right' },
+    { key: 'coverage_months', label: 'Cobertura (meses)', block: 'Inventario', default_visible: true, align: 'right' },
+    // Resurtido (3 iniciales)
+    { key: 'suggested_order_qty', label: 'Sugerido', block: 'Resurtido', default_visible: true, align: 'right', is_suggested: true },
+    { key: 'order_qty', label: 'Cantidad a pedir', block: 'Resurtido', default_visible: true, align: 'right', editable: true, edit_field: 'order_qty' },
+    { key: 'why_replenish', label: 'Por qué (resurtido)', block: 'Resurtido', default_visible: true },
+    // Precio (3 iniciales)
+    { key: 'current_discount_pct', label: 'Descuento vigente', block: 'Precio', default_visible: true, align: 'right' },
+    { key: 'margin_pct', label: 'Margen', block: 'Precio', default_visible: true, align: 'right', hide_for_store: true },
+    { key: 'next_discount_pct', label: 'Nuevo descuento', block: 'Precio', default_visible: true, align: 'right', editable: true, edit_field: 'next_discount_pct' },
+  ];
+
+  const EXTRA_COLUMNS_SPEC = [
+    { key: 'category', label: 'Categoría', block: 'Producto' },
+    { key: 'subcategory', label: 'Subcategoría', block: 'Producto' },
+    { key: 'top_subcategory', label: 'Subcategoría de Top', block: 'Producto' },
+    { key: 'model', label: 'Modelo', block: 'Producto' },
+    { key: 'collection', label: 'Colección', block: 'Producto' },
+    { key: 'set_code', label: 'Número de set', block: 'Producto' },
+    { key: 'characteristics', label: 'Características', block: 'Producto' },
+    { key: 'supplier_type', label: 'Nacional o importado', block: 'Producto' },
+    { key: 'payment_terms', label: 'Condición de pago', block: 'Producto', protected: true, edit_field: 'payment_terms' },
+    { key: 'production_days', label: 'Días de producción', block: 'Producto', align: 'right', protected: true, edit_field: 'production_days' },
+    { key: 'lead_time_days', label: 'Tiempo de entrega (días)', block: 'Producto', align: 'right' },
+    { key: 'measures', label: 'Medidas', block: 'Producto' },
+    { key: 'cbm', label: 'CBM pieza', block: 'Producto', align: 'right', protected: true, edit_field: 'cbm' },
+    { key: 'performance_label', label: 'Etiqueta de desempeño', block: 'Producto' },
+    { key: 'certified', label: 'Dato certificado', block: 'Producto' },
+    { key: 'format', label: 'Formato de tienda', block: 'Exhibición', protected: true, edit_field: 'format' },
+    { key: 'city', label: 'Ciudad', block: 'Exhibición', protected: true, edit_field: 'city' },
+    { key: 'replaces_product_sku', label: 'Sustituye a', block: 'Exhibición', protected: true, edit_field: 'replaces_product_id' },
+    { key: 'first_exhibition_date', label: 'Fecha primera exhibición', block: 'Exhibición' },
+    { key: 'sales_base_discount_units', label: 'Venta descuento base', block: 'Venta', align: 'right' },
+    { key: 'sales_aggressive_discount_units', label: 'Venta descuento agresivo', block: 'Venta', align: 'right' },
+    { key: 'margin_generated_12m', label: 'Margen generado (sin IVA)', block: 'Venta', align: 'right', hide_for_store: true },
+    { key: 'rotation_label', label: 'Etiqueta de rotación', block: 'Venta' },
+    { key: 'analysis_label', label: 'Etiqueta análisis comercial', block: 'Venta' },
+    { key: 'peaks_count', label: 'Picos', block: 'Venta', align: 'right' },
+    { key: 'cedis_qty', label: 'Existencia en CEDIS', block: 'Inventario', align: 'right' },
+    { key: 'stores_qty', label: 'Existencia en tiendas', block: 'Inventario', align: 'right' },
+    { key: 'reserved_qty', label: 'Apartado', block: 'Inventario', align: 'right' },
+    { key: 'next_arrival_date', label: 'Próxima llegada', block: 'Inventario' },
+    { key: 'promo_at_arrival', label: 'Promoción en fecha de llegada', block: 'Inventario' },
+    { key: 'target_level', label: 'Nivel objetivo', block: 'Resurtido', align: 'right' },
+    { key: 'order_cost', label: 'Costo del pedido (sin IVA)', block: 'Resurtido', align: 'right', hide_for_store: true },
+    { key: 'order_cbm', label: 'CBM del pedido', block: 'Resurtido', align: 'right' },
+    { key: 'min_order_qty', label: 'Mínimo de compra', block: 'Resurtido', align: 'right', editable: true, edit_field: 'min_order_qty' },
+    { key: 'order_multiple', label: 'Múltiplo de compra', block: 'Resurtido', align: 'right', editable: true, edit_field: 'order_multiple' },
+    { key: 'supplier_cost', label: 'Costo proveedor (sin IVA)', block: 'Precio', align: 'right', protected: true, edit_field: 'supplier_cost', hide_for_store: true },
+    { key: 'landed_cost', label: 'Costo puesto (sin IVA)', block: 'Precio', align: 'right', hide_for_store: true },
+    { key: 'list_price', label: 'Precio de lista (sin IVA)', block: 'Precio', align: 'right' },
+    { key: 'markup', label: 'Markup', block: 'Precio', align: 'right', hide_for_store: true },
+    { key: 'suggested_discount_pct', label: 'Sugerido de descuento', block: 'Precio', align: 'right', is_suggested: true },
+    { key: 'dynamic_discount_pct', label: 'Sugerido dinámico', block: 'Precio', align: 'right' },
+    { key: 'price_sensitivity', label: 'Sensibilidad al precio', block: 'Precio' },
+    { key: 'why_discount', label: 'Por qué (descuento)', block: 'Precio' },
+  ];
+
+  const PanelMaestroView = {
+    container: null,
+    state: {
+      tab: 'panel_maestro',
+      search: '',
+      onlyRed: false,
+      category: '',
+      supplier: '',
+      store_id: '',
+      status: '',
+      is_top: '',
+      alert: '',
+      groupBy: '',
+      sort: [], // [{ key, dir }]
+      colFilters: {},
+      openBlocks: new Set(['Producto', 'Exhibición', 'Venta', 'Inventario', 'Resurtido', 'Precio']),
+      visibleCols: new Set(DEFAULT_COLUMNS_SPEC.map((c) => c.key)),
+      tallRows: false,
+      selectedIds: new Set(),
+      selectedCell: null, // { productId, field, value }
+      clipboardVal: null,
+      activePreset: null,
+      savedViews: [],
+      apiColumns: [],
+      rawRows: [],
+      topBar: {},
+      filterOptions: {},
+      canUndo: false,
+      lastUndoToken: null,
+      page: 1,
+      pageSize: 100,
+      totalCount: 0,
+      hasMore: false,
+      searchTimer: null,
+      colFilterTimer: null,
+    },
+    _renderGen: 0,
+    _rafHandle: null,
+    _rowById: new Map(),
+    _currentRows: [],
+    _activeCols: [],
+
+    initRoleDefaults() {
+      if (this.state.activePreset) return;
+      const role = window.App.state.user && window.App.state.user.role;
+      let presetName = 'Completa';
+      if (role === 'compras') presetName = 'Compras';
+      else if (role === 'gerente_comercial') presetName = 'Comercial';
+      else if (role === 'gerente_tienda') presetName = 'Tienda';
+      else if (role === 'direccion') presetName = 'Dirección';
+      this.applyPreset(presetName, true);
+    },
+
+    applyPreset(name, silent) {
+      const preset = ROLE_PRESET_VIEWS[name];
+      if (!preset) return;
+      this.state.activePreset = name;
+      this.state.openBlocks = new Set(preset.blocks);
+      this.state.sort = preset.sort.slice();
+      if (!silent) this.renderAll();
+    },
+
+    async render(container, params, navToken) {
+      this.container = container;
+      this._navToken = navToken;
+      this.initRoleDefaults();
+
+      // Aplicar filtros que vengan desde Inicio / Presupuesto / Análisis
+      if (params && Object.keys(params).length) {
+        this.state.tab = params.tab || 'panel_maestro';
+        this.state.onlyRed = Boolean(params.only_red || params.semaphore === 'rojo' || params.semaphore === 'red');
+        this.state.category = params.category || '';
+        this.state.supplier = params.supplier || '';
+        this.state.status = params.status || '';
+        this.state.is_top = params.is_top !== undefined && params.is_top !== '' ? String(params.is_top) : '';
+        this.state.alert = params.alert || '';
+        this.state.search = params.search || '';
+        this.state.page = 1;
+      }
+
+      this.bindKeyboardOnce();
+      await this.loadData();
+      this.loadSavedViews();
+    },
+
+    bindKeyboardOnce() {
+      if (this._kbBound) return;
+      this._kbBound = true;
+      document.addEventListener('keydown', (e) => {
+        if (window.App.state.currentSpace !== 'panel_maestro') return;
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        const sc = this.state.selectedCell;
+        if (!sc) return;
+
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const td = this.container && this.container.querySelector(`td[data-pid="${sc.productId}"][data-field="${sc.field}"]`);
+          if (td) this.startCellEdit(td, sc.productId, sc.field);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+          this.state.clipboardVal = sc.value;
+          window.App.toast('Valor copiado.', 'success');
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+          if (this.state.clipboardVal !== null && this.state.clipboardVal !== undefined) {
+            e.preventDefault();
+            this.commitEdit([{ product_id: sc.productId, field: sc.field, value: this.state.clipboardVal }]);
+          }
+        }
+      });
+    },
+
+    async loadSavedViews() {
+      try {
+        const res = await window.API.getViews();
+        this.state.savedViews = Array.isArray(res) ? res : (res && res.views) || [];
+        this.renderViewsDropdown();
+      } catch (_) {}
+    },
+
+    async loadData(forceFresh) {
+      const reqParams = { tab: this.state.tab };
+      if (this.state.category) reqParams.category = this.state.category;
+      if (this.state.supplier) reqParams.supplier = this.state.supplier;
+      if (this.state.store_id) reqParams.store_id = this.state.store_id;
+      if (this.state.status) reqParams.status = this.state.status;
+      if (this.state.is_top) reqParams.is_top = this.state.is_top;
+      if (this.state.alert) reqParams.alert = this.state.alert;
+      if (this.state.onlyRed) reqParams.only_red = 1;
+      if (this.state.search && this.state.search.trim()) reqParams.search = this.state.search.trim();
+      if (this.state.pageSize > 0) {
+        reqParams.page = this.state.page;
+        reqParams.page_size = this.state.pageSize;
+      }
+
+      const applyResponse = (data) => {
+        if (this._navToken && !window.App.isCurrentNav(this._navToken)) return;
+        this.state.rawRows = Array.isArray(data.rows) ? data.rows : [];
+        this.state.topBar = data.top_bar || {};
+        this.state.filterOptions = data.filter_options || {};
+        this.state.canUndo = Boolean(data.can_undo);
+        this.state.totalCount = data.total_count !== undefined ? Number(data.total_count) : this.state.rawRows.length;
+        this.state.hasMore = Boolean(data.has_more);
+        if (Array.isArray(data.columns) && data.columns.length) {
+          this.state.apiColumns = data.columns;
+        }
+        this.renderTopbarActions();
+        this.renderAll();
+      };
+
+      if (forceFresh) {
+        try {
+          const data = await window.API.getPanel(reqParams, 'panel_rows');
+          applyResponse(data);
+        } catch (err) {
+          if (!window.API.isAbortError(err)) throw err;
+        }
+        return;
+      }
+
+      const hasCached = Boolean(window.API.getCached('/api/panel', reqParams, 300000));
+      if (!hasCached && this.container && !this.container.querySelector('#pm-table-wrap')) {
+        this.container.innerHTML = window.UI.skeleton('table');
+      }
+
+      await window.API.fetchSWR('panel_rows', '/api/panel', reqParams, {
+        onData: (data) => applyResponse(data),
+        onError: (err) => {
+          if (this.container) {
+            this.container.innerHTML = `<div class="empty-state"><div class="empty-state-title">No se pudo cargar Panel maestro</div><div>${window.UI.esc(err.message)}</div></div>`;
+          }
+        },
+      });
+    },
+
+    getAllColumnDefs() {
+      const isStore = window.App.isStoreManager();
+      const map = new Map();
+      DEFAULT_COLUMNS_SPEC.concat(EXTRA_COLUMNS_SPEC).forEach((c) => {
+        if (isStore && c.hide_for_store) return;
+        map.set(c.key, Object.assign({}, c));
+      });
+      // Fusionar columnas dinámicas que entregue el servidor (>60 cols)
+      (this.state.apiColumns || []).forEach((ac) => {
+        if (!ac || !ac.key) return;
+        if (isStore && ['supplier_cost', 'landed_cost', 'margin_pct', 'order_cost', 'markup', 'margin_generated_12m'].includes(ac.key)) return;
+        if (map.has(ac.key)) {
+          const cur = map.get(ac.key);
+          if (ac.can_edit !== undefined) cur.can_edit = ac.can_edit;
+          if (ac.protected !== undefined) cur.protected = ac.protected;
+          if (ac.editable !== undefined) cur.editable = ac.editable;
+        } else {
+          map.set(ac.key, {
+            key: ac.key,
+            label: ac.label || ac.key,
+            block: ac.block || 'Producto',
+            default_visible: Boolean(ac.default_visible),
+            align: ac.align || (ac.type === 'number' || ac.type === 'currency' ? 'right' : 'left'),
+            editable: Boolean(ac.editable),
+            protected: Boolean(ac.protected),
+            can_edit: ac.can_edit,
+            edit_field: ac.key,
+          });
+        }
+      });
+      return Array.from(map.values());
+    },
+
+    canUserEditCol(col) {
+      if (col.can_edit !== undefined) return Boolean(col.can_edit);
+      const role = window.App.state.user && window.App.state.user.role;
+      if (!role || role === 'almacen' || role === 'administrador' || role === 'gerente_tienda') return false;
+      const f = col.edit_field || col.key;
+      if (['order_qty', 'manual_order_qty'].includes(f)) return role === 'compras' || role === 'direccion' || window.App.canApproveRole('direccion');
+      if (['min_order_qty', 'order_multiple', 'supplier_cost', 'cost', 'cbm', 'production_days', 'payment_terms', 'supplier_payment_terms'].includes(f)) return role === 'compras';
+      if (['next_discount_pct', 'manual_discount_pct', 'status', 'format', 'allowed_formats_json', 'city', 'allowed_cities_json', 'is_top_manual', 'replaces_product_id'].includes(f)) {
+        return role === 'gerente_comercial' || window.App.canApproveRole('gerente_comercial');
+      }
+      return false;
+    },
+
+    renderTopbarActions() {
+      const canSubmit = window.App.hasRole(['compras', 'direccion']);
+      const canCreate = window.App.hasRole(['compras', 'gerente_comercial', 'direccion']);
+      const isStore = window.App.isStoreManager();
+
+      window.App.setTopbarActions(
+        `
+          ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-submit-proposal">Enviar a aprobación</button>' : ''}
+          ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product">Alta de producto</button>' : ''}
+          <button type="button" class="btn btn-sm" id="pm-undo-btn" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
+          <button type="button" class="btn btn-sm" id="pm-sync-photos">Refrescar fotos</button>
+          ${!isStore ? '<button type="button" class="btn btn-sm" id="pm-export-excel">Exportar a Excel</button>' : ''}
+        `,
+        (el) => {
+          const sub = el.querySelector('#pm-submit-proposal');
+          if (sub) sub.addEventListener('click', () => this.submitProposalFlow());
+          const nw = el.querySelector('#pm-new-product');
+          if (nw) nw.addEventListener('click', () => this.openNewProductModal());
+          const undo = el.querySelector('#pm-undo-btn');
+          if (undo) undo.addEventListener('click', () => this.handleUndo());
+          const sync = el.querySelector('#pm-sync-photos');
+          if (sync) sync.addEventListener('click', () => this.handleSyncPhotos());
+          const exp = el.querySelector('#pm-export-excel');
+          if (exp) {
+            exp.addEventListener('click', () => {
+              const url = window.API.exportExcelUrl({
+                tab: this.state.tab,
+                category: this.state.category,
+                supplier: this.state.supplier,
+                status: this.state.status,
+                only_red: this.state.onlyRed ? 1 : '',
+                search: this.state.search,
+              });
+              window.open(url, '_blank');
+            });
+          }
+        }
+      );
+    },
+
+    getFilteredSortedRows() {
+      const s = this.state;
+      const q = (s.search || '').trim().toLowerCase();
+      let rows = s.rawRows.slice();
+
+      if (q) {
+        rows = rows.filter((r) => {
+          const hay = [r.sku, r.name, r.model, r.supplier_name, r.category, r.subcategory, r.set_code, r.status, r.analysis_short]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        });
+      }
+
+      if (s.onlyRed) {
+        rows = rows.filter((r) => window.UI.semColor(r.semaphore && r.semaphore.color) === 'rojo');
+      }
+
+      if (s.alert) {
+        rows = rows.filter((r) => {
+          const alerts = Array.isArray(r.alerts) ? r.alerts : [];
+          return alerts.some((a) => String(a.label || a).toLowerCase().includes(s.alert.toLowerCase()));
+        });
+      }
+
+      // Filtros por columna
+      Object.keys(s.colFilters).forEach((k) => {
+        const fv = (s.colFilters[k] || '').trim().toLowerCase();
+        if (!fv) return;
+        rows = rows.filter((r) => String(this.getCellSearchText(r, k)).toLowerCase().includes(fv));
+      });
+
+      // Ordenamiento: Top en rojo sube al principio si no hay orden manual o como desempate inicial
+      const sortSpec = s.sort;
+      rows.sort((a, b) => {
+        const aTopRed = a.is_top && window.UI.semColor(a.semaphore && a.semaphore.color) === 'rojo' ? 0 : 1;
+        const bTopRed = b.is_top && window.UI.semColor(b.semaphore && b.semaphore.color) === 'rojo' ? 0 : 1;
+        if (aTopRed !== bTopRed) return aTopRed - bTopRed;
+
+        for (let i = 0; i < sortSpec.length; i++) {
+          const { key, dir } = sortSpec[i];
+          const av = this.getSortVal(a, key);
+          const bv = this.getSortVal(b, key);
+          let cmp = 0;
+          if (typeof av === 'number' && typeof bv === 'number') cmp = av - bv;
+          else cmp = String(av).localeCompare(String(bv), 'es-MX', { numeric: true });
+          if (cmp !== 0) return dir === 'desc' ? -cmp : cmp;
+        }
+        return String(a.name || '').localeCompare(String(b.name || ''), 'es-MX');
+      });
+
+      window.App.state.visibleProductIds = rows.map((r) => r.id);
+      return rows;
+    },
+
+    getCellSearchText(r, key) {
+      if (key === 'alerts') return (r.alerts || []).map((a) => a.label || a).join(' ') + ' ' + ((r.semaphore && r.semaphore.label) || '');
+      if (key === 'is_top') return r.is_top ? 'Top' : 'No';
+      if (key === 'exhibition_stores_allowed') return Array.isArray(r.exhibition_stores_allowed) ? r.exhibition_stores_allowed.join(' ') : (r.exhibition_stores_allowed || '');
+      if (key === 'sales_6m') return `${r.avg_monthly_sales ?? ''}`;
+      return r[key] !== undefined && r[key] !== null ? r[key] : '';
+    },
+
+    getSortVal(r, key) {
+      if (key === 'sales_6m') return Number(r.avg_monthly_sales) || 0;
+      if (key === 'alerts') {
+        const ord = { rojo: 0, ambar: 1, gris: 2, verde: 3 };
+        return ord[window.UI.semColor(r.semaphore && r.semaphore.color)] ?? 9;
+      }
+      const v = r[key];
+      if (typeof v === 'number') return v;
+      if (v === null || v === undefined) return '';
+      return v;
+    },
+
+    computeLiveTopBar(rows) {
+      const tb = Object.assign({}, this.state.topBar);
+      const isPaginated = this.state.pageSize > 0 && this.state.totalCount > rows.length;
+      const orderCost = isPaginated && tb.total_order_cost !== undefined
+        ? Number(tb.total_order_cost)
+        : rows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.landed_cost ?? r.supplier_cost) || 0), 0);
+      const orderUnits = isPaginated && tb.total_order_units !== undefined
+        ? Number(tb.total_order_units)
+        : rows.reduce((s, r) => s + (Number(r.order_qty) || 0), 0);
+      const orderCbm = isPaginated && tb.total_cbm !== undefined
+        ? Number(tb.total_cbm)
+        : rows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.cbm) || 0), 0);
+      const outBudgetRows = rows.filter((r) => r.out_of_budget || (r.why_replenish && String(r.why_replenish).toLowerCase().includes('fuera de presupuesto')));
+      return {
+        budget_remaining: tb.budget_remaining !== undefined ? tb.budget_remaining : null,
+        budget_total: tb.budget_total,
+        order_cost: orderCost,
+        order_units: orderUnits,
+        order_cbm: orderCbm,
+        out_of_budget_count: isPaginated ? (tb.out_of_budget_top_count || 0) : (outBudgetRows.length || tb.out_of_budget_top_count || 0),
+        red_count: isPaginated && tb.red_count !== undefined
+          ? Number(tb.red_count)
+          : rows.filter((r) => window.UI.semColor(r.semaphore && r.semaphore.color) === 'rojo').length,
+      };
+    },
+
+    renderAll() {
+      const container = this.container;
+      if (!container) return;
+
+      const isStore = window.App.isStoreManager();
+      const rows = this.getFilteredSortedRows();
+      const live = this.computeLiveTopBar(rows);
+      const fo = this.state.filterOptions || {};
+      const cats = fo.categories || [...new Set(this.state.rawRows.map((r) => r.category).filter(Boolean))];
+      const sups = fo.suppliers || [...new Set(this.state.rawRows.map((r) => r.supplier_name).filter(Boolean))];
+      const statuses = fo.statuses || ['Candidato', 'Prueba', 'Maestra', 'Complemento', 'Bajo pedido', 'Rezagado', 'Outlet', 'Sustituto', 'Baja', 'Sin definir'];
+      const alertsList = fo.alerts || ['Top en quiebre', 'Quiebre próximo', 'Sobrestock', 'Candidato a rezagado', 'No exhibido', 'Orden vencida más de 90 días', 'Sin datos', 'Sin foto'];
+
+      const allCols = this.getAllColumnDefs();
+      const activeCols = allCols.filter((c) => this.state.openBlocks.has(c.block) && this.state.visibleCols.has(c.key));
+
+      // Construir barra de pestañas + barra viva + filtros + tabla
+      container.innerHTML = `
+        <div class="tabs-bar" id="pm-tabs">
+          ${TABS.map(
+            (t) => `<button type="button" class="tab-btn ${this.state.tab === t.id ? 'active' : ''}" data-tab="${t.id}">${window.UI.esc(t.label)}</button>`
+          ).join('')}
+        </div>
+
+        ${
+          !isStore
+            ? `<div class="live-summary-bar" id="pm-live-bar">
+                <div class="live-metrics">
+                  <div class="live-metric">
+                    <span class="live-metric-label">Disponible de presupuesto (costo sin IVA)</span>
+                    <span class="live-metric-value ${live.budget_remaining !== null && live.budget_remaining < 0 ? 'danger' : 'ok'}" id="live-budget-rem">${live.budget_remaining !== null ? window.UI.moneyInline(live.budget_remaining) : '—'}</span>
+                  </div>
+                  <div class="live-metric">
+                    <span class="live-metric-label">Costo del pedido en curso (sin IVA)</span>
+                    <span class="live-metric-value" id="live-order-cost">${window.UI.moneyInline(live.order_cost)}</span>
+                  </div>
+                  <div class="live-metric">
+                    <span class="live-metric-label">CBM acumulado</span>
+                    <span class="live-metric-value" id="live-order-cbm">${window.UI.num(live.order_cbm, 2)} m³</span>
+                  </div>
+                  <div class="live-metric">
+                    <span class="live-metric-label">Líneas fuera de presupuesto</span>
+                    <span class="live-metric-value ${live.out_of_budget_count > 0 ? 'danger' : ''}" id="live-oob-count">${window.UI.num(live.out_of_budget_count, 0)}</span>
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <span class="pill">${window.UI.num(this.state.totalCount || rows.length, 0)} productos</span>
+                  ${live.red_count > 0 ? window.UI.semBadge('rojo', `${live.red_count} en rojo`) : window.UI.semBadge('verde', '0 en rojo')}
+                </div>
+              </div>`
+            : ''
+        }
+
+        <div class="panel-toolbar">
+          <div class="toolbar-row">
+            <input type="search" id="pm-search" placeholder="Buscar clave, nombre, modelo, proveedor…" value="${window.UI.esc(this.state.search)}" style="min-width:230px;">
+            <select id="pm-filter-cat">
+              <option value="">Categoría: todas</option>
+              ${cats.map((c) => `<option value="${window.UI.esc(c)}" ${this.state.category === c ? 'selected' : ''}>${window.UI.esc(c)}</option>`).join('')}
+            </select>
+            <select id="pm-filter-sup">
+              <option value="">Proveedor: todos</option>
+              ${sups.map((c) => `<option value="${window.UI.esc(c)}" ${this.state.supplier === c ? 'selected' : ''}>${window.UI.esc(c)}</option>`).join('')}
+            </select>
+            <select id="pm-filter-status">
+              <option value="">Estatus: todos</option>
+              ${statuses.map((c) => `<option value="${window.UI.esc(c)}" ${this.state.status === c ? 'selected' : ''}>${window.UI.esc(c)}</option>`).join('')}
+            </select>
+            <select id="pm-filter-top">
+              <option value="">Top: todos</option>
+              <option value="1" ${this.state.is_top === '1' ? 'selected' : ''}>Solo Top</option>
+              <option value="0" ${this.state.is_top === '0' ? 'selected' : ''}>No Top</option>
+            </select>
+            <select id="pm-filter-alert">
+              <option value="">Alerta: todas</option>
+              ${alertsList.map((a) => `<option value="${window.UI.esc(a)}" ${this.state.alert === a ? 'selected' : ''}>${window.UI.esc(a)}</option>`).join('')}
+            </select>
+            <button type="button" id="pm-only-red" class="btn btn-sm ${this.state.onlyRed ? 'btn-danger-solid' : 'btn-danger'}">Solo rojos</button>
+            <select id="pm-group-by">
+              <option value="">Sin agrupar</option>
+              <option value="supplier_name" ${this.state.groupBy === 'supplier_name' ? 'selected' : ''}>Agrupar por proveedor</option>
+              <option value="category" ${this.state.groupBy === 'category' ? 'selected' : ''}>Agrupar por categoría</option>
+              <option value="model" ${this.state.groupBy === 'model' ? 'selected' : ''}>Agrupar por modelo</option>
+              <option value="set_code" ${this.state.groupBy === 'set_code' ? 'selected' : ''}>Agrupar por set</option>
+            </select>
+          </div>
+
+          <div class="toolbar-row" style="justify-content:space-between;">
+            <div class="block-toggles" id="pm-blocks">
+              ${BLOCKS.map(
+                (b) => `<button type="button" class="block-chip ${this.state.openBlocks.has(b.id) ? 'open' : ''}" data-block="${b.id}" ${b.alwaysOpen ? 'disabled' : ''}>${this.state.openBlocks.has(b.id) ? '▾' : '▸'} ${window.UI.esc(b.label)}</button>`
+              ).join('')}
+            </div>
+            <div class="row-gap">
+              <select id="pm-views-select" title="Vistas guardadas"></select>
+              <button type="button" class="btn btn-xs" id="pm-save-view">Guardar vista</button>
+              <button type="button" class="btn btn-xs" id="pm-cols-picker">Columnas (${activeCols.length}/${allCols.length})</button>
+              <button type="button" class="btn btn-xs" id="pm-row-height">${this.state.tallRows ? 'Fila compacta' : 'Imagen grande'}</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="pm-bulk-bar" class="bulk-bar ${this.state.selectedIds.size ? '' : 'hidden'}">
+          <div><strong id="pm-bulk-count">${this.state.selectedIds.size}</strong> seleccionados</div>
+          <div class="row-gap">
+            ${window.App.hasRole(['compras', 'direccion']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-accept-suggested">Aceptar sugeridos</button>' : ''}
+            ${window.App.hasRole(['gerente_comercial']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-apply-discount">Aplicar descuento</button>' : ''}
+            ${window.App.hasRole(['gerente_comercial', 'compras']) ? '<button type="button" class="btn btn-xs" id="bulk-protected-edit">Editar campo protegido</button>' : ''}
+            <button type="button" class="btn btn-xs" id="bulk-clear">Limpiar selección</button>
+          </div>
+        </div>
+
+        <div class="table-scroll-wrap" id="pm-table-wrap"></div>
+
+        <div class="row-between" style="margin-top:8px;font-size:12.5px;" id="pm-pagination">
+          <div class="muted">
+            ${this.renderRangeText(rows.length)}
+          </div>
+          <div class="row-gap">
+            <select id="pm-page-size" style="font-size:12px;padding:4px 7px;">
+              <option value="100" ${this.state.pageSize === 100 ? 'selected' : ''}>100 por página</option>
+              <option value="250" ${this.state.pageSize === 250 ? 'selected' : ''}>250 por página</option>
+              <option value="500" ${this.state.pageSize === 500 ? 'selected' : ''}>500 por página</option>
+              <option value="0" ${this.state.pageSize === 0 ? 'selected' : ''}>Todos</option>
+            </select>
+            ${
+              this.state.pageSize > 0
+                ? `<button type="button" class="btn btn-xs" id="pm-prev-page" ${this.state.page <= 1 ? 'disabled' : ''}>← Anterior</button>
+                   <span>Página ${this.state.page}</span>
+                   <button type="button" class="btn btn-xs" id="pm-next-page" ${this.state.hasMore ? '' : 'disabled'}>Siguiente →</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+
+      this.renderViewsDropdown();
+      this.bindToolbarEvents();
+      this.mountTable(activeCols, rows);
+    },
+
+    renderViewsDropdown() {
+      const sel = this.container && this.container.querySelector('#pm-views-select');
+      if (!sel) return;
+      const presetOpts = Object.keys(ROLE_PRESET_VIEWS)
+        .map((k) => `<option value="preset:${k}" ${this.state.activePreset === k ? 'selected' : ''}>Vista ${k}</option>`)
+        .join('');
+      const savedOpts = (this.state.savedViews || [])
+        .map((v) => `<option value="saved:${window.UI.esc(v.id)}">${window.UI.esc(v.name)}</option>`)
+        .join('');
+      sel.innerHTML = `<optgroup label="Vistas por rol">${presetOpts}</optgroup>${savedOpts ? `<optgroup label="Mis vistas">${savedOpts}</optgroup>` : ''}`;
+    },
+
+    cancelRowStream() {
+      this._renderGen += 1;
+      if (this._rafHandle) {
+        cancelAnimationFrame(this._rafHandle);
+        this._rafHandle = null;
+      }
+    },
+
+    buildBodyRowItems(cols, rows) {
+      const items = [];
+      if (this.state.groupBy) {
+        const groups = new Map();
+        rows.forEach((r) => {
+          const gKey = r[this.state.groupBy] || 'Sin asignar';
+          if (!groups.has(gKey)) groups.set(gKey, []);
+          groups.get(gKey).push(r);
+        });
+        const isStore = window.App.isStoreManager();
+        groups.forEach((gRows, gName) => {
+          const gUnits = gRows.reduce((s, r) => s + (Number(r.order_qty) || 0), 0);
+          const gCost = gRows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.landed_cost ?? r.supplier_cost) || 0), 0);
+          const gCbm = gRows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.cbm) || 0), 0);
+          items.push({
+            type: 'group',
+            html: `<tr class="group-header-row"><td colspan="${cols.length + 1}">${window.UI.esc(gName)} · ${gRows.length} productos · Pedido: ${window.UI.num(gUnits, 0)} pzas${!isStore ? ` · ${window.UI.moneyInline(gCost, 'costo')}` : ''} · ${window.UI.num(gCbm, 2)} CBM</td></tr>`,
+          });
+          gRows.forEach((r) => items.push({ type: 'row', row: r }));
+        });
+      } else {
+        rows.forEach((r) => items.push({ type: 'row', row: r }));
+      }
+      return items;
+    },
+
+    /**
+     * Renderizado progresivo por lotes (rAF): pinta las primeras 60 filas al
+     * instante y transmite el resto en bloques de 60 sin bloquear el hilo UI.
+     */
+    mountTable(cols, rows) {
+      const wrap = this.container && this.container.querySelector('#pm-table-wrap');
+      if (!wrap) return;
+      this.cancelRowStream();
+      const gen = this._renderGen;
+      this._currentRows = rows;
+      this._activeCols = cols;
+      this._rowById = new Map(rows.map((r) => [String(r.id), r]));
+
+      if (!rows.length) {
+        wrap.innerHTML = `<div class="empty-state" style="margin:24px;">
+          <div class="empty-state-title">Sin productos que coincidan con los filtros</div>
+          <div>Ajusta los filtros activos o verifica si faltan datos por capturar.</div>
+        </div>`;
+        return;
+      }
+
+      const items = this.buildBodyRowItems(cols, rows);
+      const CHUNK = 60;
+      const firstSlice = items.slice(0, CHUNK);
+      const firstHtml = firstSlice
+        .map((it) => (it.type === 'group' ? it.html : this.renderRowHtml(it.row, cols)))
+        .join('');
+
+      wrap.innerHTML = this.renderTableShellHtml(cols, rows, firstHtml);
+      this.bindDelegatedTableEvents(wrap);
+
+      if (items.length > CHUNK) {
+        const tbody = wrap.querySelector('tbody');
+        let cursor = CHUNK;
+        const pump = () => {
+          if (gen !== this._renderGen || !tbody || !tbody.isConnected) return;
+          const end = Math.min(items.length, cursor + CHUNK);
+          const chunkHtml = [];
+          for (let i = cursor; i < end; i++) {
+            const it = items[i];
+            chunkHtml.push(it.type === 'group' ? it.html : this.renderRowHtml(it.row, cols));
+          }
+          tbody.insertAdjacentHTML('beforeend', chunkHtml.join(''));
+          cursor = end;
+          if (cursor < items.length) {
+            this._rafHandle = requestAnimationFrame(pump);
+          } else {
+            this._rafHandle = null;
+          }
+        };
+        this._rafHandle = requestAnimationFrame(pump);
+      }
+    },
+
+    renderTableShellHtml(cols, rows, initialBodyHtml) {
+      // Agrupar encabezados por bloque
+      const blockSpans = [];
+      cols.forEach((c) => {
+        const last = blockSpans[blockSpans.length - 1];
+        if (last && last.block === c.block) last.span += 1;
+        else blockSpans.push({ block: c.block, span: 1 });
+      });
+
+      const allSelected = rows.length > 0 && rows.every((r) => this.state.selectedIds.has(r.id));
+
+      const thead = `
+        <thead>
+          <tr class="group-row">
+            <th class="sticky-left-0" style="width:34px;text-align:center;">
+              <input type="checkbox" id="pm-select-all" ${allSelected ? 'checked' : ''} aria-label="Seleccionar todo">
+            </th>
+            ${blockSpans
+              .map((bs, idx) => `<th colspan="${bs.span}" class="${idx === 0 ? 'sticky-left-1' : ''}">${window.UI.esc(bs.block)}</th>`)
+              .join('')}
+          </tr>
+          <tr class="col-row">
+            <th class="sticky-left-0" style="width:34px;"></th>
+            ${cols
+              .map((c) => {
+                const sEntry = this.state.sort.find((x) => x.key === c.key);
+                const arrow = sEntry ? (sEntry.dir === 'asc' ? ' ▲' : ' ▼') : '';
+                const stickyCls = c.sticky === 1 ? 'sticky-left-1' : c.sticky === 2 ? 'sticky-left-2' : '';
+                const alignCls = c.align === 'right' ? 'num' : '';
+                return `<th class="${stickyCls} ${alignCls}" data-sort-key="${window.UI.esc(c.key)}" title="Clic para ordenar · Shift+clic orden múltiple">${window.UI.esc(c.label)}${arrow}</th>`;
+              })
+              .join('')}
+          </tr>
+          <tr class="filter-row">
+            <th class="sticky-left-0"></th>
+            ${cols
+              .map((c) => {
+                const stickyCls = c.sticky === 1 ? 'sticky-left-1' : c.sticky === 2 ? 'sticky-left-2' : '';
+                if (c.key === 'photos') return `<th class="${stickyCls}"></th>`;
+                return `<th class="${stickyCls}"><input type="text" class="js-col-filter" data-col-key="${window.UI.esc(c.key)}" value="${window.UI.esc(this.state.colFilters[c.key] || '')}" aria-label="Filtrar ${window.UI.esc(c.label)}"></th>`;
+              })
+              .join('')}
+          </tr>
+        </thead>
+      `;
+
+      // Fila de totales de lo filtrado
+      const isStore = window.App.isStoreManager();
+      const totAvail = rows.reduce((s, r) => s + (Number(r.available_today) || 0), 0);
+      const totInc = rows.reduce((s, r) => s + (Number(r.incoming_qty) || 0), 0);
+      const totSell = rows.reduce((s, r) => s + (Number(r.total_to_sell) || 0), 0);
+      const totSug = rows.reduce((s, r) => s + (Number(r.suggested_order_qty) || 0), 0);
+      const totOrd = rows.reduce((s, r) => s + (Number(r.order_qty) || 0), 0);
+      const totCost = rows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.landed_cost ?? r.supplier_cost) || 0), 0);
+      const totCbm = rows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.cbm) || 0), 0);
+
+      const tfoot = `
+        <tfoot>
+          <tr>
+            <td class="sticky-left-0"></td>
+            ${cols
+              .map((c, idx) => {
+                const stickyCls = c.sticky === 1 ? 'sticky-left-1' : c.sticky === 2 ? 'sticky-left-2' : '';
+                if (idx === 0) return `<td class="${stickyCls}">Totales</td>`;
+                if (c.key === 'name') return `<td class="${stickyCls}">${window.UI.num(rows.length, 0)} filas</td>`;
+                if (c.key === 'available_today') return `<td class="num">${window.UI.num(totAvail, 0)}</td>`;
+                if (c.key === 'incoming_qty') return `<td class="num">${window.UI.num(totInc, 0)}</td>`;
+                if (c.key === 'total_to_sell') return `<td class="num">${window.UI.num(totSell, 0)}</td>`;
+                if (c.key === 'suggested_order_qty') return `<td class="num">${window.UI.num(totSug, 0)}</td>`;
+                if (c.key === 'order_qty') return `<td class="num">${window.UI.num(totOrd, 0)}</td>`;
+                if (c.key === 'order_cost' && !isStore) return `<td class="money">${window.UI.money(totCost, 'costo')}</td>`;
+                if (c.key === 'order_cbm') return `<td class="num">${window.UI.num(totCbm, 2)}</td>`;
+                return '<td></td>';
+              })
+              .join('')}
+          </tr>
+        </tfoot>
+      `;
+
+      return `<table class="pm-table ${this.state.tallRows ? 'row-tall' : ''}">${thead}<tbody>${initialBodyHtml}</tbody>${tfoot}</table>`;
+    },
+
+    renderRowHtml(r, cols) {
+      const checked = this.state.selectedIds.has(r.id);
+      const sem = r.semaphore || {};
+      const semCol = window.UI.semColor(sem.color);
+
+      const tds = cols.map((c) => this.renderCellHtml(r, c, semCol)).join('');
+      return `<tr data-row-id="${window.UI.esc(r.id)}" class="${checked ? 'selected-row' : ''}">
+        <td class="sticky-left-0" style="text-align:center;">
+          <input type="checkbox" class="js-row-check" data-pid="${window.UI.esc(r.id)}" ${checked ? 'checked' : ''} aria-label="Seleccionar ${window.UI.esc(r.name)}">
+        </td>
+        ${tds}
+      </tr>`;
+    },
+
+    renderCellHtml(r, col, semCol) {
+      const stickyCls = col.sticky === 1 ? 'sticky-left-1' : col.sticky === 2 ? 'sticky-left-2' : '';
+      const alignCls = col.align === 'right' ? 'num' : '';
+      const canEdit = this.canUserEditCol(col);
+      const field = col.edit_field || col.key;
+      const isSelected = this.state.selectedCell && this.state.selectedCell.productId === r.id && this.state.selectedCell.field === field;
+
+      // 1. Fotos obligatorias
+      if (col.key === 'photos') {
+        return `<td class="${stickyCls}">${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, r.id)}</td>`;
+      }
+
+      // 2. Producto y clave (con punto de semáforo y acceso a vista rápida / ficha)
+      if (col.key === 'name') {
+        return `<td class="${stickyCls} prod-identity">
+          <div style="display:flex;align-items:flex-start;gap:7px;">
+            <span class="sem-dot ${semCol}" style="margin-top:5px;" title="${window.UI.esc(semCol)}"></span>
+            <div style="min-width:0;">
+              <button type="button" class="prod-name-btn js-name-trigger" data-product-id="${window.UI.esc(r.id)}">${window.UI.esc(r.name)}</button>
+              <div class="prod-sku">${window.UI.esc(r.sku)}${r.set_code ? ` · <a href="#" class="js-set-group" data-set="${window.UI.esc(r.set_code)}">Set ${window.UI.esc(r.set_code)}</a>` : ''}</div>
+            </div>
+          </div>
+        </td>`;
+      }
+
+      // 3. Top (protegida)
+      if (col.key === 'is_top') {
+        const cls = [col.protected && canEdit ? 'cell-protected' : '', isSelected ? 'cell-selected' : ''].join(' ');
+        return `<td class="${cls}" data-pid="${window.UI.esc(r.id)}" data-field="is_top_manual" data-protected="${col.protected && canEdit ? '1' : '0'}">
+          ${r.is_top ? '<span class="pill pill-top">Top</span>' : '<span class="muted">—</span>'}
+          ${col.protected && canEdit ? '<span class="lock-icon" title="Celda protegida">🔒</span>' : ''}
+        </td>`;
+      }
+
+      // 4. Alertas + Semáforo con palabra, ícono y botón de acción en rojo
+      if (col.key === 'alerts') {
+        const sem = r.semaphore || {};
+        const alerts = Array.isArray(r.alerts) ? r.alerts : [];
+        const actionBtn =
+          semCol === 'rojo' && sem.action
+            ? `<button type="button" class="btn btn-xs btn-danger js-row-action" data-pid="${window.UI.esc(r.id)}" data-action="${window.UI.esc(sem.action)}">${window.UI.esc(sem.action)}</button>`
+            : '';
+        return `<td class="cell-sem-${semCol}" style="min-width:190px;">
+          <div class="stack-sm" style="gap:4px;">
+            <div class="row-gap">
+              ${window.UI.semBadge(semCol, sem.label || sem.reason, sem.icon)}
+              ${actionBtn}
+            </div>
+            ${alerts.length ? `<div class="row-gap">${alerts.slice(0, 3).map((a) => `<span class="pill">${window.UI.esc(a.label || a)}</span>`).join('')}</div>` : ''}
+          </div>
+        </td>`;
+      }
+
+      // 5. Tiendas permitidas con indicador de exhibido
+      if (col.key === 'exhibition_stores_allowed') {
+        const stMap = r.exhibition_status_by_store || {};
+        const allowed = Array.isArray(r.exhibition_stores_allowed) ? r.exhibition_stores_allowed : [];
+        const chips = Object.keys(stMap).length
+          ? Object.keys(stMap)
+              .map((sn) => {
+                const st = stMap[sn];
+                const cls = st === 'En piso' ? 'en-piso' : st === 'Falta' ? 'falta' : 'sin-espacio';
+                return `<span class="store-chip ${cls}" title="${window.UI.esc(sn)}: ${window.UI.esc(st)}">${window.UI.esc(sn)}: ${window.UI.esc(st)}</span>`;
+              })
+              .join('')
+          : allowed.map((sn) => `<span class="store-chip">${window.UI.esc(sn)}</span>`).join('') || '<span class="muted">—</span>';
+        const protCls = canEdit ? 'cell-protected' : '';
+        return `<td class="${protCls}" data-pid="${window.UI.esc(r.id)}" data-field="format" data-protected="${canEdit ? '1' : '0'}"><div class="store-chips">${chips}${canEdit ? '<span class="lock-icon">🔒</span>' : ''}</div></td>`;
+      }
+
+      // 6. Venta 6 meses + promedio mensual (NUNCA venta diaria)
+      if (col.key === 'sales_6m') {
+        const s6 = Array.isArray(r.sales_6m) ? r.sales_6m : [];
+        const list = s6.map((m) => (m.out_of_stock_full_month ? `<span class="muted" title="Mes completo sin existencia">${m.units}*</span>` : m.units)).join(' · ');
+        return `<td class="num" style="min-width:155px;">
+          <div><strong>${window.UI.num(r.avg_monthly_sales, 1)}</strong> <span class="muted" style="font-size:11px;">/ mes</span></div>
+          ${list ? `<div class="muted" style="font-size:10.5px;">${list}</div>` : ''}
+        </td>`;
+      }
+
+      // 7. Piezas por mes exhibido
+      if (col.key === 'units_per_exhibited_month') {
+        const v = r.units_per_exhibited_month;
+        if (v === null || v === undefined || v === 'muestra insuficiente') {
+          return `<td class="num"><span class="muted">muestra insuficiente</span></td>`;
+        }
+        return `<td class="num">${window.UI.num(v, 1)}</td>`;
+      }
+
+      // 8. Cobertura en meses (1 decimal)
+      if (col.key === 'coverage_months') {
+        const indCov = r.indicators && r.indicators.exceso ? window.UI.semColor(r.indicators.exceso.color) : '';
+        return `<td class="num ${indCov ? 'cell-sem-' + indCov : ''}">${window.UI.months(r.coverage_months)}</td>`;
+      }
+
+      // 9. Disponible hoy (tooltip desglose)
+      if (col.key === 'available_today') {
+        const tip = r.inventory_breakdown_text || `CEDIS: ${r.cedis_qty ?? 0} · Tiendas: ${r.stores_qty ?? 0} · Apartado: ${r.reserved_qty ?? 0}`;
+        return `<td class="num" title="${window.UI.esc(tip)}"><strong>${window.UI.num(r.available_today, 0)}</strong></td>`;
+      }
+
+      // 10. Por llegar para inventario
+      if (col.key === 'incoming_qty') {
+        const badge90 = r.has_overdue_90 ? `<div>${window.UI.semBadge('rojo', `Orden vencida >90d (${r.overdue_90_qty})`)}</div>` : '';
+        return `<td class="num">
+          <div>${window.UI.num(r.incoming_qty, 0)}</div>
+          ${r.next_arrival_date ? `<div class="muted" style="font-size:10.5px;">${window.UI.esc(r.next_arrival_date)}</div>` : ''}
+          ${badge90}
+        </td>`;
+      }
+
+      // 11. Sugerido (texto gris con ícono, clic muestra "por qué" / cómo se calculó)
+      if (col.is_suggested) {
+        const v = r[col.key];
+        const disp = col.key.includes('discount') ? window.UI.pct(v) : window.UI.num(v, 0);
+        const why = col.key.includes('discount') ? r.why_discount : r.why_replenish;
+        return `<td class="num cell-suggested js-show-why" data-pid="${window.UI.esc(r.id)}" data-why-type="${col.key.includes('discount') ? 'discount' : 'replenish'}" title="${window.UI.esc(why || 'Ver cómo se calculó')}">
+          <span class="suggest-icon" aria-hidden="true">✦</span>${disp}
+        </td>`;
+      }
+
+      // 12. Cantidad a pedir (editable normal + estado editada con sugerido original y 1 clic regresar)
+      if (col.key === 'order_qty') {
+        const edited = Boolean(r.order_qty_edited);
+        const cls = [
+          'num',
+          canEdit ? 'cell-editable' : '',
+          edited ? 'cell-edited' : '',
+          isSelected ? 'cell-selected' : '',
+        ].join(' ');
+        const lastInfo = r.overrides && r.overrides.order_qty ? `Editado por ${r.overrides.order_qty.user} (${r.overrides.order_qty.at})` : '';
+        return `<td class="${cls}" data-pid="${window.UI.esc(r.id)}" data-field="order_qty" data-editable="${canEdit ? '1' : '0'}" title="${window.UI.esc(lastInfo)}">
+          <div><strong>${window.UI.num(r.order_qty, 0)}</strong>${canEdit ? '<span class="edit-hint">✎</span>' : ''}</div>
+          ${
+            edited
+              ? `<div class="cell-orig-sub"><span>Sug: ${window.UI.num(r.suggested_order_qty, 0)}</span>${canEdit ? `<button type="button" class="revert-btn js-revert-cell" data-pid="${window.UI.esc(r.id)}" data-field="order_qty">Regresar</button>` : ''}</div>`
+              : ''
+          }
+        </td>`;
+      }
+
+      // 13. Nuevo descuento (editable por Gerente comercial)
+      if (col.key === 'next_discount_pct') {
+        const edited = Boolean(r.discount_edited);
+        const cls = [
+          'num',
+          canEdit ? 'cell-editable' : '',
+          edited ? 'cell-edited' : '',
+          isSelected ? 'cell-selected' : '',
+        ].join(' ');
+        return `<td class="${cls}" data-pid="${window.UI.esc(r.id)}" data-field="next_discount_pct" data-editable="${canEdit ? '1' : '0'}">
+          <div><strong>${window.UI.pct(r.next_discount_pct)}</strong>${canEdit ? '<span class="edit-hint">✎</span>' : ''}</div>
+          ${
+            edited
+              ? `<div class="cell-orig-sub"><span>Sug: ${window.UI.pct(r.suggested_discount_pct)}</span>${canEdit ? `<button type="button" class="revert-btn js-revert-cell" data-pid="${window.UI.esc(r.id)}" data-field="next_discount_pct">Regresar</button>` : ''}</div>`
+              : ''
+          }
+        </td>`;
+      }
+
+      // 14. Columnas monetarias
+      if (['supplier_cost', 'landed_cost', 'order_cost', 'margin_generated_12m'].includes(col.key)) {
+        const prot = col.protected && canEdit;
+        return `<td class="money ${prot ? 'cell-protected' : ''}" data-pid="${window.UI.esc(r.id)}" data-field="${window.UI.esc(field)}" data-protected="${prot ? '1' : '0'}">
+          ${window.UI.money(r[col.key], col.key === 'margin_generated_12m' ? 'margen' : 'costo')}
+          ${prot ? '<span class="lock-icon">🔒</span>' : ''}
+        </td>`;
+      }
+      if (col.key === 'list_price') {
+        return `<td class="money">${window.UI.money(r.list_price, 'precio')}</td>`;
+      }
+
+      // 15. Porcentajes
+      if (['current_discount_pct', 'avg_sale_discount_pct', 'margin_pct', 'dynamic_discount_pct'].includes(col.key)) {
+        const indM = col.key === 'margin_pct' && r.indicators && r.indicators.margen ? window.UI.semColor(r.indicators.margen.color) : '';
+        return `<td class="num ${indM ? 'cell-sem-' + indM : ''}">${window.UI.pct(r[col.key], col.key === 'margin_pct' ? 1 : 0)}</td>`;
+      }
+
+      // 16. Celda genérica (informativa, editable o protegida)
+      const val = r[col.key];
+      const dispVal =
+        col.key === 'certified'
+          ? val ? window.UI.semBadge('verde', 'Certificado') : window.UI.semBadge('gris', 'Sin certificar')
+          : Array.isArray(val)
+            ? val.join(', ')
+            : val !== undefined && val !== null && val !== ''
+              ? window.UI.esc(val)
+              : '<span class="muted">—</span>';
+
+      const prot = col.protected && canEdit;
+      const edit = col.editable && !col.protected && canEdit;
+      const cls = [alignCls, prot ? 'cell-protected' : edit ? 'cell-editable' : '', isSelected ? 'cell-selected' : ''].join(' ');
+      return `<td class="${cls}" data-pid="${window.UI.esc(r.id)}" data-field="${window.UI.esc(field)}" data-protected="${prot ? '1' : '0'}" data-editable="${edit ? '1' : '0'}">
+        ${dispVal}${prot ? '<span class="lock-icon" title="Celda protegida">🔒</span>' : edit ? '<span class="edit-hint">✎</span>' : ''}
+      </td>`;
+    },
+
+    renderRangeText(visibleLen) {
+      const total = this.state.totalCount || visibleLen;
+      if (!total) return '0 productos';
+      if (this.state.pageSize <= 0) return `Mostrando ${window.UI.num(visibleLen, 0)} de ${window.UI.num(total, 0)} productos`;
+      const start = (this.state.page - 1) * this.state.pageSize + 1;
+      const end = Math.min(total, start + visibleLen - 1);
+      return `Mostrando ${window.UI.num(start, 0)}–${window.UI.num(end, 0)} de ${window.UI.num(total, 0)} productos`;
+    },
+
+    bindToolbarEvents() {
+      const c = this.container;
+      c.querySelectorAll('#pm-tabs .tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.state.tab = btn.getAttribute('data-tab');
+          this.state.page = 1;
+          this.state.selectedIds.clear();
+          this.loadData();
+        });
+      });
+
+      const bindSel = (id, key, reload) => {
+        const el = c.querySelector(id);
+        if (!el) return;
+        el.addEventListener('change', () => {
+          this.state[key] = el.value;
+          if (reload) {
+            this.state.page = 1;
+            this.loadData();
+          } else {
+            this.renderAll();
+          }
+        });
+      };
+      bindSel('#pm-filter-cat', 'category', true);
+      bindSel('#pm-filter-sup', 'supplier', true);
+      bindSel('#pm-filter-status', 'status', true);
+      bindSel('#pm-filter-top', 'is_top', true);
+      bindSel('#pm-filter-alert', 'alert', true);
+      bindSel('#pm-group-by', 'groupBy', false);
+
+      const searchInput = c.querySelector('#pm-search');
+      if (searchInput) {
+        searchInput.addEventListener('input', () => {
+          this.state.search = searchInput.value;
+          if (this.state.pageSize > 0) {
+            if (this.state.searchTimer) clearTimeout(this.state.searchTimer);
+            this.state.searchTimer = setTimeout(() => {
+              this.state.page = 1;
+              this.loadData();
+            }, 260);
+          } else {
+            this.refreshTableOnly();
+          }
+        });
+      }
+
+      const redBtn = c.querySelector('#pm-only-red');
+      if (redBtn) {
+        redBtn.addEventListener('click', () => {
+          this.state.onlyRed = !this.state.onlyRed;
+          this.state.page = 1;
+          this.loadData();
+        });
+      }
+
+      const pageSizeSel = c.querySelector('#pm-page-size');
+      if (pageSizeSel) {
+        pageSizeSel.addEventListener('change', () => {
+          this.state.pageSize = Number(pageSizeSel.value) || 0;
+          this.state.page = 1;
+          this.loadData();
+        });
+      }
+      const prevBtn = c.querySelector('#pm-prev-page');
+      if (prevBtn) {
+        prevBtn.addEventListener('click', () => {
+          if (this.state.page > 1) {
+            this.state.page -= 1;
+            this.loadData();
+          }
+        });
+      }
+      const nextBtn = c.querySelector('#pm-next-page');
+      if (nextBtn) {
+        nextBtn.addEventListener('click', () => {
+          if (this.state.hasMore) {
+            this.state.page += 1;
+            this.loadData();
+          }
+        });
+      }
+
+      c.querySelectorAll('#pm-blocks .block-chip').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const b = btn.getAttribute('data-block');
+          if (b === 'Producto') return;
+          if (this.state.openBlocks.has(b)) this.state.openBlocks.delete(b);
+          else this.state.openBlocks.add(b);
+          this.renderAll();
+        });
+      });
+
+      const viewsSel = c.querySelector('#pm-views-select');
+      if (viewsSel) {
+        viewsSel.addEventListener('change', () => {
+          const val = viewsSel.value || '';
+          if (val.startsWith('preset:')) {
+            this.applyPreset(val.slice(7));
+          } else if (val.startsWith('saved:')) {
+            const vid = val.slice(6);
+            const found = this.state.savedViews.find((v) => String(v.id) === String(vid));
+            if (found) {
+              if (Array.isArray(found.columns) && found.columns.length) this.state.visibleCols = new Set(found.columns);
+              if (found.group_by !== undefined) this.state.groupBy = found.group_by || '';
+              if (Array.isArray(found.sort)) this.state.sort = found.sort;
+              this.renderAll();
+            }
+          }
+        });
+      }
+
+      const saveViewBtn = c.querySelector('#pm-save-view');
+      if (saveViewBtn) saveViewBtn.addEventListener('click', () => this.openSaveViewModal());
+
+      const colPickerBtn = c.querySelector('#pm-cols-picker');
+      if (colPickerBtn) colPickerBtn.addEventListener('click', () => this.openColumnPickerModal());
+
+      const rowHBtn = c.querySelector('#pm-row-height');
+      if (rowHBtn) {
+        rowHBtn.addEventListener('click', () => {
+          this.state.tallRows = !this.state.tallRows;
+          this.renderAll();
+        });
+      }
+
+      // Acciones en bloque
+      const bClear = c.querySelector('#bulk-clear');
+      if (bClear) bClear.addEventListener('click', () => { this.state.selectedIds.clear(); this.renderAll(); });
+
+      const bAcc = c.querySelector('#bulk-accept-suggested');
+      if (bAcc) {
+        bAcc.addEventListener('click', async () => {
+          const ids = Array.from(this.state.selectedIds);
+          const edits = ids.map((pid) => {
+            const row = this.state.rawRows.find((r) => r.id === pid);
+            return { product_id: pid, field: 'order_qty', value: row ? row.suggested_order_qty : 0, revert_to_suggested: true };
+          });
+          await this.commitEdit(edits);
+        });
+      }
+
+      const bDisc = c.querySelector('#bulk-apply-discount');
+      if (bDisc) {
+        bDisc.addEventListener('click', async () => {
+          const valStr = window.prompt('Nuevo descuento (%) para las filas seleccionadas (20, 25, 30, 35, 40, 45, 50):');
+          if (valStr === null) return;
+          const val = Number(valStr);
+          if (Number.isNaN(val)) return;
+          const edits = Array.from(this.state.selectedIds).map((pid) => ({
+            product_id: pid,
+            field: 'next_discount_pct',
+            value: val,
+          }));
+          await this.commitEdit(edits);
+        });
+      }
+
+      const bProt = c.querySelector('#bulk-protected-edit');
+      if (bProt) bProt.addEventListener('click', () => this.openBulkProtectedModal());
+    },
+
+    refreshTableOnly() {
+      const wrap = this.container && this.container.querySelector('#pm-table-wrap');
+      if (!wrap) return;
+      const rows = this.getFilteredSortedRows();
+      const allCols = this.getAllColumnDefs();
+      const activeCols = allCols.filter((c) => this.state.openBlocks.has(c.block) && this.state.visibleCols.has(c.key));
+      this.mountTable(activeCols, rows);
+      this.updateLiveBarValues(rows);
+    },
+
+    updateLiveBarValues(rows) {
+      const live = this.computeLiveTopBar(rows);
+      const elCost = this.container.querySelector('#live-order-cost');
+      const elCbm = this.container.querySelector('#live-order-cbm');
+      const elOob = this.container.querySelector('#live-oob-count');
+      if (elCost) elCost.textContent = window.UI.moneyInline(live.order_cost);
+      if (elCbm) elCbm.textContent = `${window.UI.num(live.order_cbm, 2)} m³`;
+      if (elOob) elOob.textContent = window.UI.num(live.out_of_budget_count, 0);
+    },
+
+    /** Delegación única de eventos sobre #pm-table-wrap (cero listeners por fila/celda) */
+    bindDelegatedTableEvents(wrap) {
+      if (wrap.dataset.delegated === '1') return;
+      wrap.dataset.delegated = '1';
+      const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+
+      wrap.addEventListener('input', (e) => {
+        const inp = e.target.closest('.js-col-filter');
+        if (!inp) return;
+        const k = inp.getAttribute('data-col-key');
+        this.state.colFilters[k] = inp.value;
+        if (this.state.colFilterTimer) clearTimeout(this.state.colFilterTimer);
+        this.state.colFilterTimer = setTimeout(() => this.refreshTableOnly(), 160);
+      });
+
+      wrap.addEventListener('change', (e) => {
+        const selAll = e.target.closest('#pm-select-all');
+        if (selAll) {
+          this._currentRows.forEach((r) => {
+            if (selAll.checked) this.state.selectedIds.add(r.id);
+            else this.state.selectedIds.delete(r.id);
+          });
+          this.renderAll();
+          return;
+        }
+        const chk = e.target.closest('.js-row-check');
+        if (chk) {
+          const row = this._rowById.get(String(chk.getAttribute('data-pid')));
+          if (!row) return;
+          if (chk.checked) this.state.selectedIds.add(row.id);
+          else this.state.selectedIds.delete(row.id);
+          const bulkBar = this.container.querySelector('#pm-bulk-bar');
+          const bulkCnt = this.container.querySelector('#pm-bulk-count');
+          if (bulkBar) bulkBar.classList.toggle('hidden', this.state.selectedIds.size === 0);
+          if (bulkCnt) bulkCnt.textContent = String(this.state.selectedIds.size);
+          const tr = chk.closest('tr');
+          if (tr) tr.classList.toggle('selected-row', chk.checked);
+        }
+      });
+
+      if (!isTouch) {
+        wrap.addEventListener('mouseover', (e) => {
+          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+          if (!trig || !window.FichaProducto) return;
+          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+          const row = this._rowById.get(String(trig.getAttribute('data-product-id')));
+          if (row) window.FichaProducto.scheduleQuickView(row, trig);
+        });
+        wrap.addEventListener('mouseout', (e) => {
+          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+          if (!trig || !window.FichaProducto) return;
+          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+          window.FichaProducto.hideQuickView(180);
+        });
+      }
+
+      wrap.addEventListener('click', async (e) => {
+        const th = e.target.closest('thead tr.col-row th[data-sort-key]');
+        if (th) {
+          const key = th.getAttribute('data-sort-key');
+          if (!key || key === 'photos') return;
+          const idx = this.state.sort.findIndex((s) => s.key === key);
+          if (e.shiftKey) {
+            if (idx >= 0) this.state.sort[idx].dir = this.state.sort[idx].dir === 'asc' ? 'desc' : 'asc';
+            else this.state.sort.push({ key, dir: 'asc' });
+          } else {
+            const nextDir = idx >= 0 && this.state.sort[idx].dir === 'asc' ? 'desc' : 'asc';
+            this.state.sort = [{ key, dir: nextDir }];
+          }
+          this.refreshTableOnly();
+          return;
+        }
+
+        const setLink = e.target.closest('.js-set-group');
+        if (setLink) {
+          e.preventDefault();
+          this.state.groupBy = 'set_code';
+          this.state.search = setLink.getAttribute('data-set') || '';
+          this.state.page = 1;
+          this.loadData();
+          return;
+        }
+
+        const revBtn = e.target.closest('.js-revert-cell');
+        if (revBtn) {
+          e.stopPropagation();
+          const pid = revBtn.getAttribute('data-pid');
+          const field = revBtn.getAttribute('data-field');
+          const row = this._rowById.get(String(pid));
+          if (!row) return;
+          const origVal = field === 'order_qty' ? row.suggested_order_qty : row.suggested_discount_pct;
+          await this.commitEdit([{ product_id: row.id, field, value: origVal, revert_to_suggested: true }]);
+          return;
+        }
+
+        const actBtn = e.target.closest('.js-row-action');
+        if (actBtn) {
+          const row = this._rowById.get(String(actBtn.getAttribute('data-pid')));
+          if (!row) return;
+          const lower = (actBtn.getAttribute('data-action') || '').toLowerCase();
+          if (lower.includes('pedir')) {
+            await this.commitEdit([{ product_id: row.id, field: 'order_qty', value: row.suggested_order_qty || 1 }]);
+          } else if (lower.includes('liberaci') || lower.includes('precio') || lower.includes('descuento')) {
+            window.App.navigate('promociones', { product_id: row.id });
+          } else if (lower.includes('exhibir') || lower.includes('mover')) {
+            window.App.navigate('tiendas', { product_id: row.id });
+          } else {
+            window.App.openProductDrawer(row.id, this._currentRows.map((r) => r.id));
+          }
+          return;
+        }
+
+        const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+        if (trig) {
+          e.preventDefault();
+          const row = this._rowById.get(String(trig.getAttribute('data-product-id')));
+          if (!row) return;
+          const fp = await window.App.ensureFichaLoaded();
+          if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+          return;
+        }
+
+        const whyTd = e.target.closest('.js-show-why');
+        if (whyTd) {
+          const pid = whyTd.getAttribute('data-pid');
+          const row = this._rowById.get(String(pid));
+          const type = whyTd.getAttribute('data-why-type');
+          try {
+            const detail = await window.API.getProduct(pid);
+            const how = type === 'discount' ? (detail.how_calculated && detail.how_calculated.discount) || row.why_discount : detail.how_calculated || row.why_replenish;
+            window.App.showHowCalculatedModal(`Cómo se calculó · ${(row && row.name) || pid}`, how);
+          } catch (_) {
+            window.App.showHowCalculatedModal(`Cómo se calculó · ${(row && row.name) || pid}`, type === 'discount' ? row.why_discount : row.why_replenish);
+          }
+          return;
+        }
+
+        const editTd = e.target.closest('td[data-editable="1"], td[data-protected="1"]');
+        if (editTd) {
+          const row = this._rowById.get(String(editTd.getAttribute('data-pid')));
+          if (!row) return;
+          const field = editTd.getAttribute('data-field');
+          wrap.querySelectorAll('td.cell-selected').forEach((x) => x.classList.remove('cell-selected'));
+          editTd.classList.add('cell-selected');
+          this.state.selectedCell = { productId: row.id, field, value: row[field] };
+        }
+      });
+
+      wrap.addEventListener('dblclick', (e) => {
+        const editTd = e.target.closest('td[data-editable="1"], td[data-protected="1"]');
+        if (!editTd) return;
+        const row = this._rowById.get(String(editTd.getAttribute('data-pid')));
+        if (!row) return;
+        const field = editTd.getAttribute('data-field');
+        if (editTd.getAttribute('data-protected') === '1') {
+          this.editProtectedSingle(row, field);
+        } else {
+          this.startCellEdit(editTd, row.id, field);
+        }
+      });
+    },
+
+    startCellEdit(td, productId, field) {
+      if (td.querySelector('input')) return;
+      const row = this.state.rawRows.find((r) => String(r.id) === String(productId));
+      if (!row) return;
+      const curVal = row[field] !== undefined && row[field] !== null ? row[field] : '';
+      const origHtml = td.innerHTML;
+      td.innerHTML = `<input type="number" class="cell-inline-input" value="${window.UI.esc(curVal)}" step="1" min="0">`;
+      const inp = td.querySelector('input');
+      inp.focus();
+      inp.select();
+
+      let done = false;
+      const cancel = () => {
+        if (done) return;
+        done = true;
+        td.innerHTML = origHtml;
+      };
+      const save = async () => {
+        if (done) return;
+        done = true;
+        const val = Number(inp.value);
+        if (Number.isNaN(val) || val === Number(curVal)) {
+          td.innerHTML = origHtml;
+          return;
+        }
+        await this.commitEdit([{ product_id: row.id, field, value: val }]);
+      };
+
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') save();
+        else if (e.key === 'Escape') cancel();
+      });
+      inp.addEventListener('blur', save);
+    },
+
+    async editProtectedSingle(row, field) {
+      const choices = {
+        status: ['Candidato', 'Prueba', 'Maestra', 'Complemento', 'Bajo pedido', 'Rezagado', 'Outlet', 'Sustituto', 'Baja'],
+        format: ['Creata', 'Living', 'Casa', 'Creata, Living', 'Creata, Living, Casa'],
+        city: ['Todas', 'Cancún', 'Playa del Carmen'],
+        is_top_manual: ['true', 'false'],
+      };
+      const cur = row[field] !== undefined && row[field] !== null ? row[field] : '';
+      const opts = choices[field];
+      const fieldInputHtml = opts
+        ? `<select id="prot-new-val">${opts.map((o) => `<option value="${window.UI.esc(o)}" ${String(cur) === String(o) ? 'selected' : ''}>${window.UI.esc(o)}</option>`).join('')}</select>`
+        : `<input type="text" id="prot-new-val" value="${window.UI.esc(cur)}" required>`;
+
+      window.App.openModal({
+        title: `Celda protegida · ${row.name}`,
+        bodyHtml: `
+          <div class="field-group">
+            <label for="prot-new-val">Nuevo valor (${window.UI.esc(field)})</label>
+            ${fieldInputHtml}
+          </div>
+          <div class="field-group">
+            <label for="prot-one-reason">Motivo (una línea, obligatorio)</label>
+            <input type="text" id="prot-one-reason" maxlength="240" required>
+          </div>
+          <div class="field-group">
+            <label for="prot-one-pass">Contraseña personal</label>
+            <input type="password" id="prot-one-pass" required>
+          </div>
+          <div id="prot-one-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="prot-one-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="prot-one-save">Guardar cambio</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#prot-one-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#prot-one-save').addEventListener('click', async () => {
+            let val = d.querySelector('#prot-new-val').value;
+            if (field === 'is_top_manual') val = val === 'true';
+            const reason = (d.querySelector('#prot-one-reason').value || '').trim();
+            const password = d.querySelector('#prot-one-pass').value || '';
+            const errEl = d.querySelector('#prot-one-err');
+            if (!reason || !password) {
+              errEl.textContent = 'Captura motivo y contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await this.commitEdit([{ product_id: row.id, field, value: val }], password, reason);
+              window.App.closeModal();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    openBulkProtectedModal() {
+      const ids = Array.from(this.state.selectedIds);
+      if (!ids.length) return;
+      const role = window.App.state.user && window.App.state.user.role;
+      const fields =
+        role === 'gerente_comercial'
+          ? [
+              { k: 'status', l: 'Estatus' },
+              { k: 'format', l: 'Formato de tienda' },
+              { k: 'city', l: 'Ciudad' },
+              { k: 'is_top_manual', l: 'Top fijado a mano' },
+            ]
+          : [
+              { k: 'supplier_cost', l: 'Costo proveedor sin IVA' },
+              { k: 'cbm', l: 'CBM' },
+              { k: 'production_days', l: 'Días de producción' },
+            ];
+
+      window.App.openModal({
+        title: `Edición en bloque (${ids.length} productos)`,
+        bodyHtml: `
+          <div class="field-group">
+            <label for="bp-field">Campo protegido</label>
+            <select id="bp-field">${fields.map((f) => `<option value="${f.k}">${window.UI.esc(f.l)}</option>`).join('')}</select>
+          </div>
+          <div class="field-group">
+            <label for="bp-val">Nuevo valor</label>
+            <input type="text" id="bp-val" required>
+          </div>
+          <div class="field-group">
+            <label for="bp-reason">Motivo único para las ${ids.length} filas</label>
+            <input type="text" id="bp-reason" maxlength="240" required>
+          </div>
+          <div class="field-group">
+            <label for="bp-pass">Contraseña personal</label>
+            <input type="password" id="bp-pass" required>
+          </div>
+          <div id="bp-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="bp-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="bp-save">Aplicar a ${ids.length} filas</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#bp-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#bp-save').addEventListener('click', async () => {
+            const field = d.querySelector('#bp-field').value;
+            let value = d.querySelector('#bp-val').value;
+            if (field === 'is_top_manual') value = value === 'true' || value === '1';
+            const reason = (d.querySelector('#bp-reason').value || '').trim();
+            const password = d.querySelector('#bp-pass').value || '';
+            const errEl = d.querySelector('#bp-err');
+            if (!reason || !password) {
+              errEl.textContent = 'Motivo y contraseña personal obligatorios.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            const edits = ids.map((pid) => ({ product_id: pid, field, value }));
+            try {
+              await this.commitEdit(edits, password, reason);
+              window.App.closeModal();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    async commitEdit(edits, password, reason) {
+      try {
+        const res = await window.API.editPanel({ edits, password, reason });
+        if (res.top_bar) this.state.topBar = res.top_bar;
+        if (res.undo_token) {
+          this.state.lastUndoToken = res.undo_token;
+          this.state.canUndo = true;
+        }
+        if (Array.isArray(res.rows) && res.rows.length) {
+          const updatedMap = new Map(res.rows.map((u) => [String(u.id), u]));
+          this.state.rawRows = this.state.rawRows.map((r) => updatedMap.get(String(r.id)) || r);
+        } else {
+          await this.loadData();
+          window.App.toast('Cambio guardado en bitácora.', 'success');
+          return;
+        }
+        this.renderTopbarActions();
+        this.refreshTableOnly();
+        window.App.toast('Cambio guardado en bitácora.', 'success');
+      } catch (err) {
+        window.App.toast(err.message, 'error');
+        throw err;
+      }
+    },
+
+    async handleUndo() {
+      try {
+        await window.API.undoPanel(this.state.lastUndoToken);
+        this.state.lastUndoToken = null;
+        window.App.toast('Último cambio deshecho.', 'success');
+        await this.loadData();
+      } catch (err) {
+        window.App.toast(err.message, 'error');
+      }
+    },
+
+    async handleSyncPhotos() {
+      try {
+        const res = await window.API.syncPhotos();
+        window.App.toast(
+          `Fotos sincronizadas: ${res.matched_products ?? 0} productos (${res.matched_github ?? 0} GitHub · ${res.matched_local ?? 0} Cotizacipón).`,
+          'success'
+        );
+        await this.loadData();
+      } catch (err) {
+        window.App.toast(err.message, 'error');
+      }
+    },
+
+    async submitProposalFlow() {
+      const orderRows = this.state.rawRows.filter((r) => Number(r.order_qty) > 0);
+      if (!orderRows.length) {
+        window.App.toast('No hay productos con cantidad a pedir mayor a cero.', 'error');
+        return;
+      }
+      const totalCost = orderRows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.landed_cost ?? r.supplier_cost) || 0), 0);
+      const totalUnits = orderRows.reduce((s, r) => s + (Number(r.order_qty) || 0), 0);
+      const ok = await window.App.confirmIrreversible({
+        title: 'Enviar a aprobación',
+        summaryHtml: `
+          <div>Se enviará el pedido propuesto a Dirección para previsualización y aprobación:</div>
+          <div class="kv-grid" style="margin-top:10px;">
+            <div class="kv-item"><div class="kv-label">Productos</div><div class="kv-value num">${window.UI.num(orderRows.length, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Piezas</div><div class="kv-value num">${window.UI.num(totalUnits, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Costo estimado sin IVA</div><div class="kv-value num">${window.UI.moneyInline(totalCost)}</div></div>
+          </div>
+        `,
+        confirmLabel: 'Enviar a aprobación',
+      });
+      if (!ok) return;
+      try {
+        await window.API.submitProposal({ product_ids: orderRows.map((r) => r.id), notes: '' });
+        window.App.toast('Pedido enviado a aprobación de Dirección.', 'success');
+        window.App.navigate('presupuesto', { tab: 'aprobacion' });
+      } catch (err) {
+        window.App.toast(err.message, 'error');
+      }
+    },
+
+    openColumnPickerModal() {
+      const allCols = this.getAllColumnDefs();
+      window.App.openModal({
+        title: 'Columnas visibles',
+        wide: true,
+        bodyHtml: `
+          <div class="row-gap" style="margin-bottom:8px;">
+            <button type="button" class="btn btn-xs" id="cp-default">23 iniciales</button>
+            <button type="button" class="btn btn-xs" id="cp-all">Mostrar todas (${allCols.length})</button>
+          </div>
+          <div class="col-picker-grid">
+            ${allCols
+              .map(
+                (c) => `<label class="col-picker-item">
+                  <input type="checkbox" class="js-cp-chk" value="${window.UI.esc(c.key)}" ${this.state.visibleCols.has(c.key) ? 'checked' : ''} ${c.key === 'photos' || c.key === 'name' ? 'disabled' : ''}>
+                  <span><strong>${window.UI.esc(c.label)}</strong> <span class="muted">(${window.UI.esc(c.block)})</span></span>
+                </label>`
+              )
+              .join('')}
+          </div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="cp-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="cp-apply">Aplicar</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#cp-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#cp-default').addEventListener('click', () => {
+            const defSet = new Set(DEFAULT_COLUMNS_SPEC.map((x) => x.key));
+            d.querySelectorAll('.js-cp-chk').forEach((ch) => { ch.checked = defSet.has(ch.value); });
+          });
+          d.querySelector('#cp-all').addEventListener('click', () => {
+            d.querySelectorAll('.js-cp-chk').forEach((ch) => { ch.checked = true; });
+          });
+          d.querySelector('#cp-apply').addEventListener('click', () => {
+            const next = new Set(['photos', 'name']);
+            d.querySelectorAll('.js-cp-chk:checked').forEach((ch) => next.add(ch.value));
+            this.state.visibleCols = next;
+            window.App.closeModal();
+            this.renderAll();
+          });
+        },
+      });
+    },
+
+    openSaveViewModal() {
+      window.App.openModal({
+        title: 'Guardar vista',
+        bodyHtml: `
+          <div class="field-group">
+            <label for="sv-name">Nombre de la vista</label>
+            <input type="text" id="sv-name" required>
+          </div>
+          <div id="sv-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="sv-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="sv-ok">Guardar</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#sv-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#sv-ok').addEventListener('click', async () => {
+            const name = (d.querySelector('#sv-name').value || '').trim();
+            if (!name) return;
+            try {
+              await window.API.saveView({
+                name,
+                scope: 'user',
+                columns: Array.from(this.state.visibleCols),
+                filters: { category: this.state.category, supplier: this.state.supplier, status: this.state.status, onlyRed: this.state.onlyRed },
+                sort: this.state.sort,
+                group_by: this.state.groupBy,
+              });
+              window.App.closeModal();
+              window.App.toast('Vista guardada.', 'success');
+              this.loadSavedViews();
+            } catch (err) {
+              d.querySelector('#sv-err').textContent = err.message;
+              d.querySelector('#sv-err').classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    openNewProductModal() {
+      window.App.openModal({
+        title: 'Alta de producto / Candidato',
+        bodyHtml: `
+          <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group"><label>Clave</label><input type="text" id="np-sku" required></div>
+            <div class="field-group"><label>Nombre</label><input type="text" id="np-name" required></div>
+            <div class="field-group"><label>Modelo</label><input type="text" id="np-model" required></div>
+            <div class="field-group"><label>Categoría</label><input type="text" id="np-cat" value="Salas" required></div>
+            <div class="field-group"><label>Costo proveedor sin IVA</label><input type="number" id="np-cost" min="0" step="1"></div>
+            <div class="field-group"><label>Precio de lista sin IVA</label><input type="number" id="np-price" min="0" step="1"></div>
+            <div class="field-group"><label>CBM</label><input type="number" id="np-cbm" min="0" step="0.01"></div>
+            <div class="field-group"><label>Días de producción</label><input type="number" id="np-days" min="0" step="1"></div>
+          </div>
+          <div id="np-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="np-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="np-save">Guardar</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#np-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#np-save').addEventListener('click', async () => {
+            const payload = {
+              sku: d.querySelector('#np-sku').value.trim(),
+              name: d.querySelector('#np-name').value.trim(),
+              model: d.querySelector('#np-model').value.trim(),
+              category: d.querySelector('#np-cat').value.trim(),
+              supplier_cost: Number(d.querySelector('#np-cost').value) || 0,
+              list_price: Number(d.querySelector('#np-price').value) || 0,
+              cbm: Number(d.querySelector('#np-cbm').value) || 0,
+              production_days: Number(d.querySelector('#np-days').value) || 0,
+              status: 'Candidato',
+            };
+            try {
+              await window.API.createProduct(payload);
+              window.App.closeModal();
+              window.App.toast('Producto creado en modo sandbox.', 'success');
+              this.loadData();
+            } catch (err) {
+              d.querySelector('#np-err').textContent = err.message;
+              d.querySelector('#np-err').classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+  };
+
+  window.PanelMaestroView = PanelMaestroView;
+})(window);

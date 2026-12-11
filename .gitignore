@@ -1,0 +1,32 @@
+# Secretos y entorno local
+.env
+*.env
+.env.*
+*credentials*.json
+*service_account*.json
+
+# Bases de datos SQLite locales (se generan/sincronizan en ejecución)
+data/*.db
+data/*.db-*
+data/*.sqlite
+data/*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Python y pruebas
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Logs y temporales
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

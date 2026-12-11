@@ -1,0 +1,1141 @@
+"""Indexador automático en SOLO LECTURA de fotos de productos y telas/acabados.
+
+Prioridad de resolución (100% SOLO LECTURA, cero copias/creación/borrado en disco):
+1. Repositorio público de GitHub `ikerreyna3942-debug/MCP-REPOCITORIO` (rama `main`, `fotos/`):
+   - Usa Git Trees API con `If-None-Match` (ETag) y TTL configurable + `sync_now()`.
+   - Devuelve URLs directas `https://raw.githubusercontent.com/...` eligiendo el timestamp más reciente.
+   - Prioridad foto producto: `hero` > `ambiente` > `view1` > `view2` > `view3` > `view4`.
+   - Foto de tela/acabado: `finish`.
+2. Carpeta local autorizada de SOLO LECTURA (cuando existe en disco):
+   `G:\\Mi unidad\\DOC ANIPA\\Fotos general\\Informacion de fotos\\Cotizacipón`
+   - Indexación únicamente en RAM (`os.scandir`, cero copias/archivos temporales en disco).
+   - Devuelve URL relativa `/api/photos/local/<rel_path>` + `get_local_thumbnail_bytes()` en RAM.
+3. Google Drive API v3 (en nube/Render cuando no existe la carpeta local y está definido
+   `COTIZACION_DRIVE_FOLDER_ID` + credenciales Google):
+   - Scope estricto `https://www.googleapis.com/auth/drive.readonly`.
+   - Indexación recursiva en RAM por clave/nombre (misma heurística que el índice local).
+   - Devuelve URL relativa `/api/photos/drive/<file_id>` + `get_drive_thumbnail_bytes()` en RAM.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+from urllib.parse import quote, unquote
+
+import httplib2
+import requests
+from dotenv import dotenv_values
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import service_account
+from google_auth_httplib2 import AuthorizedHttp
+from googleapiclient.discovery import build
+from PIL import Image, ImageOps
+from requests.adapters import HTTPAdapter
+
+GITHUB_OWNER = os.environ.get("PANEL_MAESTRO_PHOTOS_OWNER", "ikerreyna3942-debug")
+GITHUB_REPO = os.environ.get("PANEL_MAESTRO_PHOTOS_REPO", "MCP-REPOCITORIO")
+GITHUB_BRANCH = os.environ.get("PANEL_MAESTRO_PHOTOS_BRANCH", "main")
+GITHUB_FOLDER_PREFIX = "fotos/"
+DEFAULT_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_PHOTOS_TTL_SEC", "300"))
+LOCAL_SCAN_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_LOCAL_PHOTOS_TTL_SEC", "900"))
+DRIVE_SCAN_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_DRIVE_PHOTOS_TTL_SEC", "900"))
+
+DRIVE_READONLY_SCOPE = ["https://www.googleapis.com/auth/drive.readonly"]
+DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+_PARENTS = Path(__file__).resolve().parents
+ROOT_PROMOCION_ENV: Optional[Path] = (_PARENTS[2] / ".env") if len(_PARENTS) > 2 else None
+
+LOCAL_FALLBACK_ROOT = Path(
+    os.environ.get(
+        "PANEL_MAESTRO_LOCAL_PHOTOS_DIR",
+        r"G:\Mi unidad\DOC ANIPA\Fotos general\Informacion de fotos\Cotizacipón",
+    )
+)
+
+IMAGE_EXTENSIONS = {".webp", ".jpg", ".jpeg", ".png"}
+THUMBNAIL_MAX_SIZE = (360, 360)
+THUMBNAIL_CACHE_MAX = 1024
+
+PHOTO_PATH_RE = re.compile(
+    r"^fotos/(.+?)-(hero|ambiente|finish|view\d+)(?:-(\d+))?\.(webp|jpg|jpeg|png)$",
+    re.IGNORECASE,
+)
+
+PRODUCT_KIND_PRIORITY: Tuple[str, ...] = ("hero", "ambiente", "view1", "view2", "view3", "view4")
+FINISH_KIND_PRIORITY: Tuple[str, ...] = ("finish",)
+
+
+def _safe_dir_exists(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_file_exists(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _parse_service_account_json(raw: str) -> Dict[str, Any]:
+    cleaned = raw.strip()
+    try:
+        info = json.loads(cleaned)
+    except json.JSONDecodeError:
+        info = json.loads(cleaned, strict=False)
+    if isinstance(info, dict) and isinstance(info.get("private_key"), str):
+        info["private_key"] = info["private_key"].replace("\\n", "\n")
+    return info
+
+
+def normalize_photo_key(raw_key: Optional[str]) -> str:
+    """Normaliza una clave/SKU para empatarla con nombres de archivo en `fotos/`."""
+    if not raw_key:
+        return ""
+    cleaned = str(raw_key).strip().lower()
+    cleaned = re.sub(r"[\s_]+", "-", cleaned)
+    cleaned = re.sub(r"[^a-z0-9\-]", "", cleaned)
+    return cleaned
+
+
+def compact_photo_key(raw_key: Optional[str]) -> str:
+    return normalize_photo_key(raw_key).replace("-", "")
+
+
+def _normalize_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"[^A-Z0-9]+", " ", ascii_text.upper()).strip()
+
+
+def _strip_dims(norm_text: str) -> str:
+    t = re.sub(r"\b\d+(?:\s*X\s*\d+)+\s*(?:CM|MM|M)?\b", " ", norm_text)
+    t = re.sub(r"\b\d+\s*(?:CM|MM|PZAS?|PZS?)\b", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _extract_local_sku_keys(stem: str) -> Set[str]:
+    cleaned = stem.strip().upper()
+    if not cleaned:
+        return set()
+    candidates = [cleaned]
+    if cleaned.startswith("INV-") or cleaned.startswith("INV_"):
+        candidates.append(cleaned[4:].strip())
+    keys: Set[str] = set()
+    for base in candidates:
+        if not base:
+            continue
+        for pattern in (r"[\s_\-]+", r"[\s_]+"):
+            token = re.split(pattern, base, maxsplit=1)[0].strip()
+            if token:
+                keys.add(token)
+        dash_token = base.split(" - ", 1)[0].strip()
+        if dash_token and " " not in dash_token:
+            keys.add(dash_token)
+    return keys
+
+
+def _extract_stem_name_forms(stem: str) -> Tuple[str, Set[str], FrozenSet[str]]:
+    norm = _normalize_text(stem)
+    if not norm:
+        return "", set(), frozenset()
+    nodims_keys: Set[str] = set()
+    nd_full = _strip_dims(norm)
+    if len(nd_full) >= 6:
+        nodims_keys.add(nd_full)
+
+    parts = norm.split()
+    name_parts = (
+        parts[1:]
+        if len(parts) > 2
+        and re.search(r"[A-Z]", parts[0])
+        and re.search(r"\d", parts[0])
+        and len(parts[0]) >= 5
+        else parts
+    )
+    nd_nosku = _strip_dims(" ".join(name_parts))
+    if len(nd_nosku) >= 6:
+        nodims_keys.add(nd_nosku)
+    word_set = frozenset(w for w in nd_nosku.split() if len(w) >= 2)
+    return norm, nodims_keys, word_set
+
+
+def _encode_thumbnail_in_ram(raw: bytes, max_size: Tuple[int, int]) -> Optional[Tuple[bytes, str]]:
+    """Convierte bytes de imagen a miniatura WebP/JPEG estrictamente en RAM (cero disco)."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode == "P":
+                img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+            elif img.mode == "LA":
+                img = img.convert("RGBA")
+            elif img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            img.thumbnail(max_size, Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            try:
+                img.save(out, format="WEBP", quality=82, method=4)
+                return (out.getvalue(), "image/webp")
+            except Exception:
+                out = io.BytesIO()
+                img.convert("RGB").save(out, format="JPEG", quality=85)
+                return (out.getvalue(), "image/jpeg")
+    except Exception:
+        return None
+
+
+@dataclass(frozen=True)
+class LocalPhotoEntry:
+    rel_path: str  # POSIX relative path inside LOCAL_FALLBACK_ROOT
+    stem: str
+    file_size: int
+    is_finish: bool
+
+
+@dataclass(frozen=True)
+class DrivePhotoEntry:
+    file_id: str
+    stem: str
+    file_size: int
+    width: int
+    height: int
+    thumbnail_url: str
+    is_finish: bool
+
+
+class GitHubPhotoIndex:
+    """Índice en memoria (100% solo lectura): Prioridad 1 GitHub -> 2 Local -> 3 Google Drive."""
+
+    def __init__(
+        self,
+        owner: str = GITHUB_OWNER,
+        repo: str = GITHUB_REPO,
+        branch: str = GITHUB_BRANCH,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        local_fallback_dir: Optional[Path] = LOCAL_FALLBACK_ROOT,
+    ):
+        self.owner = owner
+        self.repo = repo
+        self.branch = branch
+        self.ttl_seconds = max(30, int(ttl_seconds))
+        self.local_fallback_dir = local_fallback_dir
+
+        self._lock = threading.RLock()
+        self._token_lock = threading.Lock()
+        self._http_session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        self._http_session.mount("https://", adapter)
+        self._http_session.mount("http://", adapter)
+
+        # --- Prioridad 1: GitHub index ---
+        self._etag: Optional[str] = None
+        self._last_sync_ts: float = 0.0
+        self._last_sync_iso: Optional[str] = None
+        self._last_error: Optional[str] = None
+        self._total_files: int = 0
+        self._by_key: Dict[str, Dict[str, Tuple[int, str]]] = {}
+        self._by_compact: Dict[str, str] = {}
+
+        # --- Prioridad 2: Local Cotizacipón in-memory read-only index ---
+        self._local_scanning: bool = False
+        self._local_last_scan_ts: float = 0.0
+        self._local_last_scan_iso: Optional[str] = None
+        self._local_last_error: Optional[str] = None
+        self._local_total_files: int = 0
+        self._local_sku_map: Dict[str, List[LocalPhotoEntry]] = {}
+        self._local_compact_map: Dict[str, List[LocalPhotoEntry]] = {}
+        self._local_name_map: Dict[str, List[LocalPhotoEntry]] = {}
+        self._local_nodims_map: Dict[str, List[LocalPhotoEntry]] = {}
+        self._local_anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, LocalPhotoEntry]]] = {}
+        self._local_prefix8_map: Dict[str, List[Tuple[str, LocalPhotoEntry]]] = {}
+        self._local_lookup_cache: Dict[Tuple[str, str], Tuple[Optional[LocalPhotoEntry], Optional[LocalPhotoEntry]]] = {}
+        self._thumb_cache: OrderedDict[Tuple[str, int, int], Tuple[bytes, str]] = OrderedDict()
+
+        # --- Prioridad 3: Google Drive (drive.readonly) in-memory read-only index ---
+        self._drive_creds = None
+        self._drive_service = None
+        self._drive_scanning: bool = False
+        self._drive_last_scan_ts: float = 0.0
+        self._drive_last_scan_iso: Optional[str] = None
+        self._drive_last_error: Optional[str] = None
+        self._drive_total_files: int = 0
+        self._drive_folders_done: int = 0
+        self._drive_by_file_id: Dict[str, DrivePhotoEntry] = {}
+        self._drive_sku_map: Dict[str, List[DrivePhotoEntry]] = {}
+        self._drive_compact_map: Dict[str, List[DrivePhotoEntry]] = {}
+        self._drive_name_map: Dict[str, List[DrivePhotoEntry]] = {}
+        self._drive_nodims_map: Dict[str, List[DrivePhotoEntry]] = {}
+        self._drive_anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, DrivePhotoEntry]]] = {}
+        self._drive_prefix8_map: Dict[str, List[Tuple[str, DrivePhotoEntry]]] = {}
+        self._drive_lookup_cache: Dict[Tuple[str, str], Tuple[Optional[DrivePhotoEntry], Optional[DrivePhotoEntry]]] = {}
+        self._drive_thumb_cache: OrderedDict[Tuple[str, int, int], Tuple[bytes, str]] = OrderedDict()
+
+    @property
+    def tree_api_url(self) -> str:
+        return f"https://api.github.com/repos/{self.owner}/{self.repo}/git/trees/{self.branch}?recursive=1"
+
+    def build_raw_url(self, rel_path: str) -> str:
+        encoded = "/".join(quote(part, safe="") for part in rel_path.split("/"))
+        return f"https://raw.githubusercontent.com/{self.owner}/{self.repo}/{self.branch}/{encoded}"
+
+    @staticmethod
+    def build_local_api_url(rel_path: str) -> str:
+        encoded = "/".join(quote(part, safe="") for part in rel_path.replace("\\", "/").split("/"))
+        return f"/api/photos/local/{encoded}"
+
+    @staticmethod
+    def build_drive_api_url(file_id: str) -> str:
+        return f"/api/photos/drive/{quote(file_id, safe='')}"
+
+    # ------------------------------------------------------------------
+    # Prioridad 1: GitHub MCP-REPOCITORIO (solo lectura, ETag + TTL)
+    # ------------------------------------------------------------------
+
+    def _index_paths(self, paths: List[str]) -> None:
+        by_key: Dict[str, Dict[str, Tuple[int, str]]] = {}
+        by_compact: Dict[str, str] = {}
+        count = 0
+        for p in paths:
+            if not p.startswith(GITHUB_FOLDER_PREFIX):
+                continue
+            m = PHOTO_PATH_RE.match(p)
+            if not m:
+                continue
+            count += 1
+            raw_k, kind, ts_str = m.group(1), m.group(2).lower(), m.group(3)
+            norm_k = normalize_photo_key(raw_k)
+            ts = int(ts_str) if ts_str else 0
+            kind_map = by_key.setdefault(norm_k, {})
+            prev = kind_map.get(kind)
+            if prev is None or ts >= prev[0]:
+                kind_map[kind] = (ts, p)
+            by_compact[norm_k.replace("-", "")] = norm_k
+
+        self._by_key = by_key
+        self._by_compact = by_compact
+        self._total_files = count
+
+    def sync_now(
+        self,
+        timeout: float = 12.0,
+        *,
+        include_local: bool = False,
+        include_drive: bool = False,
+    ) -> Dict[str, Any]:
+        """Consulta el árbol de GitHub en solo lectura usando ETag y actualiza el índice en RAM."""
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "CREATA-Panel-Maestro/1.0",
+        }
+        token = os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        with self._lock:
+            if self._etag:
+                headers["If-None-Match"] = self._etag
+
+        not_modified: Optional[bool] = None
+        try:
+            resp = self._http_session.get(self.tree_api_url, headers=headers, timeout=timeout)
+            now = time.time()
+            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+            if resp.status_code == 304:
+                with self._lock:
+                    self._last_sync_ts = now
+                    self._last_sync_iso = now_str
+                    self._last_error = None
+                not_modified = True
+            elif resp.status_code == 200:
+                data = resp.json()
+                paths = [
+                    item["path"]
+                    for item in data.get("tree", [])
+                    if item.get("type") == "blob" and str(item.get("path", "")).startswith(GITHUB_FOLDER_PREFIX)
+                ]
+                with self._lock:
+                    self._index_paths(paths)
+                    self._etag = resp.headers.get("ETag") or self._etag
+                    self._last_sync_ts = now
+                    self._last_sync_iso = now_str
+                    self._last_error = None
+                not_modified = False
+            else:
+                with self._lock:
+                    self._last_error = f"GitHub API HTTP {resp.status_code}"
+                    self._last_sync_ts = now
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"Sin conexión a GitHub ({type(exc).__name__})"
+                self._last_sync_ts = time.time()
+
+        if include_local and _safe_dir_exists(self.local_fallback_dir):
+            self.sync_local_index()
+        elif include_drive or (include_local and not _safe_dir_exists(self.local_fallback_dir) and self.is_drive_configured()):
+            self.sync_drive_index()
+
+        return self.get_status(not_modified=not_modified)
+
+    def ensure_fresh(self) -> None:
+        with self._lock:
+            stale = (time.time() - self._last_sync_ts) > self.ttl_seconds or not self._by_key
+        if stale:
+            self.sync_now(include_local=False)
+
+    # ------------------------------------------------------------------
+    # Prioridad 2: Carpeta local Cotizacipón (solo lectura en memoria)
+    # ------------------------------------------------------------------
+
+    def sync_local_index(self, *, force: bool = False) -> Dict[str, Any]:
+        """Escanea en SOLO LECTURA la carpeta `Cotizacipón` e indexa rutas en RAM (cero copias)."""
+        if not _safe_dir_exists(self.local_fallback_dir):
+            with self._lock:
+                self._local_last_error = "Carpeta local no accesible"
+            return self.get_status()
+
+        with self._lock:
+            if self._local_scanning:
+                return self.get_status()
+            if not force and self._local_total_files > 0 and (time.time() - self._local_last_scan_ts) < LOCAL_SCAN_TTL_SECONDS:
+                return self.get_status()
+            self._local_scanning = True
+
+        try:
+            root_str = str(self.local_fallback_dir.resolve())  # type: ignore[union-attr]
+            sku_map: Dict[str, List[LocalPhotoEntry]] = defaultdict(list)
+            compact_map: Dict[str, List[LocalPhotoEntry]] = defaultdict(list)
+            name_map: Dict[str, List[LocalPhotoEntry]] = defaultdict(list)
+            nodims_map: Dict[str, List[LocalPhotoEntry]] = defaultdict(list)
+            anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, LocalPhotoEntry]]] = defaultdict(list)
+            prefix8_map: Dict[str, List[Tuple[str, LocalPhotoEntry]]] = defaultdict(list)
+            total = 0
+
+            stack = [root_str]
+            while stack:
+                cur_dir = stack.pop()
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for ent in it:
+                            try:
+                                if ent.is_dir(follow_symlinks=False):
+                                    stack.append(ent.path)
+                                    continue
+                                if not ent.is_file(follow_symlinks=False):
+                                    continue
+                                name = ent.name
+                                dot = name.rfind(".")
+                                if dot <= 0 or name[dot:].lower() not in IMAGE_EXTENSIONS:
+                                    continue
+                                stem = name[:dot]
+                                rel = os.path.relpath(ent.path, root_str).replace("\\", "/")
+                                try:
+                                    size = ent.stat(follow_symlinks=False).st_size
+                                except OSError:
+                                    size = 0
+                                stem_low = stem.lower()
+                                is_finish = any(tok in stem_low for tok in ("-finish", "_finish", " tela", " acabado", "swatch"))
+                                item = LocalPhotoEntry(
+                                    rel_path=rel,
+                                    stem=stem,
+                                    file_size=size,
+                                    is_finish=is_finish,
+                                )
+                                total += 1
+                                stem_up = stem.strip().upper()
+                                if len(stem_up) >= 8:
+                                    prefix8_map[stem_up[:8]].append((stem_up, item))
+                                for k in _extract_local_sku_keys(stem):
+                                    sku_map[k].append(item)
+                                    ck = re.sub(r"[^A-Z0-9]", "", k)
+                                    if ck:
+                                        compact_map[ck].append(item)
+                                norm_name, nodims_keys, word_set = _extract_stem_name_forms(stem)
+                                if norm_name:
+                                    name_map[norm_name].append(item)
+                                for nd in nodims_keys:
+                                    nodims_map[nd].append(item)
+                                if len(word_set) >= 3:
+                                    anchor = max(word_set, key=len)
+                                    anchor_words[anchor].append((word_set, len(word_set), item))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+            now = time.time()
+            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            with self._lock:
+                self._local_sku_map = dict(sku_map)
+                self._local_compact_map = dict(compact_map)
+                self._local_name_map = dict(name_map)
+                self._local_nodims_map = dict(nodims_map)
+                self._local_anchor_words = dict(anchor_words)
+                self._local_prefix8_map = dict(prefix8_map)
+                self._local_total_files = total
+                self._local_last_scan_ts = now
+                self._local_last_scan_iso = now_str
+                self._local_last_error = None
+                self._local_lookup_cache.clear()
+        except Exception as exc:
+            with self._lock:
+                self._local_last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
+        finally:
+            with self._lock:
+                self._local_scanning = False
+
+        return self.get_status()
+
+    def start_local_background_scan(self) -> None:
+        """Lanza la indexación en memoria de `Cotizacipón` local en un hilo daemon no bloqueante."""
+        if not _safe_dir_exists(self.local_fallback_dir):
+            return
+        with self._lock:
+            if self._local_scanning or self._local_total_files > 0:
+                return
+        t = threading.Thread(target=self.sync_local_index, name="local-photo-indexer", daemon=True)
+        t.start()
+
+    def _pick_best_local(self, candidates: List[LocalPhotoEntry], *, prefer_finish: bool = False) -> Optional[LocalPhotoEntry]:
+        if not candidates:
+            return None
+        filtered = [c for c in candidates if c.is_finish == prefer_finish]
+        pool = filtered if filtered else ([] if prefer_finish else candidates)
+        if not pool:
+            return None
+        return max(pool, key=lambda c: c.file_size)
+
+    def _lookup_local_entry(
+        self,
+        sku: str,
+        product_name: str = "",
+    ) -> Tuple[Optional[LocalPhotoEntry], Optional[LocalPhotoEntry]]:
+        """Busca en memoria (sin I/O de disco) la mejor foto producto y foto tela en `Cotizacipón`."""
+        with self._lock:
+            if not self._local_total_files:
+                return None, None
+            clave_up = (sku or "").strip().upper()
+            norm_name = _normalize_text(product_name) if product_name else ""
+            ckey = (clave_up, norm_name)
+            if ckey in self._local_lookup_cache:
+                return self._local_lookup_cache[ckey]
+
+            candidates: List[LocalPhotoEntry] = list(self._local_sku_map.get(clave_up, []))
+            if not candidates and clave_up:
+                comp = re.sub(r"[^A-Z0-9]", "", clave_up)
+                candidates = list(self._local_compact_map.get(comp, []))
+            if not candidates and len(clave_up) >= 8:
+                bucket = self._local_prefix8_map.get(clave_up[:8])
+                if bucket:
+                    candidates = [ent for st, ent in bucket if st.startswith(clave_up)]
+            if not candidates and norm_name:
+                candidates = list(self._local_name_map.get(norm_name, []))
+                if not candidates:
+                    nd_name = _strip_dims(norm_name)
+                    if nd_name:
+                        candidates = list(self._local_nodims_map.get(nd_name, []))
+                        if not candidates:
+                            nm_words = frozenset(w for w in nd_name.split() if len(w) >= 2)
+                            if len(nm_words) >= 3:
+                                best_len = 0
+                                best_assets: List[LocalPhotoEntry] = []
+                                for word in nm_words:
+                                    for st_words, st_len, ent in self._local_anchor_words.get(word, ()):
+                                        if st_len < best_len:
+                                            continue
+                                        if st_words.issubset(nm_words):
+                                            if st_len > best_len:
+                                                best_len = st_len
+                                                best_assets = [ent]
+                                            else:
+                                                best_assets.append(ent)
+                                candidates = best_assets
+
+            best_prod = self._pick_best_local(candidates, prefer_finish=False)
+            best_fin = self._pick_best_local(candidates, prefer_finish=True)
+            pair = (best_prod, best_fin)
+            self._local_lookup_cache[ckey] = pair
+            return pair
+
+    # ------------------------------------------------------------------
+    # Prioridad 3: Google Drive (drive.readonly) en RAM para nube/Render
+    # ------------------------------------------------------------------
+
+    def _resolve_drive_config(self) -> Dict[str, str]:
+        cfg = {
+            "folder_id": os.getenv("COTIZACION_DRIVE_FOLDER_ID", "").strip(),
+            "sa_json": os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip(),
+            "sa_path": os.getenv("GOOGLE_SERVICE_ACCOUNT_PATH", "").strip(),
+        }
+        if (not cfg["folder_id"] or not (cfg["sa_json"] or cfg["sa_path"])) and _safe_file_exists(ROOT_PROMOCION_ENV):
+            env_vals = dotenv_values(str(ROOT_PROMOCION_ENV))
+            cfg["folder_id"] = cfg["folder_id"] or (env_vals.get("COTIZACION_DRIVE_FOLDER_ID") or "").strip()
+            cfg["sa_json"] = cfg["sa_json"] or (env_vals.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+            cfg["sa_path"] = cfg["sa_path"] or (env_vals.get("GOOGLE_SERVICE_ACCOUNT_PATH") or "").strip()
+        return cfg
+
+    def is_drive_configured(self) -> bool:
+        cfg = self._resolve_drive_config()
+        has_creds = bool(cfg["sa_json"] or (cfg["sa_path"] and os.path.isfile(cfg["sa_path"])))
+        return bool(cfg["folder_id"] and has_creds)
+
+    def _load_drive_creds(self):
+        with self._token_lock:
+            if self._drive_creds is not None:
+                return self._drive_creds
+            cfg = self._resolve_drive_config()
+            if cfg["sa_json"]:
+                creds = service_account.Credentials.from_service_account_info(
+                    _parse_service_account_json(cfg["sa_json"]),
+                    scopes=DRIVE_READONLY_SCOPE,
+                )
+            elif cfg["sa_path"] and os.path.isfile(cfg["sa_path"]):
+                creds = service_account.Credentials.from_service_account_file(
+                    cfg["sa_path"],
+                    scopes=DRIVE_READONLY_SCOPE,
+                )
+            else:
+                return None
+            self._drive_creds = creds
+            return creds
+
+    def _get_drive_bearer_token(self, force_refresh: bool = False) -> Optional[str]:
+        with self._token_lock:
+            creds = self._drive_creds
+            if creds is None:
+                cfg = self._resolve_drive_config()
+                if cfg["sa_json"]:
+                    creds = service_account.Credentials.from_service_account_info(
+                        _parse_service_account_json(cfg["sa_json"]),
+                        scopes=DRIVE_READONLY_SCOPE,
+                    )
+                elif cfg["sa_path"] and os.path.isfile(cfg["sa_path"]):
+                    creds = service_account.Credentials.from_service_account_file(
+                        cfg["sa_path"],
+                        scopes=DRIVE_READONLY_SCOPE,
+                    )
+                else:
+                    return None
+                self._drive_creds = creds
+            if force_refresh or not creds.valid or not creds.token:
+                creds.refresh(GoogleAuthRequest(session=self._http_session))
+            return creds.token
+
+    def _get_drive_service(self):
+        if self._drive_service is not None:
+            return self._drive_service
+        creds = self._load_drive_creds()
+        if creds is None:
+            return None
+        authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=25))
+        self._drive_service = build("drive", "v3", http=authed_http, cache_discovery=False)
+        return self._drive_service
+
+    def sync_drive_index(self, *, force: bool = False) -> Dict[str, Any]:
+        """Indexa recursivamente en RAM `COTIZACION_DRIVE_FOLDER_ID` con scope `drive.readonly`."""
+        cfg = self._resolve_drive_config()
+        folder_id = cfg["folder_id"]
+        if not folder_id or not self.is_drive_configured():
+            with self._lock:
+                self._drive_last_error = None
+            return self.get_status()
+
+        with self._lock:
+            if self._drive_scanning:
+                return self.get_status()
+            if not force and self._drive_total_files > 0 and (time.time() - self._drive_last_scan_ts) < DRIVE_SCAN_TTL_SECONDS:
+                return self.get_status()
+            self._drive_scanning = True
+            self._drive_folders_done = 0
+
+        try:
+            drive = self._get_drive_service()
+            if drive is None:
+                return self.get_status()
+
+            by_file_id: Dict[str, DrivePhotoEntry] = {}
+            sku_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+            compact_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+            name_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+            nodims_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+            anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, DrivePhotoEntry]]] = defaultdict(list)
+            prefix8_map: Dict[str, List[Tuple[str, DrivePhotoEntry]]] = defaultdict(list)
+            total = 0
+
+            queue = [folder_id]
+            visited: Set[str] = set()
+
+            while queue:
+                current_folder = queue.pop(0)
+                if current_folder in visited:
+                    continue
+                visited.add(current_folder)
+
+                page_token = None
+                while True:
+                    res = (
+                        drive.files()
+                        .list(
+                            q=f"'{current_folder}' in parents and trashed = false",
+                            fields="nextPageToken, files(id, name, mimeType, size, thumbnailLink, imageMediaMetadata(width,height))",
+                            pageSize=1000,
+                            pageToken=page_token,
+                            supportsAllDrives=True,
+                            includeItemsFromAllDrives=True,
+                        )
+                        .execute()
+                    )
+                    for f in res.get("files", []):
+                        mime = f.get("mimeType", "")
+                        if mime == "application/vnd.google-apps.folder":
+                            queue.append(f["id"])
+                            continue
+                        fname = f.get("name", "")
+                        dot = fname.rfind(".")
+                        if dot <= 0 or fname[dot:].lower() not in IMAGE_EXTENSIONS:
+                            continue
+                        stem = fname[:dot]
+                        meta = f.get("imageMediaMetadata") or {}
+                        raw_thumb = f.get("thumbnailLink") or ""
+                        thumb_url = re.sub(r"=s\d+$", "=s360", raw_thumb) if raw_thumb else ""
+                        stem_low = stem.lower()
+                        is_finish = any(tok in stem_low for tok in ("-finish", "_finish", " tela", " acabado", "swatch"))
+                        entry = DrivePhotoEntry(
+                            file_id=str(f["id"]),
+                            stem=stem,
+                            file_size=int(f.get("size") or 0),
+                            width=int(meta.get("width") or 0),
+                            height=int(meta.get("height") or 0),
+                            thumbnail_url=thumb_url,
+                            is_finish=is_finish,
+                        )
+                        total += 1
+                        by_file_id[entry.file_id] = entry
+                        stem_up = stem.strip().upper()
+                        if len(stem_up) >= 8:
+                            prefix8_map[stem_up[:8]].append((stem_up, entry))
+                        for k in _extract_local_sku_keys(stem):
+                            sku_map[k].append(entry)
+                            ck = re.sub(r"[^A-Z0-9]", "", k)
+                            if ck:
+                                compact_map[ck].append(entry)
+                        norm_name, nodims_keys, word_set = _extract_stem_name_forms(stem)
+                        if norm_name:
+                            name_map[norm_name].append(entry)
+                        for nd in nodims_keys:
+                            nodims_map[nd].append(entry)
+                        if len(word_set) >= 3:
+                            anchor = max(word_set, key=len)
+                            anchor_words[anchor].append((word_set, len(word_set), entry))
+
+                    page_token = res.get("nextPageToken")
+                    if not page_token:
+                        break
+
+                with self._lock:
+                    self._drive_folders_done += 1
+
+            now = time.time()
+            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            with self._lock:
+                self._drive_by_file_id = by_file_id
+                self._drive_sku_map = dict(sku_map)
+                self._drive_compact_map = dict(compact_map)
+                self._drive_name_map = dict(name_map)
+                self._drive_nodims_map = dict(nodims_map)
+                self._drive_anchor_words = dict(anchor_words)
+                self._drive_prefix8_map = dict(prefix8_map)
+                self._drive_total_files = total
+                self._drive_last_scan_ts = now
+                self._drive_last_scan_iso = now_str
+                self._drive_last_error = None
+                self._drive_lookup_cache.clear()
+        except Exception as exc:
+            with self._lock:
+                self._drive_last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
+        finally:
+            with self._lock:
+                self._drive_scanning = False
+
+        return self.get_status()
+
+    def start_drive_background_scan(self, *, only_when_no_local: bool = True) -> None:
+        """Lanza la indexación en RAM de Google Drive (`drive.readonly`) en un hilo no bloqueante."""
+        if only_when_no_local and _safe_dir_exists(self.local_fallback_dir):
+            return
+        if not self.is_drive_configured():
+            return
+        with self._lock:
+            if self._drive_scanning or self._drive_total_files > 0:
+                return
+        t = threading.Thread(target=self.sync_drive_index, name="drive-photo-indexer", daemon=True)
+        t.start()
+
+    def _pick_best_drive(self, candidates: List[DrivePhotoEntry], *, prefer_finish: bool = False) -> Optional[DrivePhotoEntry]:
+        if not candidates:
+            return None
+        filtered = [c for c in candidates if c.is_finish == prefer_finish]
+        pool = filtered if filtered else ([] if prefer_finish else candidates)
+        if not pool:
+            return None
+        return max(pool, key=lambda c: (c.width * c.height, c.file_size))
+
+    def _lookup_drive_entry(
+        self,
+        sku: str,
+        product_name: str = "",
+    ) -> Tuple[Optional[DrivePhotoEntry], Optional[DrivePhotoEntry]]:
+        with self._lock:
+            if not self._drive_total_files:
+                return None, None
+            clave_up = (sku or "").strip().upper()
+            norm_name = _normalize_text(product_name) if product_name else ""
+            ckey = (clave_up, norm_name)
+            if ckey in self._drive_lookup_cache:
+                return self._drive_lookup_cache[ckey]
+
+            candidates: List[DrivePhotoEntry] = list(self._drive_sku_map.get(clave_up, []))
+            if not candidates and clave_up:
+                comp = re.sub(r"[^A-Z0-9]", "", clave_up)
+                candidates = list(self._drive_compact_map.get(comp, []))
+            if not candidates and len(clave_up) >= 8:
+                bucket = self._drive_prefix8_map.get(clave_up[:8])
+                if bucket:
+                    candidates = [ent for st, ent in bucket if st.startswith(clave_up)]
+            if not candidates and norm_name:
+                candidates = list(self._drive_name_map.get(norm_name, []))
+                if not candidates:
+                    nd_name = _strip_dims(norm_name)
+                    if nd_name:
+                        candidates = list(self._drive_nodims_map.get(nd_name, []))
+                        if not candidates:
+                            nm_words = frozenset(w for w in nd_name.split() if len(w) >= 2)
+                            if len(nm_words) >= 3:
+                                best_len = 0
+                                best_assets: List[DrivePhotoEntry] = []
+                                for word in nm_words:
+                                    for st_words, st_len, ent in self._drive_anchor_words.get(word, ()):
+                                        if st_len < best_len:
+                                            continue
+                                        if st_words.issubset(nm_words):
+                                            if st_len > best_len:
+                                                best_len = st_len
+                                                best_assets = [ent]
+                                            else:
+                                                best_assets.append(ent)
+                                candidates = best_assets
+
+            best_prod = self._pick_best_drive(candidates, prefer_finish=False)
+            best_fin = self._pick_best_drive(candidates, prefer_finish=True)
+            pair = (best_prod, best_fin)
+            self._drive_lookup_cache[ckey] = pair
+            return pair
+
+    def get_drive_thumbnail_bytes(
+        self,
+        file_id: str,
+        *,
+        max_size: Tuple[int, int] = THUMBNAIL_MAX_SIZE,
+    ) -> Optional[Tuple[bytes, str]]:
+        """Obtiene y cachea en RAM una miniatura WebP/JPEG desde Google Drive (`drive.readonly`).
+
+        Valida estrictamente `file_id`, nunca escribe archivos temporales en disco.
+        """
+        fid = (file_id or "").strip()
+        if not DRIVE_FILE_ID_RE.match(fid):
+            return None
+
+        cache_key = (fid, int(max_size[0]), int(max_size[1]))
+        with self._lock:
+            cached = self._drive_thumb_cache.get(cache_key)
+            if cached is not None:
+                self._drive_thumb_cache.move_to_end(cache_key)
+                return cached
+            entry = self._drive_by_file_id.get(fid)
+
+        result: Optional[Tuple[bytes, str]] = None
+
+        # Ruta rápida: usar thumbnailLink de Drive (si existe y está dentro del rango estándar)
+        if entry and entry.thumbnail_url and max_size == THUMBNAIL_MAX_SIZE:
+            for attempt in range(2):
+                token = self._get_drive_bearer_token(force_refresh=(attempt == 1))
+                if not token:
+                    break
+                try:
+                    resp = self._http_session.get(
+                        entry.thumbnail_url,
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=(6, 12),
+                    )
+                    ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                    if resp.status_code == 200 and resp.content and ctype.startswith("image/"):
+                        result = (resp.content, ctype)
+                        break
+                    if resp.status_code != 401:
+                        break
+                except requests.RequestException:
+                    continue
+
+        # Fallback: descarga de solo lectura `alt=media` + Pillow WebP/JPEG en RAM
+        if result is None:
+            url = f"https://www.googleapis.com/drive/v3/files/{fid}"
+            params = {"alt": "media", "supportsAllDrives": "true"}
+            raw_bytes: Optional[bytes] = None
+            for attempt in range(2):
+                token = self._get_drive_bearer_token(force_refresh=(attempt == 1))
+                if not token:
+                    break
+                try:
+                    resp = self._http_session.get(
+                        url,
+                        params=params,
+                        headers={"Authorization": f"Bearer {token}"},
+                        timeout=(8, 25),
+                    )
+                    if resp.status_code == 200 and resp.content:
+                        raw_bytes = resp.content
+                        break
+                    if resp.status_code not in (401, 500, 502, 503, 504):
+                        break
+                except requests.RequestException:
+                    continue
+            if raw_bytes:
+                result = _encode_thumbnail_in_ram(raw_bytes, max_size)
+
+        if result is not None:
+            with self._lock:
+                self._drive_thumb_cache[cache_key] = result
+                self._drive_thumb_cache.move_to_end(cache_key)
+                while len(self._drive_thumb_cache) > THUMBNAIL_CACHE_MAX:
+                    self._drive_thumb_cache.popitem(last=False)
+        return result
+
+    # ------------------------------------------------------------------
+    # Estado y resolución combinada (1 GitHub -> 2 Local -> 3 Drive)
+    # ------------------------------------------------------------------
+
+    def get_status(self, *, not_modified: Optional[bool] = None) -> Dict[str, Any]:
+        local_avail = _safe_dir_exists(self.local_fallback_dir)
+        drive_cfg = self.is_drive_configured()
+        with self._lock:
+            drive_info = {
+                "configured": drive_cfg,
+                "mode": "solo_lectura_drive_ram",
+                "scope": DRIVE_READONLY_SCOPE[0],
+                "indexed_files": self._drive_total_files,
+                "indexed_skus": len(self._drive_sku_map),
+                "folders_done": self._drive_folders_done,
+                "last_scan_at": self._drive_last_scan_iso,
+                "scanning": self._drive_scanning,
+                "last_error": self._drive_last_error,
+                "status": (
+                    "conectado"
+                    if self._drive_total_files > 0
+                    else ("escaneando" if self._drive_scanning else ("listo" if drive_cfg else "sin_credenciales"))
+                ),
+            }
+            status: Dict[str, Any] = {
+                "repo": f"{self.owner}/{self.repo}",
+                "branch": self.branch,
+                "folder": GITHUB_FOLDER_PREFIX,
+                "mode": "solo_lectura_github",
+                "local_fallback_mode": "solo_lectura_ram",
+                "etag": self._etag,
+                "last_sync_at": self._last_sync_iso,
+                "ttl_seconds": self.ttl_seconds,
+                "indexed_files": self._total_files,
+                "indexed_keys": len(self._by_key),
+                "keys_with_finish": sum(1 for v in self._by_key.values() if "finish" in v),
+                "last_error": self._last_error,
+                "local_fallback_available": local_avail,
+                "local_indexed_files": self._local_total_files,
+                "local_indexed_skus": len(self._local_sku_map),
+                "local_last_scan_at": self._local_last_scan_iso,
+                "local_scanning": self._local_scanning,
+                "local_last_error": self._local_last_error,
+                "drive_configured": drive_cfg,
+                "drive_indexed_files": self._drive_total_files,
+                "drive_indexed_skus": len(self._drive_sku_map),
+                "drive_last_scan_at": self._drive_last_scan_iso,
+                "drive_scanning": self._drive_scanning,
+                "drive_last_error": self._drive_last_error,
+                "drive_photos": drive_info,
+            }
+            if not_modified is not None:
+                status["not_modified"] = not_modified
+            return status
+
+    def list_keys(self) -> List[str]:
+        self.ensure_fresh()
+        with self._lock:
+            return sorted(self._by_key.keys())
+
+    def _lookup_github_entry(self, *candidates: Optional[str]) -> Tuple[Optional[str], Optional[Dict[str, Tuple[int, str]]]]:
+        with self._lock:
+            for cand in candidates:
+                if not cand:
+                    continue
+                norm = normalize_photo_key(cand)
+                if norm in self._by_key:
+                    return norm, self._by_key[norm]
+                comp = norm.replace("-", "")
+                if comp in self._by_compact:
+                    matched = self._by_compact[comp]
+                    return matched, self._by_key[matched]
+        return None, None
+
+    def get_photos_for_product(
+        self,
+        sku: str,
+        *,
+        photo_key: Optional[str] = None,
+        supplier_sku: Optional[str] = None,
+        product_name: str = "",
+        auto_sync: bool = True,
+    ) -> Dict[str, Any]:
+        """Devuelve URLs (1: GitHub MCP-REPOCITORIO, 2: Cotizacipón local RAM, 3: Google Drive RAM)."""
+        if auto_sync:
+            self.ensure_fresh()
+
+        matched_key, kind_map = self._lookup_github_entry(photo_key, sku, supplier_sku)
+        product_url: Optional[str] = None
+        finish_url: Optional[str] = None
+        gallery: List[Dict[str, str]] = []
+        source = "none"
+
+        # Prioridad 1: GitHub MCP-REPOCITORIO
+        if kind_map:
+            source = "github"
+            for kind in PRODUCT_KIND_PRIORITY:
+                if kind in kind_map:
+                    product_url = self.build_raw_url(kind_map[kind][1])
+                    break
+            for kind in FINISH_KIND_PRIORITY:
+                if kind in kind_map:
+                    finish_url = self.build_raw_url(kind_map[kind][1])
+                    break
+            for kind in ("hero", "ambiente", "finish", "view1", "view2", "view3", "view4"):
+                if kind in kind_map:
+                    gallery.append(
+                        {
+                            "kind": kind,
+                            "url": self.build_raw_url(kind_map[kind][1]),
+                            "path": kind_map[kind][1],
+                        }
+                    )
+
+        # Prioridad 2: Fallback local Cotizacipón en RAM (solo lectura, sin copiar archivos)
+        if not product_url:
+            local_prod, local_fin = self._lookup_local_entry(sku or photo_key or "", product_name=product_name)
+            if local_prod:
+                source = "local_cotizacion"
+                matched_key = local_prod.stem
+                product_url = self.build_local_api_url(local_prod.rel_path)
+                gallery.append({"kind": "local_product", "url": product_url, "path": local_prod.rel_path})
+            if not finish_url and local_fin:
+                finish_url = self.build_local_api_url(local_fin.rel_path)
+                gallery.append({"kind": "local_finish", "url": finish_url, "path": local_fin.rel_path})
+
+        # Prioridad 3: Fallback nube Google Drive (`drive.readonly`, RAM, cero archivos en disco)
+        if not product_url:
+            drive_prod, drive_fin = self._lookup_drive_entry(sku or photo_key or "", product_name=product_name)
+            if drive_prod:
+                source = "google_drive"
+                matched_key = drive_prod.stem
+                product_url = self.build_drive_api_url(drive_prod.file_id)
+                gallery.append({"kind": "drive_product", "url": product_url, "path": drive_prod.file_id})
+            if not finish_url and drive_fin:
+                finish_url = self.build_drive_api_url(drive_fin.file_id)
+                gallery.append({"kind": "drive_finish", "url": finish_url, "path": drive_fin.file_id})
+
+        return {
+            "matched_key": matched_key,
+            "source": source,
+            "product_photo_url": product_url,
+            "finish_photo_url": finish_url,
+            "has_product_photo": bool(product_url),
+            "has_finish_photo": bool(finish_url),
+            "gallery": gallery,
+        }
+
+    # ------------------------------------------------------------------
+    # Streaming SOLO LECTURA local + miniaturas en RAM (sin archivos en disco)
+    # ------------------------------------------------------------------
+
+    def resolve_local_readonly_path(self, rel_path: str) -> Optional[Path]:
+        """Resuelve una ruta relativa dentro de la carpeta local autorizada (solo lectura).
+
+        Bloquea cualquier intento de path traversal fuera de `local_fallback_dir`.
+        """
+        if not _safe_dir_exists(self.local_fallback_dir):
+            return None
+        decoded = unquote(rel_path or "").replace("\\", "/").lstrip("/")
+        if not decoded or ".." in decoded.split("/"):
+            return None
+        root = self.local_fallback_dir.resolve()  # type: ignore[union-attr]
+        candidate = (root / decoded).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return None
+        if not _safe_file_exists(candidate):
+            return None
+        if candidate.suffix.lower() not in IMAGE_EXTENSIONS:
+            return None
+        return candidate
+
+    def get_local_thumbnail_bytes(
+        self,
+        rel_path: str,
+        *,
+        max_size: Tuple[int, int] = THUMBNAIL_MAX_SIZE,
+    ) -> Optional[Tuple[bytes, str]]:
+        """Genera y cachea en RAM una miniatura WebP/JPEG desde `Cotizacipón` (cero archivos en disco)."""
+        resolved = self.resolve_local_readonly_path(rel_path)
+        if resolved is None:
+            return None
+        cache_key = (str(resolved), int(max_size[0]), int(max_size[1]))
+        with self._lock:
+            cached = self._thumb_cache.get(cache_key)
+            if cached is not None:
+                self._thumb_cache.move_to_end(cache_key)
+                return cached
+
+        try:
+            raw = resolved.read_bytes()
+        except OSError:
+            return None
+
+        result = _encode_thumbnail_in_ram(raw, max_size)
+        if result is None:
+            return None
+
+        with self._lock:
+            self._thumb_cache[cache_key] = result
+            self._thumb_cache.move_to_end(cache_key)
+            while len(self._thumb_cache) > THUMBNAIL_CACHE_MAX:
+                self._thumb_cache.popitem(last=False)
+        return result
+
+
+_DEFAULT_PHOTO_INDEX = GitHubPhotoIndex()
+
+
+def get_photo_index() -> GitHubPhotoIndex:
+    return _DEFAULT_PHOTO_INDEX

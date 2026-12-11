@@ -1,0 +1,355 @@
+"""Entrypoint Flask del Panel Maestro CREATA (puerto 5050 por defecto).
+
+Características de producción y fluidez:
+1. Inicialización idempotente rápida de BD (`db.init_db`, `seed_data.seed_all`).
+2. Precalentamiento no bloqueante al arrancar: índice de fotos (GitHub + Cotizacipón RAM)
+   y cachés de lectura del pipeline en RAM.
+3. Compresión `gzip` automática para JSON/HTML/CSS/JS/SVG/CSV y `Cache-Control` largo
+   + cache-busting (`asset_version`) para estáticos.
+4. `ProxyFix` + cookie `Secure` dinámica para túnel público HTTPS / Render.
+5. Servidor WSGI multihilo de producción en ejecución local (`waitress` si está disponible,
+   o servidor WSGI con `ThreadPoolExecutor` de 12 hilos y HTTP/1.1 keep-alive).
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+from typing import Optional
+
+from flask import Flask, jsonify, render_template, request
+from flask.sessions import SecureCookieSessionInterface
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.serving import BaseWSGIServer, WSGIRequestHandler
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from db import DEFAULT_DB_PATH, get_connection, init_db
+from routes import invalidate_caches, register_blueprints, warm_caches
+from seed_data import seed_all
+from services.github_photos import get_photo_index
+
+COMPRESSIBLE_MIMETYPES = {
+    "application/json",
+    "text/html",
+    "text/css",
+    "application/javascript",
+    "text/javascript",
+    "image/svg+xml",
+    "text/plain",
+    "text/csv",
+}
+MIN_GZIP_BYTES = 512
+
+
+class _DynamicSecureSessionInterface(SecureCookieSessionInterface):
+    """Activa el flag Secure en la cookie de sesión cuando llega por HTTPS (o proxy HTTPS)."""
+
+    def get_cookie_secure(self, app: Flask) -> bool:
+        if app.config.get("SESSION_COOKIE_SECURE"):
+            return True
+        return bool(request.is_secure)
+
+
+class _KeepAliveRequestHandler(WSGIRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+
+class _ThreadPoolWSGIServer(BaseWSGIServer):
+    """Servidor WSGI multihilo con pool fijo de hilos y HTTP/1.1 keep-alive."""
+
+    request_queue_size = 128
+    multithread = True
+    multiprocess = False
+
+    def __init__(self, host: str, port: int, app: Flask, threads: int = 12):
+        self._pool = ThreadPoolExecutor(max_workers=max(8, threads), thread_name_prefix="creata-wsgi")
+        super().__init__(host, port, app, handler=_KeepAliveRequestHandler)
+
+    def process_request(self, request_sock, client_address) -> None:
+        self._pool.submit(self._handle_pooled_request, request_sock, client_address)
+
+    def _handle_pooled_request(self, request_sock, client_address) -> None:
+        try:
+            self.finish_request(request_sock, client_address)
+        except Exception:
+            self.handle_error(request_sock, client_address)
+        finally:
+            self.shutdown_request(request_sock)
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._pool.shutdown(wait=False)
+
+
+def _compute_asset_version() -> str:
+    """Genera un token corto de versión basado en los archivos en `static/` para cache-busting."""
+    static_dir = BASE_DIR / "static"
+    latest_mtime = 0
+    file_count = 0
+    try:
+        for p in static_dir.rglob("*"):
+            if p.is_file():
+                file_count += 1
+                mt = int(p.stat().st_mtime)
+                if mt > latest_mtime:
+                    latest_mtime = mt
+    except OSError:
+        pass
+    raw = f"{latest_mtime}-{file_count}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:10]
+
+
+def _start_background_warmup(db_path: str, *, warm_pipeline: bool = True) -> None:
+    def _photo_worker() -> None:
+        try:
+            idx = get_photo_index()
+            idx.start_local_background_scan()
+            if os.environ.get("COTIZACION_DRIVE_FOLDER_ID") and hasattr(idx, "start_drive_background_scan"):
+                idx.start_drive_background_scan(only_when_no_local=True)
+            idx.sync_now(timeout=10.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_photo_worker, name="github-photo-sync", daemon=True).start()
+
+    if warm_pipeline:
+        threading.Thread(
+            target=warm_caches,
+            args=(db_path,),
+            name="pipeline-cache-warmup",
+            daemon=True,
+        ).start()
+
+
+def _start_cloud_data_sync_background(db_path: str) -> None:
+    """Sincroniza fuentes externas (100% solo lectura) en segundo plano al iniciar en Render."""
+
+    def _cloud_worker() -> None:
+        try:
+            from connectors.live_sync import sync_all_sources
+            from engines.pipeline import recompute_all
+
+            sync_all_sources(db_path=db_path, triggered_by="cloud_startup")
+            conn = get_connection(db_path)
+            try:
+                recompute_all(conn, write_cache=True)
+            finally:
+                conn.close()
+            invalidate_caches(db_path)
+            warm_caches(db_path)
+        except Exception:
+            pass
+
+    threading.Thread(target=_cloud_worker, name="cloud-readonly-sync", daemon=True).start()
+
+
+def create_app(
+    *,
+    db_path: Optional[str | Path] = None,
+    seed: bool = True,
+    run_initial_pipeline: bool = True,
+    sync_photos_async: bool = True,
+    testing: bool = False,
+) -> Flask:
+    """Fábrica de aplicación Flask para Panel Maestro CREATA."""
+    app = Flask(
+        __name__,
+        template_folder=str(BASE_DIR / "templates"),
+        static_folder=str(BASE_DIR / "static"),
+    )
+
+    env_db = os.environ.get("PANEL_MAESTRO_DB_PATH")
+    resolved_db = Path(db_path) if db_path is not None else (Path(env_db) if env_db else DEFAULT_DB_PATH)
+    app.config["DB_PATH"] = str(resolved_db)
+    app.config["TESTING"] = testing
+    app.config["SECRET_KEY"] = os.environ.get(
+        "PANEL_MAESTRO_SECRET_KEY", "creata-panel-maestro-sandbox-local-key"
+    )
+    app.config["JSON_AS_ASCII"] = False
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 31536000
+    app.config["ASSET_VERSION"] = _compute_asset_version()
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = os.environ.get(
+        "PANEL_MAESTRO_COOKIE_SECURE", ""
+    ).strip().lower() in ("1", "true", "yes")
+    app.session_interface = _DynamicSecureSessionInterface()
+
+    # Soporte para operar detrás de proxy inverso HTTPS (túnel público / Render)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+    @app.context_processor
+    def inject_asset_version():
+        return {"asset_version": app.config["ASSET_VERSION"]}
+
+    # Inicialización idempotente de BD y datos (rápida si la BD ya está poblada)
+    init_db(resolved_db)
+    conn_init = get_connection(resolved_db)
+    try:
+        prod_count = int(conn_init.execute("SELECT COUNT(*) FROM products").fetchone()[0])
+        cache_exists = conn_init.execute("SELECT 1 FROM panel_cache LIMIT 1").fetchone() is not None
+        real_users_count = int(
+            conn_init.execute("SELECT COUNT(*) FROM users WHERE active = 1 AND username LIKE '%@%'").fetchone()[0]
+        )
+    finally:
+        conn_init.close()
+
+    if seed and prod_count == 0:
+        seed_all(resolved_db)
+        cache_exists = False
+
+    if run_initial_pipeline and not cache_exists:
+        try:
+            from engines.pipeline import recompute_all
+
+            conn = get_connection(resolved_db)
+            try:
+                recompute_all(conn)
+            finally:
+                conn.close()
+        except ImportError:
+            pass
+
+    auto_cloud_sync = os.environ.get("PANEL_MAESTRO_AUTO_CLOUD_SYNC", "").strip() == "1"
+    if auto_cloud_sync and not testing and real_users_count == 0:
+        # Cargar usuarios reales desde Google Sheets (solo lectura) para login desde el segundo 1
+        try:
+            from connectors.users_sheet_readonly import sync_users_from_sheet
+
+            sync_users_from_sheet(db_path=resolved_db)
+            invalidate_caches(str(resolved_db))
+        except Exception:
+            pass
+        # Extraer catálogo/inventario/OC en hilo no bloqueante (mantiene /api/health 200 inmediato)
+        _start_cloud_data_sync_background(str(resolved_db))
+
+    if sync_photos_async and not testing:
+        _start_background_warmup(str(resolved_db), warm_pipeline=not (auto_cloud_sync and real_users_count == 0))
+
+    # Registro de blueprints REST y manejadores de error
+    register_blueprints(app)
+
+    # Headers JSON, CORS local, Cache-Control de estáticos y compresión gzip automática
+    @app.after_request
+    def finalize_response(response):
+        origin = request.headers.get("Origin")
+        if origin and (
+            origin.startswith("http://127.0.0.1")
+            or origin.startswith("http://localhost")
+        ):
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Requested-With"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+
+        # Cache-Control largo para estáticos (immutable cuando lleva ?v=...)
+        if request.path.startswith("/static/") and response.status_code == 200:
+            if request.args.get("v"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers["Cache-Control"] = "public, max-age=3600"
+
+        # Compresión gzip para JSON, HTML, CSS, JS, SVG, CSV (>= 512 bytes)
+        if (
+            response.status_code == 200
+            and not response.direct_passthrough
+            and "Content-Encoding" not in response.headers
+            and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+            and response.mimetype in COMPRESSIBLE_MIMETYPES
+        ):
+            body = response.get_data()
+            if len(body) >= MIN_GZIP_BYTES:
+                compressed = gzip.compress(body, compresslevel=5)
+                if len(compressed) < len(body):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Content-Length"] = str(len(compressed))
+                    vary = response.headers.get("Vary", "")
+                    if "accept-encoding" not in vary.lower():
+                        response.headers["Vary"] = f"{vary}, Accept-Encoding".strip(", ")
+        elif (
+            response.status_code == 200
+            and response.direct_passthrough
+            and request.path.startswith("/static/")
+            and "Content-Encoding" not in response.headers
+            and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+            and response.mimetype in COMPRESSIBLE_MIMETYPES
+        ):
+            response.direct_passthrough = False
+            body = response.get_data()
+            if len(body) >= MIN_GZIP_BYTES:
+                compressed = gzip.compress(body, compresslevel=5)
+                if len(compressed) < len(body):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Content-Length"] = str(len(compressed))
+                    vary = response.headers.get("Vary", "")
+                    if "accept-encoding" not in vary.lower():
+                        response.headers["Vary"] = f"{vary}, Accept-Encoding".strip(", ")
+
+        return response
+
+    @app.route("/api/health", methods=["GET"])
+    def health():
+        return jsonify(
+            {
+                "ok": True,
+                "service": "panel_maestro",
+                "sandbox_mode": True,
+                "asset_version": app.config["ASSET_VERSION"],
+            }
+        )
+
+    @app.route("/", methods=["GET"])
+    def index():
+        resp = app.make_response(render_template("index.html"))
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    return app
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT") or os.environ.get("PANEL_MAESTRO_PORT") or "5050")
+    default_host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
+    host = os.environ.get("PANEL_MAESTRO_HOST", default_host)
+    debug = os.environ.get("PANEL_MAESTRO_DEBUG", "0") == "1"
+    threads = int(os.environ.get("PANEL_MAESTRO_THREADS", "12"))
+    app = create_app()
+
+    if debug:
+        app.run(host=host, port=port, debug=True, threaded=True, use_reloader=False)
+        return
+
+    try:
+        from waitress import serve as waitress_serve
+
+        print(f"Panel Maestro CREATA escuchando en http://{host}:{port} (waitress, {threads} hilos)")
+        waitress_serve(app, host=host, port=port, threads=threads, channel_timeout=120)
+        return
+    except ImportError:
+        pass
+
+    print(f"Panel Maestro CREATA escuchando en http://{host}:{port} (WSGI ThreadPool, {threads} hilos)")
+    server = _ThreadPoolWSGIServer(host, port, app, threads=threads)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

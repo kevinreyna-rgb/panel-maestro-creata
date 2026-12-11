@@ -1,0 +1,508 @@
+/* ==========================================================================
+   app.js — Router de los 7 espacios con carga diferida de vistas JS,
+   navegación instantánea, AbortController y modales globales
+   ========================================================================== */
+
+(function (window) {
+  'use strict';
+
+  const SPACES = {
+    inicio: { title: 'Inicio', script: '/static/js/views/inicio.js', skeleton: 'cards', getView: () => window.InicioView },
+    panel_maestro: { title: 'Panel maestro', script: '/static/js/views/panel_maestro.js', skeleton: 'table', getView: () => window.PanelMaestroView },
+    presupuesto: { title: 'Presupuesto', script: '/static/js/views/presupuesto.js', skeleton: 'cards', getView: () => window.PresupuestoView },
+    promociones: { title: 'Promociones', script: '/static/js/views/promociones.js', skeleton: 'table', getView: () => window.PromocionesView },
+    tiendas: { title: 'Tiendas', script: '/static/js/views/tiendas.js', skeleton: 'cards', getView: () => window.TiendasView },
+    analisis: { title: 'Análisis', script: '/static/js/views/analisis.js', skeleton: 'cards', getView: () => window.AnalisisView },
+    configuracion: { title: 'Configuración', script: '/static/js/views/configuracion.js', skeleton: 'table', getView: () => window.ConfiguracionView },
+  };
+
+  const FICHA_SCRIPT = '/static/js/views/ficha_producto.js';
+
+  const App = {
+    state: {
+      user: null,
+      sandboxMode: true,
+      photosSync: null,
+      currentSpace: 'inicio',
+      spaceParams: {},
+      visibleProductIds: [],
+    },
+    _navToken: 0,
+    _scriptPromises: new Map(),
+
+    async init() {
+      this.bindShellEvents();
+      await this.checkSession();
+    },
+
+    _versionedUrl(path) {
+      const v = document.documentElement.getAttribute('data-asset-v') || '';
+      if (!v) return path;
+      return `${path}${path.includes('?') ? '&' : '?'}v=${encodeURIComponent(v)}`;
+    },
+
+    loadScript(path) {
+      if (this._scriptPromises.has(path)) return this._scriptPromises.get(path);
+      const p = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = this._versionedUrl(path);
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => {
+          this._scriptPromises.delete(path);
+          reject(new Error(`No se pudo cargar ${path}`));
+        };
+        document.head.appendChild(s);
+      });
+      this._scriptPromises.set(path, p);
+      return p;
+    },
+
+    async ensureSpaceLoaded(space) {
+      const spec = SPACES[space];
+      if (!spec) return null;
+      if (!spec.getView()) {
+        await this.loadScript(spec.script);
+      }
+      return spec.getView();
+    },
+
+    async ensureFichaLoaded() {
+      if (!window.FichaProducto) {
+        await this.loadScript(FICHA_SCRIPT);
+      }
+      return window.FichaProducto;
+    },
+
+    async openProductDrawer(productId, idList) {
+      try {
+        const fp = await this.ensureFichaLoaded();
+        if (fp) fp.openDrawer(productId, idList || []);
+      } catch (err) {
+        this.toast(err.message, 'error');
+      }
+    },
+
+    prefetchIdleViews() {
+      const work = () => {
+        if (!this.state.user) return;
+        this.loadScript(FICHA_SCRIPT).catch(() => {});
+        this.loadScript(SPACES.panel_maestro.script).catch(() => {});
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(work, { timeout: 1200 });
+      } else {
+        setTimeout(work, 600);
+      }
+    },
+
+    isCurrentNav(token) {
+      return token === this._navToken;
+    },
+
+    bindShellEvents() {
+      const loginForm = document.getElementById('login-form');
+      if (loginForm) {
+        loginForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          await this.handleLogin();
+        });
+      }
+
+      const logoutBtn = document.getElementById('logout-btn');
+      if (logoutBtn) {
+        logoutBtn.addEventListener('click', async () => {
+          window.API.abortAll();
+          window.API.invalidateCache();
+          try { await window.API.logout(); } catch (_) {}
+          this.state.user = null;
+          this.showLogin();
+        });
+      }
+
+      document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const space = btn.getAttribute('data-space');
+          this.closeMobileMenu();
+          this.navigate(space, {});
+        });
+      });
+
+      const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+      const sidebarCloseBtn = document.getElementById('sidebar-close-btn');
+      const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+      if (mobileMenuBtn) mobileMenuBtn.addEventListener('click', () => this.openMobileMenu());
+      if (sidebarCloseBtn) sidebarCloseBtn.addEventListener('click', () => this.closeMobileMenu());
+      if (sidebarBackdrop) sidebarBackdrop.addEventListener('click', () => this.closeMobileMenu());
+
+      const modalClose = document.getElementById('modal-close-btn');
+      const modalOverlay = document.getElementById('modal-overlay');
+      if (modalClose) modalClose.addEventListener('click', () => this.closeModal());
+      if (modalOverlay) {
+        modalOverlay.addEventListener('click', (e) => {
+          if (e.target === modalOverlay) this.closeModal();
+        });
+      }
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          if (!document.getElementById('modal-overlay').classList.contains('hidden')) {
+            this.closeModal();
+          } else if (window.FichaProducto && window.FichaProducto.isOpen()) {
+            window.FichaProducto.closeDrawer();
+          }
+        }
+      });
+    },
+
+    openMobileMenu() {
+      document.getElementById('sidebar').classList.add('open');
+      document.getElementById('sidebar-backdrop').classList.remove('hidden');
+    },
+
+    closeMobileMenu() {
+      document.getElementById('sidebar').classList.remove('open');
+      document.getElementById('sidebar-backdrop').classList.add('hidden');
+    },
+
+    async checkSession() {
+      try {
+        const me = await window.API.me();
+        if (me && me.authenticated && me.user) {
+          this.onAuthenticated(me.user, me.sandbox_mode, me.photos_sync);
+          return;
+        }
+      } catch (_) {}
+      this.showLogin();
+    },
+
+    onUnauthorized() {
+      window.API.abortAll();
+      window.API.invalidateCache();
+      this.state.user = null;
+      this.showLogin();
+    },
+
+    showLogin() {
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('login-screen').classList.remove('hidden');
+      const errEl = document.getElementById('login-error');
+      errEl.classList.add('hidden');
+      errEl.textContent = '';
+    },
+
+    async handleLogin() {
+      const username = (document.getElementById('login-username').value || '').trim();
+      const password = document.getElementById('login-password').value || '';
+      const errEl = document.getElementById('login-error');
+      errEl.classList.add('hidden');
+
+      if (!username || !password) {
+        errEl.textContent = 'Ingresa correo y contraseña.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      const btn = document.getElementById('login-submit');
+      btn.disabled = true;
+      try {
+        const res = await window.API.login(username, password);
+        window.API.invalidateCache();
+        this.onAuthenticated(res.user, res.sandbox_mode, res.photos_sync);
+      } catch (err) {
+        errEl.textContent = err.message || 'No se pudo iniciar sesión.';
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    },
+
+    onAuthenticated(user, sandboxMode, photosSync) {
+      this.state.user = user;
+      this.state.sandboxMode = sandboxMode !== false;
+      this.state.photosSync = photosSync || null;
+
+      document.getElementById('login-screen').classList.add('hidden');
+      document.getElementById('app-shell').classList.remove('hidden');
+
+      document.getElementById('user-display-name').textContent = user.full_name || user.username;
+      const roleText = (user.role_label || user.role) + (user.store_name ? ` · ${user.store_name}` : '');
+      document.getElementById('user-display-role').textContent = roleText;
+
+      const sbPill = document.getElementById('sandbox-pill');
+      if (this.state.sandboxMode) sbPill.classList.remove('hidden');
+      else sbPill.classList.add('hidden');
+
+      this.applyRoleVisibility();
+      this.navigate('inicio', {});
+      this.prefetchIdleViews();
+    },
+
+    isStoreManager() {
+      return this.state.user && this.state.user.role === 'gerente_tienda';
+    },
+
+    hasRole(roles) {
+      if (!this.state.user) return false;
+      return roles.includes(this.state.user.role);
+    },
+
+    canApproveRole(targetRole) {
+      if (!this.state.user) return false;
+      if (this.state.user.role === targetRole) return true;
+      const dels = this.state.user.active_delegations || [];
+      return dels.some(
+        (d) => d.scope_role === targetRole || d.delegator_role === targetRole || d.role === targetRole
+      );
+    },
+
+    applyRoleVisibility() {
+      const isStore = this.isStoreManager();
+      document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
+        const sp = btn.getAttribute('data-space');
+        if (isStore && (sp === 'presupuesto' || sp === 'analisis' || sp === 'configuracion')) {
+          btn.classList.add('hidden');
+        } else {
+          btn.classList.remove('hidden');
+        }
+      });
+    },
+
+    async navigate(space, params) {
+      const target = SPACES[space] ? space : 'inicio';
+      const navToken = ++this._navToken;
+      window.API.abort('space');
+      window.API.abort('panel_rows');
+
+      this.state.currentSpace = target;
+      this.state.spaceParams = params || {};
+
+      document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-space') === target);
+      });
+
+      document.getElementById('space-title').textContent = SPACES[target].title;
+      document.getElementById('topbar-actions').innerHTML = '';
+
+      const container = document.getElementById('view-container');
+      container.classList.toggle('panel-mode', target === 'panel_maestro');
+
+      const alreadyLoaded = Boolean(SPACES[target].getView());
+      if (!alreadyLoaded) {
+        container.innerHTML = window.UI.skeleton(SPACES[target].skeleton);
+      }
+
+      try {
+        const viewObj = await this.ensureSpaceLoaded(target);
+        if (!this.isCurrentNav(navToken)) return;
+        if (target === 'panel_maestro') {
+          this.ensureFichaLoaded().catch(() => {});
+        }
+        if (viewObj && typeof viewObj.render === 'function') {
+          await viewObj.render(container, this.state.spaceParams, navToken);
+        }
+      } catch (err) {
+        if (window.API.isAbortError(err) || !this.isCurrentNav(navToken)) return;
+        container.innerHTML = `<div class="empty-state">
+          <div class="empty-state-title">No se pudo cargar ${window.UI.esc(SPACES[target].title)}</div>
+          <div>${window.UI.esc(err.message || 'Error de conexión')}</div>
+        </div>`;
+      }
+    },
+
+    setTopbarActions(html, bindFn) {
+      const el = document.getElementById('topbar-actions');
+      el.innerHTML = html || '';
+      if (typeof bindFn === 'function') bindFn(el);
+    },
+
+    toast(message, type) {
+      const wrap = document.getElementById('toast-container');
+      const el = document.createElement('div');
+      el.className = 'toast' + (type ? ` toast-${type}` : '');
+      el.textContent = message;
+      wrap.appendChild(el);
+      setTimeout(() => {
+        el.remove();
+      }, 4000);
+    },
+
+    /* ======================================================================
+       Modales reutilizables
+       ====================================================================== */
+
+    openModal({ title, bodyHtml, footerHtml, wide, onBind, onClose }) {
+      const overlay = document.getElementById('modal-overlay');
+      const dialog = document.getElementById('modal-dialog');
+      this._onModalClose = typeof onClose === 'function' ? onClose : null;
+      dialog.classList.toggle('modal-wide', Boolean(wide));
+      document.getElementById('modal-title').textContent = title || '';
+      document.getElementById('modal-body').innerHTML = bodyHtml || '';
+      document.getElementById('modal-footer').innerHTML = footerHtml || '';
+      overlay.classList.remove('hidden');
+      if (typeof onBind === 'function') onBind(dialog);
+    },
+
+    closeModal() {
+      document.getElementById('modal-overlay').classList.add('hidden');
+      const cb = this._onModalClose;
+      this._onModalClose = null;
+      if (typeof cb === 'function') cb();
+    },
+
+    promptProtectedAction({ title, summaryHtml, confirmLabel, danger }) {
+      return new Promise((resolve) => {
+        let resolved = false;
+        const finish = (val) => {
+          if (resolved) return;
+          resolved = true;
+          this._onModalClose = null;
+          document.getElementById('modal-overlay').classList.add('hidden');
+          resolve(val);
+        };
+
+        this.openModal({
+          title: title || 'Confirmación protegida',
+          onClose: () => finish(null),
+          bodyHtml: `
+            ${summaryHtml ? `<div class="card" style="background:var(--bg-canvas);padding:12px 14px;">${summaryHtml}</div>` : ''}
+            <div class="field-group">
+              <label for="prot-reason">Motivo (una línea, obligatorio)</label>
+              <input type="text" id="prot-reason" maxlength="240" required>
+            </div>
+            <div class="field-group">
+              <label for="prot-password">Contraseña personal</label>
+              <input type="password" id="prot-password" autocomplete="current-password" required>
+            </div>
+            <div id="prot-error" class="form-error hidden"></div>
+          `,
+          footerHtml: `
+            <button type="button" id="prot-cancel" class="btn">Cancelar</button>
+            <button type="button" id="prot-confirm" class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}">${window.UI.esc(confirmLabel || 'Confirmar')}</button>
+          `,
+          onBind: (dialog) => {
+            const reasonInput = dialog.querySelector('#prot-reason');
+            const passInput = dialog.querySelector('#prot-password');
+            const errEl = dialog.querySelector('#prot-error');
+            const submit = () => {
+              const reason = (reasonInput.value || '').trim();
+              const password = passInput.value || '';
+              if (!reason) {
+                errEl.textContent = 'Captura el motivo en una línea.';
+                errEl.classList.remove('hidden');
+                reasonInput.focus();
+                return;
+              }
+              if (!password) {
+                errEl.textContent = 'Captura tu contraseña personal.';
+                errEl.classList.remove('hidden');
+                passInput.focus();
+                return;
+              }
+              finish({ password, reason });
+            };
+
+            dialog.querySelector('#prot-cancel').addEventListener('click', () => finish(null));
+            dialog.querySelector('#prot-confirm').addEventListener('click', submit);
+            passInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+            setTimeout(() => reasonInput.focus(), 40);
+          },
+        });
+      });
+    },
+
+    confirmIrreversible({ title, summaryHtml, confirmLabel, danger }) {
+      return new Promise((resolve) => {
+        let resolved = false;
+        const finish = (ok) => {
+          if (resolved) return;
+          resolved = true;
+          this._onModalClose = null;
+          document.getElementById('modal-overlay').classList.add('hidden');
+          resolve(ok);
+        };
+        this.openModal({
+          title: title || 'Confirmar',
+          onClose: () => finish(false),
+          bodyHtml: summaryHtml || '',
+          footerHtml: `
+            <button type="button" id="conf-cancel" class="btn">Cancelar</button>
+            <button type="button" id="conf-ok" class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}">${window.UI.esc(confirmLabel || 'Confirmar')}</button>
+          `,
+          onBind: (dialog) => {
+            dialog.querySelector('#conf-cancel').addEventListener('click', () => finish(false));
+            dialog.querySelector('#conf-ok').addEventListener('click', () => finish(true));
+          },
+        });
+      });
+    },
+
+    showHowCalculatedModal(title, data) {
+      let body = '';
+      if (!data) {
+        body = '<div class="muted">Sin detalle disponible.</div>';
+      } else if (typeof data === 'string') {
+        body = `<div>${window.UI.esc(data)}</div>`;
+      } else if (Array.isArray(data)) {
+        body = data
+          .map(
+            (step) => `<div class="step-row">
+              <div class="step-code">${window.UI.esc(step.code || step.step || '•')}</div>
+              <div>
+                <div><strong>${window.UI.esc(step.label || step.name || '')}</strong></div>
+                ${step.detail || step.formula ? `<div class="muted" style="font-size:12px;">${window.UI.esc(step.detail || step.formula)}</div>` : ''}
+              </div>
+              <div class="num"><strong>${window.UI.esc(step.display_value !== undefined ? step.display_value : step.value)}</strong></div>
+            </div>`
+          )
+          .join('');
+      } else {
+        const rows = [];
+        if (data.summary || data.why) {
+          rows.push(`<div class="card" style="background:var(--bg-canvas);padding:10px 12px;">${window.UI.esc(data.summary || data.why)}</div>`);
+        }
+        const steps = data.steps || data.adjustments || [];
+        if (Array.isArray(steps) && steps.length) {
+          rows.push(
+            steps
+              .map(
+                (s, i) => `<div class="step-row">
+                  <div class="step-code">${window.UI.esc(s.code || s.step || i + 1)}</div>
+                  <div>
+                    <div><strong>${window.UI.esc(s.label || s.name || s.rule || '')}</strong></div>
+                    ${s.formula || s.detail || s.note ? `<div class="muted" style="font-size:12px;">${window.UI.esc(s.formula || s.detail || s.note)}</div>` : ''}
+                  </div>
+                  <div class="num"><strong>${window.UI.esc(s.display_value !== undefined ? s.display_value : s.value !== undefined ? s.value : '')}</strong></div>
+                </div>`
+              )
+              .join('')
+          );
+        }
+        const keys = Object.keys(data).filter((k) => !['steps', 'adjustments', 'summary', 'why'].includes(k));
+        if (keys.length) {
+          rows.push(
+            `<div class="kv-grid">${keys
+              .map((k) => {
+                const v = data[k];
+                const txt = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
+                return `<div class="kv-item"><div class="kv-label">${window.UI.esc(k)}</div><div class="kv-value">${window.UI.esc(txt)}</div></div>`;
+              })
+              .join('')}</div>`
+          );
+        }
+        body = rows.join('');
+      }
+
+      this.openModal({
+        title: title || 'Cómo se calculó',
+        wide: true,
+        bodyHtml: body,
+        footerHtml: '<button type="button" class="btn btn-primary" id="how-close">Cerrar</button>',
+        onBind: (d) => d.querySelector('#how-close').addEventListener('click', () => this.closeModal()),
+      });
+    },
+  };
+
+  window.App = App;
+  document.addEventListener('DOMContentLoaded', () => App.init());
+})(window);

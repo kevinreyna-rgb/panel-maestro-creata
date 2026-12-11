@@ -1,0 +1,35 @@
+{
+  "name": "Panel Maestro CREATA",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "containerEnv": {
+    "PANEL_MAESTRO_HOST": "0.0.0.0",
+    "PANEL_MAESTRO_PORT": "5050",
+    "PANEL_MAESTRO_AUTO_CLOUD_SYNC": "1",
+    "SMUEBLERIA_URL": "https://sistema.smuebleria.com/Login.aspx",
+    "LPPT_SPREADSHEET_ID": "1t78KDg_DMbGfauNWRrjUc3ULh-SzrxO9XwOHPrtJtWE",
+    "LPPT_SHEET_NAME": "Principal",
+    "USERS_SHEET_ID": "1x48d9K7fF5O9c2_M3InLhlZKU0EYmioutCyv0beLyWc",
+    "USERS_SHEET_NAME": "LINCENCIAS ODOO",
+    "COTIZACION_DRIVE_FOLDER_ID": "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"
+  },
+  "secrets": {
+    "SMUEBLERIA_USER": {
+      "description": "Usuario de solo lectura para extraer inventario desde SMueblería ERP."
+    },
+    "SMUEBLERIA_PASS": {
+      "description": "Contraseña de solo lectura para SMueblería ERP."
+    },
+    "GOOGLE_SERVICE_ACCOUNT_JSON": {
+      "description": "JSON de cuenta de servicio de Google en solo lectura (LPPT, LINCENCIAS ODOO y fotos Drive)."
+    }
+  },
+  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt && chmod +x .devcontainer/start.sh",
+  "postStartCommand": "bash .devcontainer/start.sh",
+  "forwardPorts": [5050],
+  "portsAttributes": {
+    "5050": {
+      "label": "Panel Maestro CREATA",
+      "onAutoForward": "openBrowser"
+    }
+  }
+}

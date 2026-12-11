@@ -110,14 +110,29 @@
       }
 
       const logoutBtn = document.getElementById('logout-btn');
-      if (logoutBtn) {
-        logoutBtn.addEventListener('click', async () => {
-          window.API.abortAll();
-          window.API.invalidateCache();
-          try { await window.API.logout(); } catch (_) {}
-          this.state.user = null;
-          this.showLogin();
+      const doLogout = async () => {
+        window.API.abortAll();
+        window.API.invalidateCache();
+        try { await window.API.logout(); } catch (_) {}
+        this.state.user = null;
+        this.showLogin();
+      };
+      if (logoutBtn) logoutBtn.addEventListener('click', doLogout);
+
+      const cpLogout = document.getElementById('cp-logout');
+      if (cpLogout) cpLogout.addEventListener('click', doLogout);
+
+      const cpForm = document.getElementById('change-password-form');
+      if (cpForm) {
+        cpForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          await this.handleForcePasswordSubmit();
         });
+      }
+
+      const changePassBtn = document.getElementById('change-pass-btn');
+      if (changePassBtn) {
+        changePassBtn.addEventListener('click', () => this.openVoluntaryChangePasswordModal());
       }
 
       document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
@@ -143,6 +158,22 @@
           if (e.target === modalOverlay) this.closeModal();
         });
       }
+
+      document.addEventListener('click', (e) => {
+        const toggleBtn = e.target.closest('.password-toggle-btn');
+        if (!toggleBtn) return;
+        const targetId = toggleBtn.getAttribute('data-target');
+        const input = targetId
+          ? document.getElementById(targetId)
+          : toggleBtn.closest('.password-field') && toggleBtn.closest('.password-field').querySelector('input');
+        if (!input) return;
+        const showing = input.type === 'text';
+        input.type = showing ? 'password' : 'text';
+        toggleBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+        toggleBtn.setAttribute('aria-label', showing ? 'Mostrar contraseña' : 'Ocultar contraseña');
+        toggleBtn.innerHTML = showing ? window.UI.EYE_OPEN_SVG : window.UI.EYE_OFF_SVG;
+        input.focus();
+      });
 
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
@@ -183,12 +214,125 @@
       this.showLogin();
     },
 
+    _resetPasswordFields(rootEl) {
+      if (!rootEl) return;
+      rootEl.querySelectorAll('.password-field input').forEach((inp) => { inp.type = 'password'; });
+      rootEl.querySelectorAll('.password-toggle-btn').forEach((btn) => {
+        btn.setAttribute('aria-pressed', 'false');
+        btn.setAttribute('aria-label', 'Mostrar contraseña');
+        btn.innerHTML = window.UI.EYE_OPEN_SVG;
+      });
+    },
+
     showLogin() {
       document.getElementById('app-shell').classList.add('hidden');
-      document.getElementById('login-screen').classList.remove('hidden');
+      const cpScreen = document.getElementById('change-password-screen');
+      if (cpScreen) cpScreen.classList.add('hidden');
+      const loginScreen = document.getElementById('login-screen');
+      loginScreen.classList.remove('hidden');
+      this._resetPasswordFields(loginScreen);
       const errEl = document.getElementById('login-error');
       errEl.classList.add('hidden');
       errEl.textContent = '';
+    },
+
+    showForcePasswordChange() {
+      window.API.abortAll();
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('login-screen').classList.add('hidden');
+      const cpScreen = document.getElementById('change-password-screen');
+      if (cpScreen) {
+        cpScreen.classList.remove('hidden');
+        this._resetPasswordFields(cpScreen);
+        const errEl = document.getElementById('cp-error');
+        if (errEl) {
+          errEl.classList.add('hidden');
+          errEl.textContent = '';
+        }
+        ['cp-current', 'cp-new', 'cp-confirm'].forEach((id) => {
+          const inp = document.getElementById(id);
+          if (inp) inp.value = '';
+        });
+        const cur = document.getElementById('cp-current');
+        if (cur) setTimeout(() => cur.focus(), 40);
+      }
+    },
+
+    async handleForcePasswordSubmit() {
+      const cur = (document.getElementById('cp-current').value || '');
+      const nw = (document.getElementById('cp-new').value || '');
+      const conf = (document.getElementById('cp-confirm').value || '');
+      const errEl = document.getElementById('cp-error');
+      errEl.classList.add('hidden');
+
+      if (!cur || !nw || !conf) {
+        errEl.textContent = 'Completa todos los campos.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (nw.length < 6) {
+        errEl.textContent = 'La nueva contraseña debe tener al menos 6 caracteres.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (nw !== conf) {
+        errEl.textContent = 'La confirmación no coincide con la nueva contraseña.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      const btn = document.getElementById('cp-submit');
+      btn.disabled = true;
+      try {
+        const res = await window.API.changePassword(cur, nw, conf);
+        const updatedUser = (res && res.user) || Object.assign({}, this.state.user, { must_change_password: false });
+        updatedUser.must_change_password = false;
+        this.toast('Contraseña actualizada.', 'success');
+        this.onAuthenticated(updatedUser, this.state.sandboxMode, this.state.photosSync);
+      } catch (err) {
+        errEl.textContent = err.message || 'No se pudo cambiar la contraseña.';
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    },
+
+    openVoluntaryChangePasswordModal() {
+      this.openModal({
+        title: 'Cambiar contraseña',
+        bodyHtml: `
+          <div class="field-group"><label for="vcp-cur">Contraseña actual</label>${window.UI.passwordInput('vcp-cur', 'autocomplete="current-password" required')}</div>
+          <div class="field-group"><label for="vcp-new">Nueva contraseña (mínimo 6 caracteres)</label>${window.UI.passwordInput('vcp-new', 'autocomplete="new-password" minlength="6" required')}</div>
+          <div class="field-group"><label for="vcp-conf">Confirmar nueva contraseña</label>${window.UI.passwordInput('vcp-conf', 'autocomplete="new-password" minlength="6" required')}</div>
+          <div id="vcp-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="vcp-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="vcp-save">Guardar contraseña</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#vcp-cancel').addEventListener('click', () => this.closeModal());
+          d.querySelector('#vcp-save').addEventListener('click', async () => {
+            const cur = d.querySelector('#vcp-cur').value || '';
+            const nw = d.querySelector('#vcp-new').value || '';
+            const conf = d.querySelector('#vcp-conf').value || '';
+            const errEl = d.querySelector('#vcp-err');
+            if (!cur || nw.length < 6 || nw !== conf) {
+              errEl.textContent = nw !== conf ? 'La confirmación no coincide.' : 'Captura contraseña actual y nueva (mínimo 6 caracteres).';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              const res = await window.API.changePassword(cur, nw, conf);
+              if (res && res.user) this.state.user = res.user;
+              this.closeModal();
+              this.toast('Contraseña actualizada.', 'success');
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
     },
 
     async handleLogin() {
@@ -222,6 +366,13 @@
       this.state.sandboxMode = sandboxMode !== false;
       this.state.photosSync = photosSync || null;
 
+      if (user && user.must_change_password) {
+        this.showForcePasswordChange();
+        return;
+      }
+
+      const cpScreen = document.getElementById('change-password-screen');
+      if (cpScreen) cpScreen.classList.add('hidden');
       document.getElementById('login-screen').classList.add('hidden');
       document.getElementById('app-shell').classList.remove('hidden');
 
@@ -230,12 +381,31 @@
       document.getElementById('user-display-role').textContent = roleText;
 
       const sbPill = document.getElementById('sandbox-pill');
-      if (this.state.sandboxMode) sbPill.classList.remove('hidden');
+      if (this.state.sandboxMode && this.isSystemOwner()) sbPill.classList.remove('hidden');
       else sbPill.classList.add('hidden');
 
       this.applyRoleVisibility();
-      this.navigate('inicio', {});
+      const allowed = this.getAllowedSpaces();
+      const firstSpace = allowed.includes('inicio') ? 'inicio' : (allowed[0] || 'inicio');
+      this.navigate(firstSpace, {});
       this.prefetchIdleViews();
+    },
+
+    isSystemOwner() {
+      return Boolean(this.state.user && this.state.user.is_system_owner);
+    },
+
+    canManageAccounts() {
+      return Boolean(this.state.user && this.state.user.can_manage_accounts);
+    },
+
+    getAllowedSpaces() {
+      const u = this.state.user;
+      if (!u) return [];
+      if (Array.isArray(u.allowed_spaces) && u.allowed_spaces.length) return u.allowed_spaces;
+      if (u.permissions && Array.isArray(u.permissions.spaces) && u.permissions.spaces.length) return u.permissions.spaces;
+      if (this.isStoreManager()) return ['inicio', 'panel_maestro', 'promociones', 'tiendas'];
+      return Object.keys(SPACES);
     },
 
     isStoreManager() {
@@ -257,14 +427,10 @@
     },
 
     applyRoleVisibility() {
-      const isStore = this.isStoreManager();
+      const allowed = new Set(this.getAllowedSpaces());
       document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
         const sp = btn.getAttribute('data-space');
-        if (isStore && (sp === 'presupuesto' || sp === 'analisis' || sp === 'configuracion')) {
-          btn.classList.add('hidden');
-        } else {
-          btn.classList.remove('hidden');
-        }
+        btn.classList.toggle('hidden', !allowed.has(sp));
       });
     },
 
@@ -372,7 +538,7 @@
             </div>
             <div class="field-group">
               <label for="prot-password">Contraseña personal</label>
-              <input type="password" id="prot-password" autocomplete="current-password" required>
+              ${window.UI.passwordInput('prot-password', 'autocomplete="current-password" required')}
             </div>
             <div id="prot-error" class="form-error hidden"></div>
           `,
@@ -450,7 +616,7 @@
               <div class="step-code">${window.UI.esc(step.code || step.step || '•')}</div>
               <div>
                 <div><strong>${window.UI.esc(step.label || step.name || '')}</strong></div>
-                ${step.detail || step.formula ? `<div class="muted" style="font-size:12px;">${window.UI.esc(step.detail || step.formula)}</div>` : ''}
+                ${step.detail || step.formula ? `<div class="muted" style="">${window.UI.esc(step.detail || step.formula)}</div>` : ''}
               </div>
               <div class="num"><strong>${window.UI.esc(step.display_value !== undefined ? step.display_value : step.value)}</strong></div>
             </div>`
@@ -470,7 +636,7 @@
                   <div class="step-code">${window.UI.esc(s.code || s.step || i + 1)}</div>
                   <div>
                     <div><strong>${window.UI.esc(s.label || s.name || s.rule || '')}</strong></div>
-                    ${s.formula || s.detail || s.note ? `<div class="muted" style="font-size:12px;">${window.UI.esc(s.formula || s.detail || s.note)}</div>` : ''}
+                    ${s.formula || s.detail || s.note ? `<div class="muted" style="">${window.UI.esc(s.formula || s.detail || s.note)}</div>` : ''}
                   </div>
                   <div class="num"><strong>${window.UI.esc(s.display_value !== undefined ? s.display_value : s.value !== undefined ? s.value : '')}</strong></div>
                 </div>`

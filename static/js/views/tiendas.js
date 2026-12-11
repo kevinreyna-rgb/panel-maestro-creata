@@ -170,7 +170,7 @@
                             ${p.tag ? window.UI.semBadge(tagCol, p.tag) : ''}
                           </div>
                           <div class="prod-sku">${window.UI.esc(p.sku || '')}</div>
-                          <div class="row-gap" style="margin-top:6px;font-size:12px;">
+                          <div class="row-gap" style="margin-top:6px;">
                             <span>Días en piso: <strong>${window.UI.num(p.days_on_floor, 0)}</strong></span>
                             <span>Venta tienda: <strong>${window.UI.num(p.store_sales_units ?? p.sales_6m_units ?? 0, 0)}</strong></span>
                             <span>Descuento: <strong>${window.UI.pct(p.current_discount_pct)}</strong></span>
@@ -334,7 +334,7 @@
                             ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
                             <div>
                               <strong>${window.UI.esc(it.name)}</strong>
-                              <div class="muted" style="font-size:12px;">${window.UI.esc(it.reason || '')}</div>
+                              <div class="muted" style="">${window.UI.esc(it.reason || '')}</div>
                             </div>
                           </div>
                         </div>`
@@ -355,7 +355,7 @@
                             ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
                             <div>
                               <strong>${window.UI.esc(it.name)}</strong>
-                              <div class="muted" style="font-size:12px;">${window.UI.esc(it.reason || '')}</div>
+                              <div class="muted" style="">${window.UI.esc(it.reason || '')}</div>
                             </div>
                           </div>
                         </div>`
@@ -492,7 +492,7 @@
           const decision = btn.getAttribute('data-dec');
           const auth = await window.App.promptProtectedAction({
             title: decision === 'aprobar' ? 'Aprobar intercambio' : 'Rechazar intercambio',
-            summaryHtml: `Solicitud #${window.UI.esc(id)}. Al aprobar se crean los traslados internos en borrador (modo sandbox).`,
+            summaryHtml: `Solicitud #${window.UI.esc(id)}. Al aprobar se crean los traslados internos en borrador.`,
             confirmLabel: decision === 'aprobar' ? 'Aprobar' : 'Rechazar',
             danger: decision === 'rechazar',
           });

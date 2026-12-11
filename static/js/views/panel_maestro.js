@@ -357,13 +357,14 @@
       const canSubmit = window.App.hasRole(['compras', 'direccion']);
       const canCreate = window.App.hasRole(['compras', 'gerente_comercial', 'direccion']);
       const isStore = window.App.isStoreManager();
+      const isOwner = window.App.isSystemOwner();
 
       window.App.setTopbarActions(
         `
           ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-submit-proposal">Enviar a aprobación</button>' : ''}
           ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product">Alta de producto</button>' : ''}
           <button type="button" class="btn btn-sm" id="pm-undo-btn" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
-          <button type="button" class="btn btn-sm" id="pm-sync-photos">Refrescar fotos</button>
+          ${isOwner ? '<button type="button" class="btn btn-sm" id="pm-sync-photos">Refrescar fotos</button>' : ''}
           ${!isStore ? '<button type="button" class="btn btn-sm" id="pm-export-excel">Exportar a Excel</button>' : ''}
         `,
         (el) => {
@@ -614,12 +615,12 @@
 
         <div class="table-scroll-wrap" id="pm-table-wrap"></div>
 
-        <div class="row-between" style="margin-top:8px;font-size:12.5px;" id="pm-pagination">
+        <div class="row-between" style="margin-top:8px;" id="pm-pagination">
           <div class="muted">
             ${this.renderRangeText(rows.length)}
           </div>
           <div class="row-gap">
-            <select id="pm-page-size" style="font-size:12px;padding:4px 7px;">
+            <select id="pm-page-size" style="padding:4px 7px;">
               <option value="100" ${this.state.pageSize === 100 ? 'selected' : ''}>100 por página</option>
               <option value="250" ${this.state.pageSize === 250 ? 'selected' : ''}>250 por página</option>
               <option value="500" ${this.state.pageSize === 500 ? 'selected' : ''}>500 por página</option>
@@ -939,8 +940,8 @@
         const s6 = Array.isArray(r.sales_6m) ? r.sales_6m : [];
         const list = s6.map((m) => (m.out_of_stock_full_month ? `<span class="muted" title="Mes completo sin existencia">${m.units}*</span>` : m.units)).join(' · ');
         return `<td class="num" style="min-width:155px;">
-          <div><strong>${window.UI.num(r.avg_monthly_sales, 1)}</strong> <span class="muted" style="font-size:11px;">/ mes</span></div>
-          ${list ? `<div class="muted" style="font-size:10.5px;">${list}</div>` : ''}
+          <div><strong>${window.UI.num(r.avg_monthly_sales, 1)}</strong> <span class="muted" style="">/ mes</span></div>
+          ${list ? `<div class="muted" style="">${list}</div>` : ''}
         </td>`;
       }
 
@@ -970,7 +971,7 @@
         const badge90 = r.has_overdue_90 ? `<div>${window.UI.semBadge('rojo', `Orden vencida >90d (${r.overdue_90_qty})`)}</div>` : '';
         return `<td class="num">
           <div>${window.UI.num(r.incoming_qty, 0)}</div>
-          ${r.next_arrival_date ? `<div class="muted" style="font-size:10.5px;">${window.UI.esc(r.next_arrival_date)}</div>` : ''}
+          ${r.next_arrival_date ? `<div class="muted" style="">${window.UI.esc(r.next_arrival_date)}</div>` : ''}
           ${badge90}
         </td>`;
       }
@@ -1506,7 +1507,7 @@
           </div>
           <div class="field-group">
             <label for="prot-one-pass">Contraseña personal</label>
-            <input type="password" id="prot-one-pass" required>
+            ${window.UI.passwordInput('prot-one-pass', 'autocomplete="current-password" required')}
           </div>
           <div id="prot-one-err" class="form-error hidden"></div>
         `,
@@ -1574,7 +1575,7 @@
           </div>
           <div class="field-group">
             <label for="bp-pass">Contraseña personal</label>
-            <input type="password" id="bp-pass" required>
+            ${window.UI.passwordInput('bp-pass', 'autocomplete="current-password" required')}
           </div>
           <div id="bp-err" class="form-error hidden"></div>
         `,
@@ -1649,10 +1650,10 @@
       try {
         const res = await window.API.syncPhotos();
         window.App.toast(
-          `Fotos sincronizadas: ${res.matched_products ?? 0} productos (${res.matched_github ?? 0} GitHub · ${res.matched_local ?? 0} Cotizacipón).`,
+          `Fotos sincronizadas: ${res.matched_products ?? 0} productos (${res.matched_drive ?? 0} Google Drive Cotizacipón).`,
           'success'
         );
-        await this.loadData();
+        await this.loadData(true);
       } catch (err) {
         window.App.toast(err.message, 'error');
       }
@@ -1793,7 +1794,7 @@
             <div class="field-group"><label>Número de set</label><input type="text" id="np-set"></div>
             <div class="field-group" style="grid-column:1 / -1;"><label>Sustituye a (clave o ID opcional)</label><input type="text" id="np-replaces"></div>
           </div>
-          <div class="muted" style="font-size:12px;">Requisitos de alta: imagen, clave, categoría, costo, precio, medidas, CBM, días de producción, mínimo de compra, tiendas permitidas, set y sustituye a. Sin lista completa queda en bandeja de datos pendientes.</div>
+          <div class="muted" style="">Requisitos de alta: imagen, clave, categoría, costo, precio, medidas, CBM, días de producción, mínimo de compra, tiendas permitidas, set y sustituye a. Sin lista completa queda en bandeja de datos pendientes.</div>
           <div id="np-err" class="form-error hidden"></div>
         `,
         footerHtml: `
@@ -1822,7 +1823,7 @@
             try {
               await window.API.createProduct(payload);
               window.App.closeModal();
-              window.App.toast('Producto creado en modo sandbox.', 'success');
+              window.App.toast('Producto creado.', 'success');
               this.loadData(true);
             } catch (err) {
               d.querySelector('#np-err').textContent = err.message;

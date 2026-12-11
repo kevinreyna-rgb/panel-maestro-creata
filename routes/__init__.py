@@ -17,9 +17,12 @@ from db import get_connection
 from security import (
     AuthenticationFailedError,
     SecurityError,
+    can_manage_accounts,
     check_panel_access,
     check_space_access,
     get_user_by_id,
+    invalidate_role_permissions_cache,
+    is_system_owner,
     sanitize_payload_for_user,
 )
 
@@ -43,6 +46,7 @@ def _db_key(db_path: Optional[str] = None) -> str:
 def invalidate_caches(db_path: Optional[str] = None) -> None:
     """Invalida los cachés en RAM tras cualquier mutación en la BD (mantiene consistencia inmediata)."""
     key = _db_key(db_path)
+    invalidate_role_permissions_cache(key if db_path is not None else None)
     with _CACHE_LOCK:
         _LOCAL_MUTATION_EPOCH[key] = _LOCAL_MUTATION_EPOCH.get(key, 0) + 1
         _PIPELINE_MEM_CACHE.pop(key, None)
@@ -109,25 +113,42 @@ def get_current_user(conn: Optional[sqlite3.Connection] = None) -> Optional[Dict
     return user
 
 
-def require_user(space: Optional[str] = None) -> Dict[str, Any]:
-    """Valida sesión activa, bloquea `asesor_ventas` (403) y valida acceso al espacio."""
+def require_user(
+    space: Optional[str] = None,
+    *,
+    allow_must_change_password: bool = False,
+) -> Dict[str, Any]:
+    """Valida sesión activa, bloquea `asesor_ventas` (403), exige cambio de contraseña temporal si aplica y valida espacio."""
     conn = get_db()
     user = get_current_user(conn)
     if not user:
         raise AuthenticationFailedError("Sesión no iniciada.")
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
+    if not allow_must_change_password and int(user.get("must_change_password") or 0) == 1:
+        raise SecurityError(
+            "Debes cambiar tu contraseña temporal antes de continuar.",
+            status_code=403,
+            code="password_change_required",
+        )
     if space:
-        check_space_access(user, space)
+        check_space_access(user, space, conn=conn)
     return user
 
 
-def auth_required(space: Optional[str] = None) -> Callable:
+def auth_required(
+    space: Optional[str] = None,
+    *,
+    allow_must_change_password: bool = False,
+) -> Callable:
     """Decorador estricto de autenticación + RBAC por espacio."""
 
     def decorator(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            user = require_user(space=space)
+            user = require_user(
+                space=space,
+                allow_must_change_password=allow_must_change_password,
+            )
             g.current_user = user
             return fn(*args, **kwargs)
 
@@ -179,11 +200,21 @@ def cached_json_ok(
     active_user = user if user is not None else getattr(g, "current_user", None)
     db_conn = conn or get_db()
     stamp = get_db_state_stamp(db_conn)
-    role_scope = (
-        (active_user["role"], active_user.get("store_id") if active_user["role"] == "gerente_tienda" else None)
-        if active_user
-        else ("anon", None)
-    )
+    if active_user:
+        raw_custom = active_user.get("custom_permissions_json")
+        if isinstance(raw_custom, dict):
+            has_custom = bool(raw_custom)
+        else:
+            has_custom = str(raw_custom or "").strip() not in ("", "{}")
+        role_scope = (
+            active_user["role"],
+            active_user.get("store_id") if active_user["role"] == "gerente_tienda" else None,
+            is_system_owner(active_user),
+            can_manage_accounts(active_user),
+            active_user["id"] if has_custom else None,
+        )
+    else:
+        role_scope = ("anon", None, False, False, None)
     full_key = (stamp[0], stamp, extra_stamp, role_scope, cache_key)
 
     with _CACHE_LOCK:

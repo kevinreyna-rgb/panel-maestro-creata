@@ -15,17 +15,29 @@ from connectors.odoo_adapter import get_odoo_adapter
 from db import now_iso, parse_param_value, set_param_value
 from routes import auth_required, cached_json_ok, get_db, invalidate_caches, json_ok, trigger_recompute
 from security import (
+    ACTION_PERMISSIONS,
     AuthenticationFailedError,
+    FIELD_PERMISSIONS,
+    LOCKED_FIELDS,
     PermissionDeniedError,
     ROLE_LABELS,
     ROLES,
+    SPACE_ACCESS,
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
+    can_manage_accounts,
+    check_accounts_admin,
+    check_system_owner,
+    get_all_role_permissions,
+    get_field_access_for_user,
     get_user_by_id,
     hash_password,
+    is_system_owner,
+    public_user_view,
     record_audit,
     record_bulk_audit,
+    update_role_permissions,
     validate_reason,
     verify_personal_password,
 )
@@ -73,6 +85,7 @@ def _required_cert_fields_for_product(row: Dict[str, Any]) -> List[str]:
 def get_parameters():
     conn = get_db()
     user = g.current_user
+    can_edit = bool(get_field_access_for_user(conn, user, "parameters")["editable"])
 
     def _build():
         rows = conn.execute(
@@ -95,14 +108,14 @@ def get_parameters():
                     "description": r["description"],
                     "unit": r["unit"],
                     "editable_by": r["editable_by"],
-                    "can_edit": user["role"] == "direccion",
+                    "can_edit": can_edit,
                     "updated_by": r["updated_by"],
                     "updated_at": r["updated_at"],
                 }
             )
         return {"parameters": params_out}
 
-    return cached_json_ok("config_parameters", _build, user, conn=conn)
+    return cached_json_ok("config_parameters", _build, user, conn=conn, extra_stamp=can_edit)
 
 
 @admin_bp.route("/api/config/parameters/preview", methods=["POST"])
@@ -192,30 +205,211 @@ def update_parameter():
 
 
 # ---------------------------------------------------------------------------
-# Usuarios, roles y suplentes
+# Usuarios, cuentas, roles, permisos y suplentes
+# (Gestión completa exclusiva de Kevin y Dirección; 403 para otros roles)
 # ---------------------------------------------------------------------------
+
+SPACE_CATALOG: List[Dict[str, str]] = [
+    {"key": "inicio", "label": "Inicio"},
+    {"key": "panel_maestro", "label": "Panel maestro"},
+    {"key": "presupuesto", "label": "Presupuesto"},
+    {"key": "promociones", "label": "Promociones"},
+    {"key": "tiendas", "label": "Tiendas"},
+    {"key": "analisis", "label": "Análisis"},
+    {"key": "configuracion", "label": "Configuración"},
+]
+
+FIELD_LABELS: Dict[str, str] = {
+    "manual_order_qty": "Cantidad a pedir",
+    "min_order_qty": "Mínimo de compra",
+    "order_multiple": "Múltiplo de compra",
+    "supplier_sku": "Clave de proveedor",
+    "dimensions": "Medidas",
+    "simplified_min_qty": "Mínimo simplificado",
+    "simplified_max_qty": "Máximo simplificado",
+    "cost": "Costo de proveedor",
+    "list_price": "Precio de lista",
+    "cbm": "Volumen (CBM)",
+    "production_days": "Días de producción",
+    "supplier_payment_terms": "Condición de pago",
+    "supplier_freight": "Flete de proveedor",
+    "product_certify": "Certificar datos maestros",
+    "manual_discount_pct": "Nuevo descuento",
+    "characteristics_json": "Características",
+    "set_number": "Número de set",
+    "set_role": "Rol en set",
+    "set_qty_per_set": "Piezas por set",
+    "status": "Estatus",
+    "allowed_formats_json": "Formatos permitidos",
+    "allowed_cities_json": "Ciudades permitidas",
+    "store_exceptions": "Excepciones por tienda",
+    "is_top_manual": "Top manual",
+    "replaces_product_id": "Sustituye a",
+    "peak_classification": "Clasificación de picos",
+    "parameters": "Parámetros del sistema",
+    "top_subcategory_size": "Tamaño Top por subcategoría",
+    "comments": "Comentarios y tareas",
+}
+
+ACTION_LABELS: Dict[str, str] = {
+    "proposal_submit": "Enviar propuesta de pedido",
+    "proposal_decide": "Aprobar o rechazar pedido",
+    "po_cancel": "Cancelar orden de compra",
+    "po_request_date": "Exigir fecha al proveedor",
+    "budget_apply_simulator": "Aplicar simulador de presupuesto",
+    "discount_batch_schedule": "Programar descuentos",
+    "discount_batch_apply": "Aplicar descuento dinámico",
+    "discount_batch_cancel": "Cancelar lote de promoción",
+    "rezagado_clock_control": "Pausar o adelantar reloj de rezagados",
+    "exchange_submit": "Solicitar intercambio de exhibición",
+    "exchange_approve": "Aprobar intercambio de exhibición",
+    "store_move_floor": "Poner en piso / Pasar a bodega",
+    "stockout_notice": "Notificar producto sin stock",
+    "store_capacity_edit": "Editar capacidad de tienda",
+    "product_create": "Alta de producto",
+    "product_onboarding_approve": "Aprobar alta de producto",
+    "admin_manage_delegates": "Gestionar suplentes",
+    "import_excel": "Carga masiva desde Excel",
+}
+
+
+def _build_permissions_catalog() -> Dict[str, Any]:
+    fields_out = [
+        {
+            "key": fname,
+            "label": FIELD_LABELS.get(fname, fname),
+            "level": spec["level"],
+            "protected": spec["level"] == "protegida",
+        }
+        for fname, spec in FIELD_PERMISSIONS.items()
+        if fname not in LOCKED_FIELDS
+    ]
+    actions_out = [
+        {
+            "key": aname,
+            "label": ACTION_LABELS.get(aname, aname),
+            "protected": bool(spec["protected"]),
+        }
+        for aname, spec in ACTION_PERMISSIONS.items()
+        if aname != "admin_manage_users"
+    ]
+    return {
+        "spaces": list(SPACE_CATALOG),
+        "fields": fields_out,
+        "actions": actions_out,
+        "locked_fields": sorted(LOCKED_FIELDS),
+    }
+
+
+def _sanitize_custom_permissions(raw: Any) -> Dict[str, Any]:
+    """Valida y normaliza `custom_permissions` por usuario respetando invariantes de seguridad."""
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            raise ValidationSecurityError("custom_permissions debe ser un objeto JSON válido.")
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        raise ValidationSecurityError("custom_permissions debe ser un objeto JSON.")
+
+    if not isinstance(parsed, dict):
+        raise ValidationSecurityError("custom_permissions debe ser un objeto JSON.")
+
+    universes = {
+        "spaces": set(SPACE_ACCESS.keys()),
+        "fields": set(FIELD_PERMISSIONS.keys()) - set(LOCKED_FIELDS),
+        "actions": set(ACTION_PERMISSIONS.keys()) - {"admin_manage_users"},
+    }
+    cleaned: Dict[str, Any] = {}
+
+    for base_key, valid_set in universes.items():
+        if base_key in parsed:
+            val = parsed[base_key]
+            if isinstance(val, list):
+                cleaned[base_key] = sorted({str(x) for x in val if str(x) in valid_set})
+            elif isinstance(val, dict):
+                sub = {str(k): bool(v) for k, v in val.items() if str(k) in valid_set}
+                if sub:
+                    cleaned[base_key] = sub
+        for suffix in ("_add", "_remove"):
+            k = f"{base_key}{suffix}"
+            if k in parsed and isinstance(parsed[k], list):
+                items = sorted({str(x) for x in parsed[k] if str(x) in valid_set})
+                if items:
+                    cleaned[k] = items
+
+    if "can_access_panel" in parsed and isinstance(parsed["can_access_panel"], bool):
+        cleaned["can_access_panel"] = parsed["can_access_panel"]
+
+    return cleaned
+
 
 @admin_bp.route("/api/config/users", methods=["GET"])
 @auth_required("configuracion")
 def list_users():
+    """Lista las cuentas registradas del proyecto (exclusivo de Kevin y Dirección)."""
     conn = get_db()
     user = g.current_user
+    check_accounts_admin(user)
     rows = conn.execute(
         """
-        SELECT u.id, u.username, u.full_name, u.email, u.role, u.store_id, u.active, u.created_at,
+        SELECT u.id, u.username, u.full_name, u.email, u.alt_email, u.role, u.store_id,
+               u.active, u.must_change_password, u.custom_permissions_json, u.created_at,
                s.code AS store_code, s.name AS store_name
         FROM users u
         LEFT JOIN stores s ON s.id = u.store_id
-        ORDER BY u.id
+        ORDER BY u.active DESC, u.id ASC
         """
     ).fetchall()
+    stores = [
+        dict(s)
+        for s in conn.execute(
+            "SELECT id, code, name, format, city FROM stores WHERE active = 1 ORDER BY id"
+        ).fetchall()
+    ]
     users_out = []
     for r in rows:
         d = dict(r)
-        d["role_label"] = ROLE_LABELS.get(d["role"], d["role"])
-        d["active"] = bool(d["active"])
-        users_out.append(d)
-    return json_ok({"users": users_out, "roles": [{"key": k, "label": ROLE_LABELS[k]} for k in ROLES]}, user)
+        try:
+            custom_perms = json.loads(d.get("custom_permissions_json") or "{}")
+            if not isinstance(custom_perms, dict):
+                custom_perms = {}
+        except Exception:
+            custom_perms = {}
+        users_out.append(
+            {
+                "id": d["id"],
+                "username": d["username"],
+                "full_name": d["full_name"],
+                "email": d.get("email") or "",
+                "alt_email": d.get("alt_email"),
+                "role": d["role"],
+                "role_label": ROLE_LABELS.get(d["role"], d["role"]),
+                "store_id": d["store_id"],
+                "store_code": d["store_code"],
+                "store_name": d["store_name"],
+                "active": bool(d["active"]),
+                "must_change_password": bool(d.get("must_change_password", 0)),
+                "custom_permissions": custom_perms,
+                "is_system_owner": is_system_owner(d),
+                "can_manage_accounts": can_manage_accounts(d),
+                "created_at": d["created_at"],
+            }
+        )
+
+    return json_ok(
+        {
+            "users": users_out,
+            "roles": [{"key": k, "label": ROLE_LABELS[k]} for k in ROLES],
+            "stores": stores,
+            "can_manage_accounts": True,
+            "is_system_owner": is_system_owner(user),
+        },
+        user,
+    )
 
 
 @admin_bp.route("/api/config/users", methods=["POST"])
@@ -223,6 +417,7 @@ def list_users():
 def save_user():
     conn = get_db()
     user = g.current_user
+    check_accounts_admin(user)
     data = request.get_json(silent=True) or {}
 
     auth_info = authorize_action(
@@ -234,77 +429,176 @@ def save_user():
     )
 
     target_id = data.get("id")
-    username = (data.get("username") or "").strip()
+    username = (data.get("username") or "").strip().lower()
     full_name = (data.get("full_name") or "").strip()
-    email = (data.get("email") or "").strip()
+    email = (data.get("email") or "").strip().lower()
+    has_alt_email = "alt_email" in data
+    alt_email_raw = (data.get("alt_email") or "").strip().lower() if has_alt_email else None
+    alt_email = alt_email_raw or None
     role = (data.get("role") or "").strip()
     store_id = data.get("store_id")
+    if store_id == "" or store_id is False:
+        store_id = None
     has_active = "active" in data
     active_input = 1 if data.get("active", True) else 0
-    new_password = data.get("new_password") or data.get("user_password")
+    new_password = data.get("new_password") or data.get("temp_password") or data.get("user_password")
+    has_must_change = "must_change_password" in data
+    has_custom_perms = "custom_permissions" in data or "custom_permissions_json" in data
+    custom_perms_clean = (
+        _sanitize_custom_permissions(
+            data["custom_permissions"] if "custom_permissions" in data else data.get("custom_permissions_json")
+        )
+        if has_custom_perms
+        else None
+    )
 
     if role and role not in ROLES:
         raise ValidationSecurityError(f"Rol no válido: {role}")
-    if role == "gerente_tienda" and not store_id:
-        raise ValidationSecurityError("El rol Gerente de tienda requiere asignar una tienda.")
+    if new_password is not None and str(new_password) != "" and len(str(new_password)) < 4:
+        raise ValidationSecurityError("La contraseña asignada debe tener al menos 4 caracteres.")
 
     if target_id:
         existing = get_user_by_id(conn, int(target_id))
         if not existing:
             raise ValidationSecurityError("Usuario no encontrado.")
+
+        new_username = username if ("username" in data and username) else existing["username"]
         new_role = role or existing["role"]
         new_full_name = full_name or existing["full_name"]
-        new_email = email if "email" in data else existing["email"]
-        new_store_id = store_id if "store_id" in data else existing["store_id"]
+        if "email" in data:
+            new_email = email
+        elif (
+            "username" in data
+            and new_username != existing["username"]
+            and "@" in new_username
+            and (existing.get("email") or "").strip().lower() == (existing["username"] or "").strip().lower()
+        ):
+            new_email = new_username
+        else:
+            new_email = existing.get("email") or ""
+        new_alt_email = alt_email if has_alt_email else existing.get("alt_email")
+        new_store_id = (int(store_id) if store_id is not None else None) if "store_id" in data else existing.get("store_id")
         new_active = active_input if has_active else int(existing.get("active", 1))
-        if new_role != "gerente_tienda" and new_role != "asesor_ventas":
+        if new_role == "gerente_tienda" and not new_store_id:
+            raise ValidationSecurityError("El rol Gerente de tienda requiere asignar una tienda.")
+        if new_role not in ("gerente_tienda", "asesor_ventas"):
             new_store_id = None
 
-        conn.execute(
-            """
-            UPDATE users
-            SET full_name = ?, email = ?, role = ?, store_id = ?, active = ?
-            WHERE id = ?
-            """,
-            (new_full_name, new_email, new_role, new_store_id, new_active, int(target_id)),
+        # Proteger la cuenta del propietario técnico frente a desactivación/bloqueo por terceros
+        if is_system_owner(existing) and not is_system_owner(user):
+            if new_active == 0 or new_role == "asesor_ventas" or new_password:
+                raise PermissionDeniedError(
+                    "No se puede desactivar, bloquear ni restablecer la contraseña del propietario técnico del sistema."
+                )
+
+        new_custom_json = (
+            json.dumps(custom_perms_clean, ensure_ascii=False)
+            if has_custom_perms
+            else (existing.get("custom_permissions_json") or "{}")
         )
+        if new_password:
+            new_must_change = 1 if (not has_must_change or bool(data.get("must_change_password"))) else 0
+        elif has_must_change:
+            new_must_change = 1 if bool(data.get("must_change_password")) else 0
+        else:
+            new_must_change = int(existing.get("must_change_password") or 0)
+
+        try:
+            conn.execute(
+                """
+                UPDATE users
+                SET username = ?, full_name = ?, email = ?, alt_email = ?,
+                    role = ?, store_id = ?, active = ?,
+                    must_change_password = ?, custom_permissions_json = ?
+                WHERE id = ?
+                """,
+                (
+                    new_username,
+                    new_full_name,
+                    new_email,
+                    new_alt_email,
+                    new_role,
+                    new_store_id,
+                    new_active,
+                    new_must_change,
+                    new_custom_json,
+                    int(target_id),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            raise ValidationSecurityError(f"El usuario '{new_username}' ya existe.")
+
+        pwd_note = ""
         if new_password:
             conn.execute(
                 "UPDATE users SET password_hash = ? WHERE id = ?",
                 (hash_password(str(new_password)), int(target_id)),
             )
+            pwd_note = f",password_reset=true,must_change_password={new_must_change}"
+
+        old_summary = (
+            f"username={existing['username']},role={existing['role']},active={existing['active']},"
+            f"store={existing['store_id']},must_change={int(existing.get('must_change_password') or 0)},"
+            f"custom={existing.get('custom_permissions_json') or '{}'}"
+        )
+        new_summary = (
+            f"username={new_username},role={new_role},active={new_active},"
+            f"store={new_store_id},must_change={new_must_change},custom={new_custom_json}{pwd_note}"
+        )
         record_audit(
             conn,
             user=user,
             entity_type="user",
             entity_id=int(target_id),
             field_name="user_update",
-            old_value=f"role={existing['role']},active={existing['active']},store={existing['store_id']}",
-            new_value=f"role={new_role},active={new_active},store={new_store_id}",
+            old_value=old_summary,
+            new_value=new_summary,
             reason=auth_info["reason"],
             on_behalf_of=auth_info["on_behalf_of"],
         )
         conn.commit()
         invalidate_caches()
-        return json_ok({"ok": True, "id": int(target_id)}, user)
+        fresh = get_user_by_id(conn, int(target_id))
+        return json_ok(
+            {
+                "ok": True,
+                "id": int(target_id),
+                "user": public_user_view(fresh, conn=conn) if fresh else None,
+            },
+            user,
+        )
 
     if not username or not full_name or not role or not new_password:
-        raise ValidationSecurityError("Faltan campos obligatorios para crear usuario: username, full_name, role, new_password.")
+        raise ValidationSecurityError(
+            "Faltan campos obligatorios para crear usuario: username, full_name, role y contraseña temporal."
+        )
+    if role == "gerente_tienda" and not store_id:
+        raise ValidationSecurityError("El rol Gerente de tienda requiere asignar una tienda.")
+
+    final_email = email or (username if "@" in username else "")
+    final_store_id = int(store_id) if (store_id and role in ("gerente_tienda", "asesor_ventas")) else None
+    final_must_change = 1 if (not has_must_change or bool(data.get("must_change_password"))) else 0
+    final_custom_json = json.dumps(custom_perms_clean or {}, ensure_ascii=False)
 
     try:
         cur = conn.execute(
             """
-            INSERT INTO users (username, full_name, email, role, store_id, password_hash, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (
+                username, full_name, email, alt_email, role, store_id,
+                password_hash, active, must_change_password, custom_permissions_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 username,
                 full_name,
-                email,
+                final_email,
+                alt_email,
                 role,
-                int(store_id) if store_id else None,
+                final_store_id,
                 hash_password(str(new_password)),
                 active_input,
+                final_must_change,
+                final_custom_json,
                 now_iso(),
             ),
         )
@@ -318,13 +612,188 @@ def save_user():
         entity_id=new_id,
         field_name="user_create",
         old_value="",
-        new_value=f"{username} ({role})",
+        new_value=f"{username} ({role});must_change_password={final_must_change};custom={final_custom_json}",
         reason=auth_info["reason"],
         on_behalf_of=auth_info["on_behalf_of"],
     )
     conn.commit()
     invalidate_caches()
-    return json_ok({"ok": True, "id": new_id, "username": username, "role": role}, user, status=201)
+    fresh = get_user_by_id(conn, new_id)
+    return json_ok(
+        {
+            "ok": True,
+            "id": new_id,
+            "username": username,
+            "role": role,
+            "user": public_user_view(fresh, conn=conn) if fresh else None,
+        },
+        user,
+        status=201,
+    )
+
+
+@admin_bp.route("/api/config/users/<int:user_id>/reset-password", methods=["POST"])
+@auth_required("configuracion")
+def reset_user_temp_password(user_id: int):
+    """Restablece la contraseña temporal de un usuario y activa `must_change_password = 1` (Kevin o Dirección)."""
+    conn = get_db()
+    user = g.current_user
+    check_accounts_admin(user)
+    data = request.get_json(silent=True) or {}
+
+    auth_info = authorize_action(
+        conn,
+        user,
+        "admin_manage_users",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+
+    existing = get_user_by_id(conn, int(user_id))
+    if not existing:
+        raise ValidationSecurityError("Usuario no encontrado.")
+    if is_system_owner(existing) and not is_system_owner(user):
+        raise PermissionDeniedError(
+            "No se puede restablecer la contraseña del propietario técnico del sistema."
+        )
+
+    temp_pwd = data.get("new_password") or data.get("temp_password") or ""
+    if len(str(temp_pwd)) < 4:
+        raise ValidationSecurityError("La contraseña temporal debe tener al menos 4 caracteres.")
+
+    must_change = 1 if data.get("must_change_password", True) else 0
+    conn.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
+        (hash_password(str(temp_pwd)), must_change, int(user_id)),
+    )
+    record_audit(
+        conn,
+        user=user,
+        entity_type="user",
+        entity_id=int(user_id),
+        field_name="password_reset",
+        old_value="[redacted]",
+        new_value=f"temp_password_reset;must_change_password={must_change}",
+        reason=auth_info["reason"],
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    invalidate_caches()
+    return json_ok(
+        {
+            "ok": True,
+            "id": int(user_id),
+            "username": existing["username"],
+            "must_change_password": bool(must_change),
+        },
+        user,
+    )
+
+
+@admin_bp.route("/api/config/roles", methods=["GET"])
+@admin_bp.route("/api/config/role-permissions", methods=["GET"])
+@auth_required("configuracion")
+def get_roles_permissions():
+    """Devuelve la matriz editable de permisos de los 7 roles (exclusivo de Kevin y Dirección)."""
+    conn = get_db()
+    user = g.current_user
+    check_accounts_admin(user)
+
+    roles_map = get_all_role_permissions(conn)
+    roles_list = [roles_map[r] for r in ROLES if r in roles_map]
+    return json_ok(
+        {
+            "roles": roles_list,
+            "roles_by_key": roles_map,
+            "catalog": _build_permissions_catalog(),
+            "can_edit": True,
+        },
+        user,
+    )
+
+
+@admin_bp.route("/api/config/roles", methods=["POST"])
+@admin_bp.route("/api/config/role-permissions", methods=["POST"])
+@auth_required("configuracion")
+def save_roles_permissions():
+    """Actualiza permisos por rol en `role_permissions` (exclusivo de Kevin y Dirección, con contraseña + motivo)."""
+    conn = get_db()
+    user = g.current_user
+    check_accounts_admin(user)
+    data = request.get_json(silent=True) or {}
+
+    auth_info = authorize_action(
+        conn,
+        user,
+        "admin_manage_users",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+
+    items = data.get("roles")
+    if isinstance(items, list) and items:
+        entries = items
+    elif data.get("role"):
+        entries = [data]
+    else:
+        raise ValidationSecurityError("Indica el rol o lista de roles a actualizar.")
+
+    current_map = get_all_role_permissions(conn)
+    updated_entries: List[Dict[str, Any]] = []
+
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValidationSecurityError("Cada entrada de rol debe ser un objeto JSON.")
+        role_key = (item.get("role") or "").strip()
+        if role_key not in ROLES:
+            raise ValidationSecurityError(f"Rol no válido: {role_key}")
+
+        prev = current_map.get(role_key) or {"spaces": [], "capabilities": {}}
+        spaces_in = item.get("spaces") if "spaces" in item else prev["spaces"]
+        if not isinstance(spaces_in, list):
+            raise ValidationSecurityError("`spaces` debe ser una lista de espacios.")
+        spaces_clean = list(spaces_in)
+
+        prev_caps = dict(prev.get("capabilities") or {})
+        raw_caps = item.get("capabilities")
+        caps_clean = dict(prev_caps)
+        if isinstance(raw_caps, dict):
+            caps_clean.update(raw_caps)
+        for flat_key in ("fields", "actions", "can_access_panel", "hide_financials", "own_store_only"):
+            if flat_key in item:
+                caps_clean[flat_key] = item[flat_key]
+
+        # Salvaguarda: Dirección conserva acceso al panel y a Configuración para no bloquearse a sí misma
+        if role_key == "direccion":
+            caps_clean["can_access_panel"] = True
+            if "configuracion" not in spaces_clean:
+                spaces_clean.append("configuracion")
+
+        saved = update_role_permissions(
+            conn,
+            role_key,
+            spaces_clean,
+            caps_clean,
+            user["username"],
+            acting_user=user,
+            reason=auth_info["reason"],
+        )
+        updated_entries.append(saved)
+
+    conn.commit()
+    invalidate_caches()
+
+    fresh_map = get_all_role_permissions(conn)
+    fresh_list = [fresh_map[r] for r in ROLES if r in fresh_map]
+    return json_ok(
+        {
+            "ok": True,
+            "updated": updated_entries,
+            "roles": fresh_list,
+            "roles_by_key": fresh_map,
+        },
+        user,
+    )
 
 
 @admin_bp.route("/api/config/delegates", methods=["GET"])
@@ -717,7 +1186,8 @@ def certify_product():
 
 
 # ---------------------------------------------------------------------------
-# Estado de modo sandbox Odoo 19 y sincronización de fotos GitHub
+# Estado técnico exclusivo del propietario del sistema (Kevin Reyna):
+# Modo sandbox Odoo 19, conexiones externas solo lectura y fotos Google Drive
 # ---------------------------------------------------------------------------
 
 @admin_bp.route("/api/sandbox/odoo-log", methods=["GET"])
@@ -725,6 +1195,7 @@ def certify_product():
 def get_sandbox_odoo_log():
     conn = get_db()
     user = g.current_user
+    check_system_owner(user)
     rows = conn.execute(
         "SELECT * FROM sandbox_odoo_documents ORDER BY id DESC LIMIT 200"
     ).fetchall()
@@ -762,6 +1233,15 @@ def get_sandbox_odoo_log():
             "docs": docs,
             "connections_status": conn_status,
             "photos_sync": {
+                "primary_source": photo_status.get("primary_source", "google_drive"),
+                "mode": photo_status.get("mode", "solo_lectura_drive_ram"),
+                "drive_folder_id": photo_status.get("drive_folder_id"),
+                "drive_configured": bool(photo_status.get("drive_configured")),
+                "drive_indexed_files": int(photo_status.get("drive_indexed_files", 0)),
+                "drive_indexed_skus": int(photo_status.get("drive_indexed_skus", 0)),
+                "drive_finish_files": int(photo_status.get("drive_finish_files", 0)),
+                "drive_last_scan_at": photo_status.get("drive_last_scan_at"),
+                "drive_photos": photo_status.get("drive_photos", {}),
                 "repo": photo_status["repo"],
                 "indexed_count": photo_status["indexed_files"],
                 "indexed_files": photo_status["indexed_files"],
@@ -779,20 +1259,25 @@ def get_sandbox_odoo_log():
 
 
 # ---------------------------------------------------------------------------
-# Conexiones externas 100% SOLO LECTURA y extracción en vivo
+# Conexiones externas 100% SOLO LECTURA y extracción en vivo (exclusivo Kevin)
 # ---------------------------------------------------------------------------
 
-SYNC_EXTRACT_ROLES = {"direccion", "compras", "administrador"}
-
-
 @admin_bp.route("/api/sync/status", methods=["GET"])
-@auth_required()
+@auth_required("configuracion")
 def get_sync_status():
-    """Devuelve el estado de todas las fuentes externas de solo lectura (sin exponer secretos)."""
+    """Devuelve el estado técnico de fuentes externas de solo lectura (exclusivo propietario técnico)."""
     conn = get_db()
     user = g.current_user
+    check_system_owner(user)
     photo_st = get_photo_index().get_status()
-    extra = (photo_st.get("last_sync_at"), photo_st.get("local_last_scan_at"), photo_st.get("indexed_files"), photo_st.get("local_indexed_files"))
+    extra = (
+        photo_st.get("drive_last_scan_at"),
+        photo_st.get("drive_indexed_files"),
+        photo_st.get("last_sync_at"),
+        photo_st.get("local_last_scan_at"),
+        photo_st.get("indexed_files"),
+        photo_st.get("local_indexed_files"),
+    )
     return cached_json_ok(
         "sync_status",
         lambda: get_connections_status(conn),
@@ -805,22 +1290,21 @@ def get_sync_status():
 @admin_bp.route("/api/sync/extract", methods=["POST"])
 @auth_required("configuracion")
 def run_live_extract():
-    """Ejecuta extracción 100% SOLO LECTURA desde SMueblería, LPPT y fotos hacia la BD local."""
+    """Ejecuta extracción 100% SOLO LECTURA hacia la BD local (exclusivo propietario técnico)."""
     conn = get_db()
     user = g.current_user
-    if user["role"] not in SYNC_EXTRACT_ROLES:
-        raise PermissionDeniedError(
-            "Solo Dirección, Compras o Administrador pueden ejecutar la extracción de datos en vivo."
-        )
+    check_system_owner(user)
 
     data = request.get_json(silent=True) or {}
+    include_drive = bool(data.get("include_drive_photos", True))
     include_local = bool(data.get("include_local_photos", True))
-    include_github = bool(data.get("include_github_photos", True))
+    include_github = bool(data.get("include_github_photos", False))
 
     db_path = current_app.config.get("DB_PATH")
     summary = sync_all_sources(
         db_path=db_path,
         triggered_by=user["username"],
+        include_drive_photos=include_drive,
         include_local_photos=include_local,
         include_github_photos=include_github,
     )
@@ -907,6 +1391,7 @@ DEFAULT_COMMUNICATION_PREFERENCES: List[Dict[str, Any]] = [
 def list_characteristics():
     conn = get_db()
     user = g.current_user
+    can_edit = bool(get_field_access_for_user(conn, user, "characteristics_json")["editable"])
 
     def _build():
         rows = conn.execute(
@@ -915,9 +1400,9 @@ def list_characteristics():
         items = [dict(r) for r in rows]
         for it in items:
             it["active"] = bool(it["active"])
-        return {"characteristics": items, "can_edit": user["role"] == "gerente_comercial"}
+        return {"characteristics": items, "can_edit": can_edit}
 
-    return cached_json_ok("config_characteristics", _build, user, conn=conn)
+    return cached_json_ok("config_characteristics", _build, user, conn=conn, extra_stamp=can_edit)
 
 
 @admin_bp.route("/api/config/characteristics", methods=["POST"])
@@ -1026,14 +1511,15 @@ def save_characteristic():
 def list_top_subcategories():
     conn = get_db()
     user = g.current_user
+    can_edit = bool(get_field_access_for_user(conn, user, "top_subcategory_size")["editable"])
 
     def _build():
         rows = conn.execute(
             "SELECT * FROM top_subcategories ORDER BY category, name"
         ).fetchall()
-        return {"subcategories": [dict(r) for r in rows], "can_edit": user["role"] == "direccion"}
+        return {"subcategories": [dict(r) for r in rows], "can_edit": can_edit}
 
-    return cached_json_ok("config_top_subcategories", _build, user, conn=conn)
+    return cached_json_ok("config_top_subcategories", _build, user, conn=conn, extra_stamp=can_edit)
 
 
 @admin_bp.route("/api/config/top-subcategories", methods=["POST"])
@@ -1091,6 +1577,7 @@ def update_top_subcategory():
 def list_store_exceptions():
     conn = get_db()
     user = g.current_user
+    can_edit = bool(get_field_access_for_user(conn, user, "store_exceptions")["editable"])
 
     def _build():
         rows = conn.execute(
@@ -1110,9 +1597,9 @@ def list_store_exceptions():
         items = [dict(r) for r in rows]
         for it in items:
             it["active"] = bool(it["active"])
-        return {"exceptions": items, "stores": stores, "can_edit": user["role"] == "gerente_comercial"}
+        return {"exceptions": items, "stores": stores, "can_edit": can_edit}
 
-    return cached_json_ok("config_store_exceptions", _build, user, conn=conn)
+    return cached_json_ok("config_store_exceptions", _build, user, conn=conn, extra_stamp=can_edit)
 
 
 @admin_bp.route("/api/config/store-exceptions", methods=["POST"])

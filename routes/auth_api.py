@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, g, jsonify, request, session
 
 from connectors.odoo_adapter import get_odoo_adapter
 from db import now_iso
@@ -13,11 +13,14 @@ from security import (
     ROLE_LABELS,
     ValidationSecurityError,
     authorize_action,
+    can_manage_accounts,
+    change_user_password,
     check_panel_access,
     get_active_delegations,
     get_role_capabilities_matrix,
     get_user_by_id,
     get_user_by_username,
+    is_system_owner,
     public_user_view,
     record_audit,
     verify_personal_password,
@@ -30,10 +33,32 @@ auth_bp = Blueprint("auth_api", __name__)
 
 def _build_user_payload(conn, user):
     delegations = get_active_delegations(conn, user["id"])
-    view = public_user_view(user, active_delegations=delegations)
+    view = public_user_view(user, active_delegations=delegations, conn=conn)
     view["permissions"] = get_role_capabilities_matrix(conn, user)
-    view["is_sandbox"] = get_odoo_adapter().mode == "sandbox"
+    if is_system_owner(user):
+        view["is_sandbox"] = get_odoo_adapter().mode == "sandbox"
     return view
+
+
+def _build_photos_sync_summary():
+    photo_status = get_photo_index().get_status()
+    return {
+        "primary_source": photo_status.get("primary_source", "google_drive"),
+        "mode": photo_status.get("mode", "solo_lectura_drive_ram"),
+        "drive_folder_id": photo_status.get("drive_folder_id"),
+        "drive_configured": bool(photo_status.get("drive_configured")),
+        "drive_indexed_files": int(photo_status.get("drive_indexed_files", 0)),
+        "drive_indexed_skus": int(photo_status.get("drive_indexed_skus", 0)),
+        "drive_finish_files": int(photo_status.get("drive_finish_files", 0)),
+        "drive_last_scan_at": photo_status.get("drive_last_scan_at"),
+        "drive_photos": photo_status.get("drive_photos", {}),
+        "repo": photo_status["repo"],
+        "indexed_files": photo_status["indexed_files"],
+        "indexed_keys": photo_status["indexed_keys"],
+        "indexed_count": photo_status["indexed_files"],
+        "last_sync_at": photo_status["last_sync_at"],
+        "last_error": photo_status["last_error"],
+    }
 
 
 @auth_bp.route("/api/auth/demo-users", methods=["GET"])
@@ -47,7 +72,7 @@ def list_demo_users():
         ).fetchone()[0]
     )
     if real_cnt > 0:
-        return jsonify({"users": [], "real_users_active": True, "sandbox_mode": is_sandbox})
+        return jsonify({"users": [], "real_users_active": True})
 
     rows = conn.execute(
         """
@@ -97,7 +122,7 @@ def login():
         raise AuthenticationFailedError("Usuario o contraseña incorrectos.")
 
     # Bloqueo estricto para asesor_ventas (403)
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
 
     session.clear()
     session["user_id"] = user["id"]
@@ -117,13 +142,49 @@ def login():
     )
     conn.commit()
 
-    return jsonify(
-        {
-            "ok": True,
-            "user": _build_user_payload(conn, user),
-            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
-        }
-    )
+    resp = {
+        "ok": True,
+        "user": _build_user_payload(conn, user),
+        "must_change_password": bool(user.get("must_change_password", 0)),
+    }
+    if is_system_owner(user):
+        resp["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+        resp["photos_sync"] = _build_photos_sync_summary()
+    return jsonify(resp)
+
+
+@auth_bp.route("/api/auth/change-password", methods=["POST"])
+@auth_required(allow_must_change_password=True)
+def change_password():
+    """Cambia la contraseña personal (obligatorio si `must_change_password = 1`, o voluntario).
+
+    Valida contraseña actual (401), exige ≥6 caracteres y distinta a la actual (400),
+    actualiza hash PBKDF2 + `must_change_password = 0` y audita sin texto plano.
+    """
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    current_password = data.get("current_password")
+    if current_password is None:
+        current_password = data.get("old_password")
+    new_password = data.get("new_password")
+    confirm_password = data.get("confirm_password")
+
+    if confirm_password is not None and str(confirm_password) != str(new_password or ""):
+        raise ValidationSecurityError("La confirmación de la nueva contraseña no coincide.")
+
+    result = change_user_password(conn, user, current_password, new_password)
+    conn.commit()
+    invalidate_caches()
+
+    fresh_user = get_user_by_id(conn, int(user["id"])) or user
+    resp = {
+        **result,
+        "user": _build_user_payload(conn, fresh_user),
+    }
+    if is_system_owner(fresh_user):
+        resp["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+    return jsonify(resp)
 
 
 @auth_bp.route("/api/auth/logout", methods=["POST"])
@@ -153,27 +214,20 @@ def me():
     conn = get_db()
     user = get_current_user(conn)
     if not user:
-        return jsonify({"authenticated": False, "user": None, "sandbox_mode": True}), 401
+        return jsonify({"authenticated": False, "user": None}), 401
 
-    check_panel_access(user)
-    photo_status = get_photo_index().get_status()
-    odoo_status = get_odoo_adapter().get_status(conn)
-    return jsonify(
-        {
-            "authenticated": True,
-            "user": _build_user_payload(conn, user),
-            "sandbox_mode": odoo_status["is_sandbox"],
-            "odoo_status": odoo_status,
-            "photos_sync": {
-                "repo": photo_status["repo"],
-                "indexed_files": photo_status["indexed_files"],
-                "indexed_keys": photo_status["indexed_keys"],
-                "indexed_count": photo_status["indexed_files"],
-                "last_sync_at": photo_status["last_sync_at"],
-                "last_error": photo_status["last_error"],
-            },
-        }
-    )
+    check_panel_access(user, conn=conn)
+    resp = {
+        "authenticated": True,
+        "user": _build_user_payload(conn, user),
+        "must_change_password": bool(user.get("must_change_password", 0)),
+    }
+    if is_system_owner(user):
+        odoo_status = get_odoo_adapter().get_status(conn)
+        resp["sandbox_mode"] = odoo_status["is_sandbox"]
+        resp["odoo_status"] = odoo_status
+        resp["photos_sync"] = _build_photos_sync_summary()
+    return jsonify(resp)
 
 
 @auth_bp.route("/api/auth/delegates", methods=["GET"])
@@ -265,8 +319,8 @@ def save_auth_delegate():
         raise ValidationSecurityError(
             "Solo se pueden configurar suplentes de aprobación para Dirección o Gerente comercial."
         )
-    if user["role"] != "administrador" and user["id"] != delegator["id"]:
-        raise PermissionDeniedError("Solo el titular o el administrador pueden configurar esta suplencia.")
+    if not (can_manage_accounts(user) or user["role"] == "administrador" or user["id"] == delegator["id"]):
+        raise PermissionDeniedError("Solo el titular, Dirección o el propietario técnico pueden configurar esta suplencia.")
 
     cur = conn.execute(
         """

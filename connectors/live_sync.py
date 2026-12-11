@@ -8,10 +8,9 @@ y SIN inventar ningún dato faltante ("Si no tienes la información no lo llenes
    - `ObtenerReporteProductosVentas` (histórico real de ventas 24 meses por partida, convertido ÷ 1.16 sin IVA).
 2. LPPT PROVEDORES (Google Sheets scope `spreadsheets.readonly`: `Principal` + `Lista de precio`)
    y `G:\\Mi unidad\\PROYECTOS FINALES\\LPPT\\sheet_data.csv` (solo lectura, omitido limpiamente en nube).
-3. Fotos en 3 niveles (100% SOLO LECTURA, 0 copias):
-   - Prioridad 1: GitHub `ikerreyna3942-debug/MCP-REPOCITORIO/fotos/`.
-   - Prioridad 2: Carpeta local `Cotizacipón` (índice en RAM).
-   - Prioridad 3: Google Drive `COTIZACION_DRIVE_FOLDER_ID` (`drive.readonly`, índice en RAM).
+3. Fotos (100% SOLO LECTURA, 0 copias en disco):
+   - Fuente principal: Google Drive `Cotizacipón` (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, `drive.readonly`, índice en RAM).
+   - Fallback local (solo cuando no hay credenciales Google): carpeta local `Cotizacipón` (índice en RAM).
 4. Odoo 19: mantenido desconectado en modo sandbox hasta que el usuario indique credenciales.
 
 Conserva siempre `users`, `parameters`, `store_capacities`, `saved_views` y la tabla
@@ -623,7 +622,8 @@ def sync_all_sources(
     *,
     triggered_by: str = "sistema",
     include_local_photos: bool = True,
-    include_github_photos: bool = True,
+    include_github_photos: bool = False,
+    include_drive_photos: bool = True,
     include_sales_history: bool = True,
     sales_months: int = 24,
 ) -> Dict[str, Any]:
@@ -687,18 +687,18 @@ def sync_all_sources(
             errors.append({"source": "lppt", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
         # ------------------------------------------------------------------
-        # 3. Fotos (1: GitHub MCP-REPOCITORIO, 2: Cotizacipón local RAM, 3: Google Drive RAM)
+        # 3. Fotos (Fuente principal: Google Drive Cotizacipón `1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`,
+        #    fallback local únicamente si no hay credenciales Google)
         # ------------------------------------------------------------------
         photo_idx = get_photo_index()
         photo_status: Dict[str, Any] = photo_idx.get_status()
         try:
-            if include_github_photos:
-                photo_status = photo_idx.sync_now(include_local=include_local_photos)
-            elif include_local_photos:
-                if photo_status.get("local_fallback_available"):
-                    photo_status = photo_idx.sync_local_index()
-                elif photo_idx.is_drive_configured():
-                    photo_status = photo_idx.sync_drive_index()
+            if include_drive_photos and photo_idx.is_drive_configured():
+                photo_status = photo_idx.sync_drive_index(force=True)
+            elif include_local_photos and photo_status.get("local_fallback_available"):
+                photo_status = photo_idx.sync_local_index(force=True)
+            elif include_github_photos:
+                photo_status = photo_idx.sync_now(include_local=include_local_photos, include_github=True)
         except Exception as exc:
             errors.append({"source": "photos", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
@@ -829,10 +829,11 @@ def sync_all_sources(
             "sales_history_tienda_rows": 0,
             "sales_history_proyecto_rows": 0,
             "sales_peaks_detected": 0,
+            "photos_matched_drive": 0,
+            "photos_matched_drive_with_finish": 0,
+            "photos_matched_local_cotizacion": 0,
             "photos_matched_github": 0,
             "photos_matched_github_with_finish": 0,
-            "photos_matched_local_cotizacion": 0,
-            "photos_matched_drive": 0,
             "photos_without_match": 0,
         }
 
@@ -969,16 +970,18 @@ def sync_all_sources(
             }
             onboarding_ok = 1 if (cost_val > 0 and list_price > 0 and status != "Sin definir") else 0
 
-            # Conteo de fotos (1: GitHub -> 2: Cotizacipón RAM -> 3: Google Drive RAM)
+            # Conteo de fotos (Fuente principal: Google Drive Cotizacipón -> fallback local sin creds Google)
             ph = photo_idx.get_photos_for_product(sku, product_name=name, auto_sync=False)
-            if ph["source"] == "github":
+            if ph["source"] == "google_drive":
+                stats["photos_matched_drive"] += 1
+                if ph["has_finish_photo"]:
+                    stats["photos_matched_drive_with_finish"] += 1
+            elif ph["source"] == "local_cotizacion":
+                stats["photos_matched_local_cotizacion"] += 1
+            elif ph["source"] == "github":
                 stats["photos_matched_github"] += 1
                 if ph["has_finish_photo"]:
                     stats["photos_matched_github_with_finish"] += 1
-            elif ph["source"] == "local_cotizacion":
-                stats["photos_matched_local_cotizacion"] += 1
-            elif ph["source"] == "google_drive":
-                stats["photos_matched_drive"] += 1
             else:
                 stats["photos_without_match"] += 1
 
@@ -1374,12 +1377,15 @@ def sync_all_sources(
                     "elapsed_sec": (lppt_data or {}).get("elapsed_sec", 0),
                 },
                 "photos": {
-                    "github_files": photo_status.get("indexed_files", 0),
-                    "github_keys": photo_status.get("indexed_keys", 0),
-                    "local_cotizacion_files": photo_status.get("local_indexed_files", 0),
-                    "local_cotizacion_skus": photo_status.get("local_indexed_skus", 0),
+                    "primary_source": photo_status.get("primary_source", "google_drive"),
+                    "drive_folder_id": photo_status.get("drive_folder_id", "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"),
                     "drive_files": photo_status.get("drive_indexed_files", 0),
                     "drive_skus": photo_status.get("drive_indexed_skus", 0),
+                    "drive_finish_files": photo_status.get("drive_finish_files", 0),
+                    "local_cotizacion_files": photo_status.get("local_indexed_files", 0),
+                    "local_cotizacion_skus": photo_status.get("local_indexed_skus", 0),
+                    "github_files": photo_status.get("github_indexed_files", 0),
+                    "github_keys": photo_status.get("github_indexed_keys", 0),
                 },
                 "odoo19": {
                     "status": odoo_snapshot.get("status", "sin_credenciales"),
@@ -1494,36 +1500,39 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
                 "csv_metadata_skus": lppt_last.get("csv_metadata_skus", 0),
                 "writes_blocked": True,
             },
-            "github_photos": {
-                "name": "GitHub MCP-REPOCITORIO (fotos)",
+            "drive_photos": {
+                "name": "Google Drive Cotizacipón (fuente principal RAM)",
                 "mode": "solo_lectura",
-                "repo": photos["repo"],
-                "indexed_files": photos["indexed_files"],
-                "indexed_keys": photos["indexed_keys"],
-                "keys_with_finish": photos["keys_with_finish"],
-                "last_sync_at": photos["last_sync_at"],
-                "status": "conectado" if photos["indexed_files"] > 0 else ("error" if photos["last_error"] else "pendiente"),
+                "primary": True,
+                "folder_id": drive_info.get("folder_id", "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"),
+                "scope": drive_info.get("scope", "https://www.googleapis.com/auth/drive.readonly"),
+                "configured": bool(drive_info.get("configured")),
+                "indexed_files": int(drive_info.get("indexed_files", 0)),
+                "indexed_skus": int(drive_info.get("indexed_skus", 0)),
+                "finish_files": int(drive_info.get("finish_files", 0)),
+                "last_scan_at": drive_info.get("last_scan_at"),
+                "status": drive_info.get("status", "sin_credenciales"),
                 "writes_blocked": True,
             },
             "cotizacion_photos": {
-                "name": "Carpeta local Cotizacipón (fallback RAM)",
+                "name": "Carpeta local Cotizacipón (fallback RAM sin credenciales Google)",
                 "mode": "solo_lectura",
                 "available": photos["local_fallback_available"],
                 "indexed_files": photos["local_indexed_files"],
                 "indexed_skus": photos["local_indexed_skus"],
                 "last_scan_at": photos["local_last_scan_at"],
-                "status": "conectado" if photos["local_indexed_files"] > 0 else ("listo" if photos["local_fallback_available"] else "no_disponible"),
+                "status": "conectado" if photos["local_indexed_files"] > 0 else ("fallback" if photos["local_fallback_available"] else "no_disponible"),
                 "writes_blocked": True,
             },
-            "drive_photos": {
-                "name": "Google Drive Cotizacipón (nube RAM)",
+            "github_photos": {
+                "name": "GitHub MCP-REPOCITORIO (legado, inactivo como fuente primaria)",
                 "mode": "solo_lectura",
-                "scope": drive_info.get("scope", "https://www.googleapis.com/auth/drive.readonly"),
-                "configured": bool(drive_info.get("configured")),
-                "indexed_files": int(drive_info.get("indexed_files", 0)),
-                "indexed_skus": int(drive_info.get("indexed_skus", 0)),
-                "last_scan_at": drive_info.get("last_scan_at"),
-                "status": drive_info.get("status", "sin_credenciales"),
+                "repo": photos["repo"],
+                "indexed_files": photos.get("github_indexed_files", 0),
+                "indexed_keys": photos.get("github_indexed_keys", 0),
+                "keys_with_finish": 0,
+                "last_sync_at": None,
+                "status": "inactivo",
                 "writes_blocked": True,
             },
             "odoo19": odoo_ro.get_status(),

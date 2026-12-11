@@ -18,12 +18,16 @@
       this.container = container;
       this._navToken = navToken;
       if (params && params.tab) this.state.tab = params.tab;
+      if (this.state.tab === 'sandbox' && !window.App.isSystemOwner()) {
+        this.state.tab = 'parametros';
+      }
       this.renderShell();
       await this.loadActiveTab();
     },
 
     renderShell() {
       const c = this.container;
+      const isOwner = window.App.isSystemOwner();
       c.innerHTML = `
         <div class="tabs-bar" id="cfg-tabs">
           <button type="button" class="tab-btn ${this.state.tab === 'parametros' ? 'active' : ''}" data-tab="parametros">Parámetros</button>
@@ -32,7 +36,7 @@
           <button type="button" class="tab-btn ${this.state.tab === 'carga' ? 'active' : ''}" data-tab="carga">Carga masiva</button>
           <button type="button" class="tab-btn ${this.state.tab === 'pendientes' ? 'active' : ''}" data-tab="pendientes">Datos pendientes / Sin certificar</button>
           <button type="button" class="tab-btn ${this.state.tab === 'catalogos' ? 'active' : ''}" data-tab="catalogos">Catálogos y comunicados</button>
-          <button type="button" class="tab-btn ${this.state.tab === 'sandbox' ? 'active' : ''}" data-tab="sandbox">Modo sandbox y fotos</button>
+          ${isOwner ? `<button type="button" class="tab-btn ${this.state.tab === 'sandbox' ? 'active' : ''}" data-tab="sandbox">Modo sandbox y fotos</button>` : ''}
         </div>
         <div id="cfg-body">${window.UI.skeleton('table')}</div>
       `;
@@ -92,7 +96,7 @@
                     (p) => `<tr>
                       <td><strong>${window.UI.esc(p.label || p.key)}</strong><div class="prod-sku">${window.UI.esc(p.key)}</div></td>
                       <td><span class="pill">${window.UI.esc(p.scope_type === 'global' ? 'Global' : `${p.scope_type}: ${p.scope_value}`)}</span></td>
-                      <td style="max-width:340px;font-size:12.5px;">${window.UI.esc(p.description || '')}</td>
+                      <td style="max-width:340px;">${window.UI.esc(p.description || '')}</td>
                       <td class="num">
                         ${canEdit ? `<input type="text" class="js-param-val" data-key="${window.UI.esc(p.key)}" data-st="${window.UI.esc(p.scope_type || 'global')}" data-sv="${window.UI.esc(p.scope_value || '')}" value="${window.UI.esc(p.value)}" style="width:110px;text-align:right;">` : `<strong>${window.UI.esc(p.value)}</strong>`}
                       </td>
@@ -165,14 +169,15 @@
       });
     },
 
-    /* ---- 2. Permisos y suplentes ---- */
+    /* ---- 2. Permisos, cuentas, roles y suplentes ---- */
     async renderPermisos(el) {
-      const [uRes, dRes, stRes] = await Promise.all([
-        window.API.getUsers().catch(() => ({ users: [], roles: [] })),
+      const canManageAccounts = window.App.canManageAccounts();
+      const [uRes, dRes, rRes] = await Promise.all([
+        canManageAccounts ? window.API.getUsers().catch(() => ({ users: [], roles: [], stores: [] })) : Promise.resolve(null),
         window.API.getDelegates().catch(() => ({ delegates: [] })),
-        window.API.getStoreExceptions().catch(() => ({ stores: [] })),
+        canManageAccounts ? window.API.getRolePermissions('cfg_roles').catch(() => null) : Promise.resolve(null),
       ]);
-      const users = Array.isArray(uRes) ? uRes : (uRes && uRes.users) || [];
+      const users = (uRes && uRes.users) || [];
       const roles = (uRes && uRes.roles) || [
         { key: 'direccion', label: 'Dirección' },
         { key: 'compras', label: 'Compras' },
@@ -182,62 +187,68 @@
         { key: 'administrador', label: 'Administrador del sistema' },
         { key: 'asesor_ventas', label: 'Asesor de ventas' },
       ];
-      const stores = (stRes && stRes.stores) || [];
+      const stores = (uRes && uRes.stores) || [];
       const delegates = Array.isArray(dRes) ? dRes : (dRes && dRes.delegates) || [];
-      const canManageUsers = window.App.hasRole(['administrador']);
-      const canDelegate = window.App.hasRole(['direccion', 'gerente_comercial', 'administrador']);
+      const canManageUsers = Boolean(canManageAccounts && (!uRes || uRes.can_manage_accounts !== false));
+      const canDelegate = window.App.hasRole(['direccion', 'gerente_comercial']) || canManageUsers;
+
+      const rolePermsList = (rRes && rRes.roles) || [];
+      const catalog = (rRes && rRes.catalog) || { spaces: [], fields: [], actions: [], locked_fields: [] };
+      const selectedRoleKey = this.state.selectedRoleKey || (rolePermsList[0] && rolePermsList[0].role) || 'compras';
+      const selectedRoleObj = rolePermsList.find((x) => x.role === selectedRoleKey) || rolePermsList[0] || null;
+      const usersById = new Map(users.map((u) => [String(u.id), u]));
 
       el.innerHTML = `
         <div class="stack-lg">
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Usuarios y roles</h3></div>
-            <div class="data-table-wrap">
-              <table class="data-table">
-                <thead><tr><th>Usuario</th><th>Nombre</th><th>Rol</th><th>Tienda</th><th>Estado</th>${canManageUsers ? '<th>Acción</th>' : ''}</tr></thead>
-                <tbody>
-                  ${users
-                    .map(
-                      (u) => `<tr>
-                        <td><strong>${window.UI.esc(u.username)}</strong></td>
-                        <td>${window.UI.esc(u.full_name || '')}</td>
-                        <td>
-                          ${
-                            canManageUsers
-                              ? `<select class="js-u-role" data-uid="${window.UI.esc(u.id)}">${roles.map((ro) => `<option value="${window.UI.esc(ro.key)}" ${u.role === ro.key ? 'selected' : ''}>${window.UI.esc(ro.label)}</option>`).join('')}</select>`
-                              : `<span class="pill">${window.UI.esc(u.role_label || u.role)}</span>`
-                          }
-                        </td>
-                        <td>
-                          ${
-                            canManageUsers
-                              ? `<select class="js-u-store" data-uid="${window.UI.esc(u.id)}"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}" ${String(u.store_id || '') === String(s.id) ? 'selected' : ''}>${window.UI.esc(s.name)}</option>`).join('')}</select>`
-                              : window.UI.esc(u.store_name || 'Todas')
-                          }
-                        </td>
-                        <td>
-                          ${
-                            canManageUsers
-                              ? `<select class="js-u-active" data-uid="${window.UI.esc(u.id)}"><option value="1" ${u.active !== false ? 'selected' : ''}>Activo</option><option value="0" ${u.active === false ? 'selected' : ''}>Inactivo</option></select>`
-                              : (u.active !== false ? window.UI.semBadge('verde', 'Activo') : window.UI.semBadge('gris', 'Inactivo'))
-                          }
-                        </td>
-                        ${
-                          canManageUsers
-                            ? `<td><button type="button" class="btn btn-xs btn-primary js-save-user" data-uid="${window.UI.esc(u.id)}" data-uname="${window.UI.esc(u.username)}">Guardar</button></td>`
-                            : ''
-                        }
-                      </tr>`
-                    )
-                    .join('')}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          ${
+            canManageUsers
+              ? `<div class="card">
+                  <div class="card-header">
+                    <h3 class="card-title">Usuarios y cuentas</h3>
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-new-user">Nuevo usuario</button>
+                  </div>
+                  <div class="data-table-wrap">
+                    <table class="data-table">
+                      <thead><tr><th>Correo</th><th>Nombre</th><th>Rol</th><th>Tienda</th><th>Estado</th><th>Acción</th></tr></thead>
+                      <tbody>
+                        ${users
+                          .map(
+                            (u) => `<tr>
+                              <td>
+                                <strong>${window.UI.esc(u.username)}</strong>
+                                ${u.alt_email ? `<div class="prod-sku">${window.UI.esc(u.alt_email)}</div>` : ''}
+                                ${u.must_change_password ? '<span class="pill">Cambio pendiente</span>' : ''}
+                              </td>
+                              <td>${window.UI.esc(u.full_name || '')}</td>
+                              <td><select class="js-u-role" data-uid="${window.UI.esc(u.id)}">${roles.map((ro) => `<option value="${window.UI.esc(ro.key)}" ${u.role === ro.key ? 'selected' : ''}>${window.UI.esc(ro.label)}</option>`).join('')}</select></td>
+                              <td><select class="js-u-store" data-uid="${window.UI.esc(u.id)}"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}" ${String(u.store_id || '') === String(s.id) ? 'selected' : ''}>${window.UI.esc(s.name)}</option>`).join('')}</select></td>
+                              <td><select class="js-u-active" data-uid="${window.UI.esc(u.id)}"><option value="1" ${u.active !== false ? 'selected' : ''}>Activo</option><option value="0" ${u.active === false ? 'selected' : ''}>Inactivo</option></select></td>
+                              <td><div class="row-gap">
+                                <button type="button" class="btn btn-xs btn-primary js-save-user" data-uid="${window.UI.esc(u.id)}" data-uname="${window.UI.esc(u.username)}">Guardar</button>
+                                <button type="button" class="btn btn-xs js-edit-user" data-uid="${window.UI.esc(u.id)}">Editar cuenta</button>
+                                <button type="button" class="btn btn-xs js-reset-pass" data-uid="${window.UI.esc(u.id)}" data-uname="${window.UI.esc(u.username)}">Restablecer clave</button>
+                                <button type="button" class="btn btn-xs js-user-perms" data-uid="${window.UI.esc(u.id)}">Permisos</button>
+                              </div></td>
+                            </tr>`
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          ${
+            canManageUsers && selectedRoleObj
+              ? this.renderRolePermissionsCard(rolePermsList, selectedRoleObj, catalog)
+              : ''
+          }
 
           <div class="card">
             <div class="card-header"><h3 class="card-title">Suplentes de aprobación</h3></div>
             ${
-              canDelegate
+              canDelegate && users.length
                 ? `<div class="three-col-grid" style="margin-bottom:14px;">
                     <div class="field-group">
                       <label for="del-user">Suplente</label>
@@ -282,6 +293,18 @@
         </div>
       `;
 
+      const newUserBtn = el.querySelector('#btn-new-user');
+      if (newUserBtn) {
+        newUserBtn.addEventListener('click', () => this.openNewUserModal(roles, stores, () => this.renderPermisos(el)));
+      }
+
+      el.querySelectorAll('.js-edit-user').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const u = usersById.get(String(btn.getAttribute('data-uid')));
+          if (u) this.openEditUserModal(u, roles, stores, () => this.renderPermisos(el));
+        });
+      });
+
       el.querySelectorAll('.js-save-user').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const uid = btn.getAttribute('data-uid');
@@ -311,6 +334,62 @@
           }
         });
       });
+
+      el.querySelectorAll('.js-reset-pass').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.openResetPasswordModal(btn.getAttribute('data-uid'), btn.getAttribute('data-uname'), () => this.renderPermisos(el));
+        });
+      });
+
+      el.querySelectorAll('.js-user-perms').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const u = usersById.get(String(btn.getAttribute('data-uid')));
+          if (u) this.openUserCustomPermissionsModal(u, catalog, () => this.renderPermisos(el));
+        });
+      });
+
+      const roleSel = el.querySelector('#rp-role-select');
+      if (roleSel) {
+        roleSel.addEventListener('change', () => {
+          this.state.selectedRoleKey = roleSel.value;
+          this.renderPermisos(el);
+        });
+      }
+
+      const saveRoleBtn = el.querySelector('#rp-save-btn');
+      if (saveRoleBtn && selectedRoleObj) {
+        saveRoleBtn.addEventListener('click', async () => {
+          const spaces = Array.from(el.querySelectorAll('.js-rp-space:checked')).map((c) => c.value);
+          const fields = Array.from(el.querySelectorAll('.js-rp-field:checked')).map((c) => c.value);
+          const actions = Array.from(el.querySelectorAll('.js-rp-action:checked')).map((c) => c.value);
+          const capabilities = {
+            fields,
+            actions,
+            can_access_panel: Boolean(el.querySelector('#rp-flag-panel') && el.querySelector('#rp-flag-panel').checked),
+            hide_financials: Boolean(el.querySelector('#rp-flag-fin') && el.querySelector('#rp-flag-fin').checked),
+            own_store_only: Boolean(el.querySelector('#rp-flag-store') && el.querySelector('#rp-flag-store').checked),
+          };
+          const auth = await window.App.promptProtectedAction({
+            title: `Guardar permisos del rol · ${selectedRoleObj.role_label || selectedRoleObj.role}`,
+            summaryHtml: `Espacios: <strong>${spaces.length}</strong> · Campos: <strong>${fields.length}</strong> · Acciones: <strong>${actions.length}</strong>.`,
+            confirmLabel: 'Guardar permisos',
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveRolePermissions({
+              role: selectedRoleObj.role,
+              spaces,
+              capabilities,
+              password: auth.password,
+              reason: auth.reason,
+            });
+            window.App.toast('Permisos del rol actualizados.', 'success');
+            this.renderPermisos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
 
       el.querySelectorAll('.js-deact-del').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -357,6 +436,306 @@
           }
         });
       }
+    },
+
+    renderRolePermissionsCard(rolePermsList, roleObj, catalog) {
+      const caps = roleObj.capabilities || {};
+      const spSet = new Set(roleObj.spaces || []);
+      const fldSet = new Set(caps.fields || []);
+      const actSet = new Set(caps.actions || []);
+      const lockedSet = new Set(catalog.locked_fields || []);
+      const itemKey = (it) => (typeof it === 'object' && it ? (it.key || it.id || it.name) : String(it));
+      const itemLabel = (it) => (typeof it === 'object' && it ? (it.label || it.name || it.key) : String(it));
+
+      return `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Permisos por rol</h3>
+            <div class="row-gap">
+              <select id="rp-role-select">
+                ${rolePermsList.map((r) => `<option value="${window.UI.esc(r.role)}" ${r.role === roleObj.role ? 'selected' : ''}>${window.UI.esc(r.role_label || r.role)}</option>`).join('')}
+              </select>
+              <button type="button" class="btn btn-sm btn-primary" id="rp-save-btn">Guardar permisos</button>
+            </div>
+          </div>
+
+          <div class="row-gap" style="margin-bottom:14px;">
+            <label class="col-picker-item"><input type="checkbox" id="rp-flag-panel" ${caps.can_access_panel !== false ? 'checked' : ''}><span>Acceso al panel</span></label>
+            <label class="col-picker-item"><input type="checkbox" id="rp-flag-fin" ${caps.hide_financials ? 'checked' : ''}><span>Ocultar información financiera</span></label>
+            <label class="col-picker-item"><input type="checkbox" id="rp-flag-store" ${caps.own_store_only ? 'checked' : ''}><span>Solo su propia tienda</span></label>
+          </div>
+
+          <div class="stack-md">
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Espacios</div>
+              <div class="col-picker-grid">
+                ${(catalog.spaces || []).map((s) => {
+                  const k = itemKey(s);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-rp-space" value="${window.UI.esc(k)}" ${spSet.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(s))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Campos editables</div>
+              <div class="col-picker-grid">
+                ${(catalog.fields || []).filter((f) => !lockedSet.has(itemKey(f))).map((f) => {
+                  const k = itemKey(f);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-rp-field" value="${window.UI.esc(k)}" ${fldSet.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(f))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Acciones</div>
+              <div class="col-picker-grid">
+                ${(catalog.actions || []).map((a) => {
+                  const k = itemKey(a);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-rp-action" value="${window.UI.esc(k)}" ${actSet.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(a))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    },
+
+    openNewUserModal(roles, stores, onDone) {
+      window.App.openModal({
+        title: 'Nuevo usuario',
+        wide: true,
+        bodyHtml: `
+          <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group"><label>Correo *</label><input type="text" id="nu-user" required></div>
+            <div class="field-group"><label>Nombre completo *</label><input type="text" id="nu-name" required></div>
+            <div class="field-group"><label>Correo alterno</label><input type="text" id="nu-alt"></div>
+            <div class="field-group"><label>Rol *</label><select id="nu-role">${roles.map((r) => `<option value="${window.UI.esc(r.key)}">${window.UI.esc(r.label)}</option>`).join('')}</select></div>
+            <div class="field-group"><label>Tienda</label><select id="nu-store"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}">${window.UI.esc(s.name)}</option>`).join('')}</select></div>
+            <div class="field-group"><label for="nu-pass">Contraseña temporal *</label>${window.UI.passwordInput('nu-pass', 'value="1234" autocomplete="new-password" required')}</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="nu-must-change" checked> Exigir cambio de contraseña al iniciar</label>
+          <div class="field-group"><label for="nu-reason">Motivo (una línea, obligatorio)</label><input type="text" id="nu-reason" required></div>
+          <div class="field-group"><label for="nu-admin-pass">Tu contraseña personal</label>${window.UI.passwordInput('nu-admin-pass', 'autocomplete="current-password" required')}</div>
+          <div id="nu-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="nu-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="nu-save">Crear usuario</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#nu-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#nu-save').addEventListener('click', async () => {
+            const payload = {
+              username: d.querySelector('#nu-user').value.trim().toLowerCase(),
+              full_name: d.querySelector('#nu-name').value.trim(),
+              alt_email: d.querySelector('#nu-alt').value.trim().toLowerCase() || null,
+              role: d.querySelector('#nu-role').value,
+              store_id: d.querySelector('#nu-store').value ? Number(d.querySelector('#nu-store').value) : null,
+              new_password: d.querySelector('#nu-pass').value,
+              must_change_password: d.querySelector('#nu-must-change').checked,
+              reason: d.querySelector('#nu-reason').value.trim(),
+              password: d.querySelector('#nu-admin-pass').value,
+            };
+            const errEl = d.querySelector('#nu-err');
+            if (!payload.username || !payload.full_name || !payload.new_password || !payload.reason || !payload.password) {
+              errEl.textContent = 'Completa todos los campos obligatorios.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await window.API.saveUser(payload);
+              window.App.closeModal();
+              window.App.toast('Usuario creado.', 'success');
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    openEditUserModal(u, roles, stores, onDone) {
+      window.App.openModal({
+        title: `Editar cuenta · ${u.username}`,
+        wide: true,
+        bodyHtml: `
+          <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group"><label for="eu-user">Correo *</label><input type="text" id="eu-user" value="${window.UI.esc(u.username)}" required></div>
+            <div class="field-group"><label for="eu-name">Nombre completo *</label><input type="text" id="eu-name" value="${window.UI.esc(u.full_name || '')}" required></div>
+            <div class="field-group"><label for="eu-alt">Correo alterno</label><input type="text" id="eu-alt" value="${window.UI.esc(u.alt_email || '')}"></div>
+            <div class="field-group"><label for="eu-role">Rol *</label><select id="eu-role">${roles.map((r) => `<option value="${window.UI.esc(r.key)}" ${u.role === r.key ? 'selected' : ''}>${window.UI.esc(r.label)}</option>`).join('')}</select></div>
+            <div class="field-group"><label for="eu-store">Tienda</label><select id="eu-store"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}" ${String(u.store_id || '') === String(s.id) ? 'selected' : ''}>${window.UI.esc(s.name)}</option>`).join('')}</select></div>
+            <div class="field-group"><label for="eu-active">Estado</label><select id="eu-active"><option value="1" ${u.active !== false ? 'selected' : ''}>Activo</option><option value="0" ${u.active === false ? 'selected' : ''}>Inactivo</option></select></div>
+            <div class="field-group"><label for="eu-pass">Nueva contraseña (opcional)</label>${window.UI.passwordInput('eu-pass', 'autocomplete="new-password"')}</div>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="eu-must-change" ${u.must_change_password ? 'checked' : ''}> Exigir cambio de contraseña al iniciar</label>
+          <div class="field-group"><label for="eu-reason">Motivo (una línea, obligatorio)</label><input type="text" id="eu-reason" required></div>
+          <div class="field-group"><label for="eu-admin-pass">Tu contraseña personal</label>${window.UI.passwordInput('eu-admin-pass', 'autocomplete="current-password" required')}</div>
+          <div id="eu-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="eu-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="eu-save">Guardar cambios</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#eu-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#eu-save').addEventListener('click', async () => {
+            const payload = {
+              id: Number(u.id),
+              username: d.querySelector('#eu-user').value.trim().toLowerCase(),
+              full_name: d.querySelector('#eu-name').value.trim(),
+              alt_email: d.querySelector('#eu-alt').value.trim().toLowerCase(),
+              role: d.querySelector('#eu-role').value,
+              store_id: d.querySelector('#eu-store').value ? Number(d.querySelector('#eu-store').value) : null,
+              active: d.querySelector('#eu-active').value === '1',
+              must_change_password: d.querySelector('#eu-must-change').checked,
+              reason: d.querySelector('#eu-reason').value.trim(),
+              password: d.querySelector('#eu-admin-pass').value,
+            };
+            const np = d.querySelector('#eu-pass').value;
+            if (np) payload.new_password = np;
+            const errEl = d.querySelector('#eu-err');
+            if (!payload.username || !payload.full_name || !payload.reason || !payload.password) {
+              errEl.textContent = 'Completa correo, nombre, motivo y tu contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await window.API.saveUser(payload);
+              window.App.closeModal();
+              window.App.toast('Cuenta actualizada.', 'success');
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    openResetPasswordModal(uid, uname, onDone) {
+      window.App.openModal({
+        title: `Restablecer contraseña · ${uname}`,
+        bodyHtml: `
+          <div class="field-group"><label for="rst-temp">Nueva contraseña temporal</label>${window.UI.passwordInput('rst-temp', 'value="1234" autocomplete="new-password" required')}</div>
+          <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="rst-must" checked> Exigir cambio de contraseña al iniciar</label>
+          <div class="field-group"><label for="rst-reason">Motivo (una línea, obligatorio)</label><input type="text" id="rst-reason" required></div>
+          <div class="field-group"><label for="rst-admin-pass">Tu contraseña personal</label>${window.UI.passwordInput('rst-admin-pass', 'autocomplete="current-password" required')}</div>
+          <div id="rst-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="rst-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="rst-ok">Restablecer</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#rst-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#rst-ok').addEventListener('click', async () => {
+            const temp_password = d.querySelector('#rst-temp').value;
+            const must_change_password = d.querySelector('#rst-must').checked;
+            const reason = d.querySelector('#rst-reason').value.trim();
+            const password = d.querySelector('#rst-admin-pass').value;
+            const errEl = d.querySelector('#rst-err');
+            if (!temp_password || !reason || !password) {
+              errEl.textContent = 'Completa contraseña temporal, motivo y tu contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await window.API.resetUserPassword(uid, { temp_password, must_change_password, password, reason });
+              window.App.closeModal();
+              window.App.toast('Contraseña restablecida.', 'success');
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    openUserCustomPermissionsModal(u, catalog, onDone) {
+      const cp = (u && u.custom_permissions) || {};
+      const addSpaces = new Set(cp.spaces_add || cp.spaces || []);
+      const addFields = new Set(cp.fields_add || cp.fields || []);
+      const addActions = new Set(cp.actions_add || cp.actions || []);
+      const lockedSet = new Set(catalog.locked_fields || []);
+      const itemKey = (it) => (typeof it === 'object' && it ? (it.key || it.id || it.name) : String(it));
+      const itemLabel = (it) => (typeof it === 'object' && it ? (it.label || it.name || it.key) : String(it));
+
+      window.App.openModal({
+        title: `Permisos específicos · ${u.username}`,
+        wide: true,
+        bodyHtml: `
+          <div class="stack-md">
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Espacios adicionales</div>
+              <div class="col-picker-grid">
+                ${(catalog.spaces || []).map((s) => {
+                  const k = itemKey(s);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-ucp-space" value="${window.UI.esc(k)}" ${addSpaces.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(s))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Campos adicionales</div>
+              <div class="col-picker-grid">
+                ${(catalog.fields || []).filter((f) => !lockedSet.has(itemKey(f))).map((f) => {
+                  const k = itemKey(f);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-ucp-field" value="${window.UI.esc(k)}" ${addFields.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(f))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+            <div>
+              <div style="font-weight:600;margin-bottom:6px;">Acciones adicionales</div>
+              <div class="col-picker-grid">
+                ${(catalog.actions || []).map((a) => {
+                  const k = itemKey(a);
+                  return `<label class="col-picker-item"><input type="checkbox" class="js-ucp-action" value="${window.UI.esc(k)}" ${addActions.has(k) ? 'checked' : ''}><span>${window.UI.esc(itemLabel(a))}</span></label>`;
+                }).join('')}
+              </div>
+            </div>
+            <div class="field-group"><label>Motivo (una línea, obligatorio)</label><input type="text" id="ucp-reason" required></div>
+            <div class="field-group"><label for="ucp-pass">Tu contraseña personal</label>${window.UI.passwordInput('ucp-pass', 'autocomplete="current-password" required')}</div>
+            <div id="ucp-err" class="form-error hidden"></div>
+          </div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="ucp-clear">Restablecer a rol</button>
+          <button type="button" class="btn" id="ucp-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="ucp-save">Guardar permisos</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#ucp-cancel').addEventListener('click', () => window.App.closeModal());
+          const submit = async (custom_permissions) => {
+            const reason = d.querySelector('#ucp-reason').value.trim();
+            const password = d.querySelector('#ucp-pass').value;
+            const errEl = d.querySelector('#ucp-err');
+            if (!reason || !password) {
+              errEl.textContent = 'Captura motivo y contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await window.API.saveUser({ id: Number(u.id), custom_permissions, password, reason });
+              window.App.closeModal();
+              window.App.toast('Permisos del usuario actualizados.', 'success');
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          };
+          d.querySelector('#ucp-clear').addEventListener('click', () => submit({}));
+          d.querySelector('#ucp-save').addEventListener('click', () => {
+            const spaces_add = Array.from(d.querySelectorAll('.js-ucp-space:checked')).map((c) => c.value);
+            const fields_add = Array.from(d.querySelectorAll('.js-ucp-field:checked')).map((c) => c.value);
+            const actions_add = Array.from(d.querySelectorAll('.js-ucp-action:checked')).map((c) => c.value);
+            submit({ spaces_add, fields_add, actions_add });
+          });
+        },
+      });
     },
 
     /* ---- 3. Bitácora inalterable ---- */
@@ -450,7 +829,7 @@
                   </div>
                   <div class="field-group">
                     <label for="imp-pass">Contraseña personal</label>
-                    <input type="password" id="imp-pass" required>
+                    ${window.UI.passwordInput('imp-pass', 'autocomplete="current-password" required')}
                   </div>
                   <div id="imp-result"></div>
                   <div><button type="button" class="btn btn-primary btn-sm" id="imp-submit">Importar archivo</button></div>
@@ -848,8 +1227,12 @@
       }
     },
 
-    /* ---- 6. Modo sandbox, conexiones solo lectura y fotos ---- */
+    /* ---- 6. Modo sandbox, conexiones solo lectura y fotos (exclusivo propietario técnico) ---- */
     async renderSandbox(el) {
+      if (!window.App.isSystemOwner()) {
+        el.innerHTML = '<div class="empty-state"><div class="empty-state-title">Acceso restringido</div></div>';
+        return;
+      }
       const [syncRes, sbRes] = await Promise.all([
         window.API.getSyncStatus('cfg_sync').catch(() => null),
         window.API.getSandboxLog('cfg_tab').catch(() => ({})),
@@ -860,9 +1243,15 @@
       const stats = (lastRun && lastRun.summary && lastRun.summary.stats) || {};
       const ps = (sbRes && sbRes.photos_sync) || {};
       const docs = Array.isArray(sbRes && sbRes.docs) ? sbRes.docs : [];
-      const canExtract = window.App.hasRole(['direccion', 'compras', 'administrador']);
+      const canExtract = window.App.isSystemOwner();
 
+      const dp = conns.drive_photos || ps.drive_photos || {};
       const connRows = [
+        {
+          name: dp.name || 'Google Drive Cotizacipón (fuente principal de fotos)',
+          status: dp.status || (ps.drive_configured ? 'conectado' : 'pendiente'),
+          detail: `Carpeta ${dp.folder_id || ps.drive_folder_id || '1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg'} · ${window.UI.num(dp.indexed_files ?? ps.drive_indexed_files ?? 0, 0)} archivos · ${window.UI.num(dp.indexed_skus ?? ps.drive_indexed_skus ?? 0, 0)} claves`,
+        },
         {
           name: (conns.smuebleria && conns.smuebleria.name) || 'SMueblería ERP',
           status: (conns.smuebleria && conns.smuebleria.status) || 'sin_datos',
@@ -878,14 +1267,9 @@
             : '—',
         },
         {
-          name: (conns.github_photos && conns.github_photos.name) || 'GitHub MCP-REPOCITORIO (fotos)',
-          status: (conns.github_photos && conns.github_photos.status) || 'pendiente',
-          detail: `${window.UI.esc((conns.github_photos && conns.github_photos.repo) || ps.repo || 'ikerreyna3942-debug/MCP-REPOCITORIO')} · ${window.UI.num((conns.github_photos && conns.github_photos.indexed_files) || ps.indexed_count || 0, 0)} archivos`,
-        },
-        {
-          name: (conns.cotizacion_photos && conns.cotizacion_photos.name) || 'Carpeta local Cotizacipón (RAM)',
+          name: (conns.cotizacion_photos && conns.cotizacion_photos.name) || 'Carpeta local Cotizacipón (respaldo RAM)',
           status: (conns.cotizacion_photos && conns.cotizacion_photos.status) || 'listo',
-          detail: `${window.UI.num((conns.cotizacion_photos && conns.cotizacion_photos.indexed_files) || ps.local_indexed_files || 0, 0)} archivos en RAM · ${window.UI.num(stats.photos_matched_local_cotizacion || 0, 0)} claves empatadas`,
+          detail: `${window.UI.num((conns.cotizacion_photos && conns.cotizacion_photos.indexed_files) || ps.local_indexed_files || 0, 0)} archivos en RAM`,
         },
         {
           name: 'Odoo 19',
@@ -908,7 +1292,7 @@
             <div class="card-header">
               <div>
                 <h3 class="card-title">Conexiones en solo lectura y modo sandbox</h3>
-                <div class="muted" style="font-size:12px;">Extracción externa en solo lectura · Escrituras externas bloqueadas (sandbox local)</div>
+                <div class="muted" style="">Extracción externa en solo lectura · Escrituras externas bloqueadas (sandbox local)</div>
               </div>
               <div class="row-gap">
                 ${canExtract ? '<button type="button" class="btn btn-sm btn-primary" id="sb-extract-live">Extraer datos en vivo</button>' : ''}
@@ -940,7 +1324,7 @@
                         <td><strong>${window.UI.esc(r.name)}</strong></td>
                         <td><span class="pill">Solo lectura</span></td>
                         <td>${statusBadge(r.status)}</td>
-                        <td style="font-size:12.5px;">${window.UI.esc(r.detail)}</td>
+                        <td style="">${window.UI.esc(r.detail)}</td>
                       </tr>`
                     )
                     .join('')}
@@ -962,7 +1346,7 @@
                           <td><span class="pill">${window.UI.esc(d.doc_type || d.type)}</span></td>
                           <td><strong>${window.UI.esc(d.ref || d.id)}</strong></td>
                           <td>${window.UI.esc(d.username || '')}</td>
-                          <td style="font-size:12px;">${window.UI.esc(typeof d.payload === 'string' ? d.payload : JSON.stringify(d.summary || d.payload || ''))}</td>
+                          <td style="">${window.UI.esc(typeof d.payload === 'string' ? d.payload : JSON.stringify(d.summary || d.payload || ''))}</td>
                         </tr>`
                       )
                       .join('')}</tbody>
@@ -994,7 +1378,7 @@
         try {
           const r = await window.API.syncPhotos();
           window.App.toast(
-            `Fotos sincronizadas: ${window.UI.num(r.matched_products ?? 0, 0)} productos (${window.UI.num(r.matched_github ?? 0, 0)} GitHub · ${window.UI.num(r.matched_local ?? 0, 0)} Cotizacipón).`,
+            `Fotos sincronizadas: ${window.UI.num(r.matched_products ?? 0, 0)} productos (${window.UI.num(r.matched_drive ?? 0, 0)} Google Drive Cotizacipón).`,
             'success'
           );
           await this.renderSandbox(el);

@@ -126,6 +126,13 @@
           typeof window.App.onUnauthorized === 'function'
         ) {
           window.App.onUnauthorized();
+        } else if (
+          resp.status === 403 &&
+          err.code === 'password_change_required' &&
+          window.App &&
+          typeof window.App.showForcePasswordChange === 'function'
+        ) {
+          window.App.showForcePasswordChange();
         }
         throw err;
       }
@@ -218,6 +225,9 @@
     login(username, password) { return this.post('/api/auth/login', { username, password }); },
     logout() { return this.post('/api/auth/logout', {}); },
     me() { return this.get('/api/me', null, { cache: false }); },
+    changePassword(current_password, new_password, confirm_password) {
+      return this.post('/api/auth/change-password', { current_password, new_password, confirm_password });
+    },
 
     /* ---- Inicio y Panel Maestro ---- */
     getInicio(key) { return key ? this.getCancellable(key, '/api/inicio') : this.get('/api/inicio'); },
@@ -292,6 +302,9 @@
     updateParameter(payload) { return this.post('/api/config/parameters/update', payload); },
     getUsers() { return this.get('/api/config/users'); },
     saveUser(payload) { return this.post('/api/config/users', payload); },
+    resetUserPassword(userId, payload) { return this.post(`/api/config/users/${encodeURIComponent(userId)}/reset-password`, payload); },
+    getRolePermissions(key) { return key ? this.getCancellable(key, '/api/config/roles') : this.get('/api/config/roles'); },
+    saveRolePermissions(payload) { return this.post('/api/config/roles', payload); },
     getDelegates() { return this.get('/api/config/delegates'); },
     saveDelegate(payload) { return this.post('/api/config/delegates', payload); },
     getAuditLog(params, key) { return key ? this.getCancellable(key, '/api/config/audit-log', params) : this.get('/api/config/audit-log', params); },
@@ -429,6 +442,17 @@
       return `<div class="dual-photos"${pidAttr}>
         <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto del producto">${imgProd}</div>
         <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto de la tela o acabado">${imgFinish}<span class="thumb-tag">Tela</span></div>
+      </div>`;
+    },
+
+    EYE_OPEN_SVG: '<svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>',
+    EYE_OFF_SVG: '<svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.82 21.82 0 0 1-3.17 4.22"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+
+    passwordInput(id, extraAttrs) {
+      const attrs = extraAttrs ? ` ${extraAttrs}` : '';
+      return `<div class="password-field">
+        <input type="password" id="${this.esc(id)}"${attrs}>
+        <button type="button" class="password-toggle-btn" data-target="${this.esc(id)}" aria-label="Mostrar contraseña" aria-pressed="false">${this.EYE_OPEN_SVG}</button>
       </div>`;
     },
 

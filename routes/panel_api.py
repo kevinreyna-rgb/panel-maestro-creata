@@ -41,7 +41,9 @@ from security import (
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
+    check_system_owner,
     get_field_access_for_user,
+    is_system_owner,
     record_audit,
     record_bulk_audit,
     sanitize_payload_for_user,
@@ -758,15 +760,17 @@ def get_inicio():
             by_id = {c["id"]: c for c in all_cards}
             cards = [by_id[cid] for cid in wanted if cid in by_id]
 
-        return {
+        out_inicio = {
             "role": role,
             "as_of_date": pipe["as_of"],
-            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
             "kpis": kpis,
             "overdue_orders": [] if role == "gerente_tienda" else overdue_orders,
             "cards": cards,
             "store_home": store_home,
         }
+        if is_system_owner(user):
+            out_inicio["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+        return out_inicio
 
     return cached_json_ok("inicio", _build, user, conn=conn)
 
@@ -783,7 +787,12 @@ def get_panel():
     qs_key = "&".join(f"{k}={v}" for k, v in sorted(request.args.items()))
     can_undo = len(_UNDO_STACK.get(user["id"], [])) > 0
     photo_st = get_photo_index().get_status()
-    photo_stamp = (photo_st.get("last_sync_at"), photo_st.get("local_last_scan_at"))
+    photo_stamp = (
+        photo_st.get("drive_last_scan_at"),
+        photo_st.get("drive_indexed_files"),
+        photo_st.get("local_last_scan_at"),
+        photo_st.get("last_sync_at"),
+    )
 
     def _build():
         cached_rows, sku_by_id, budgets = get_cached_panel_rows(conn)
@@ -841,9 +850,8 @@ def get_panel():
             "stores": stores_list,
         }
 
-        return {
+        out_panel = {
             "tab": request.args.get("tab", "panel_maestro"),
-            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
             "top_bar": top_bar,
             "columns": _build_columns_for_user(conn, user),
             "rows": paged_rows,
@@ -857,6 +865,9 @@ def get_panel():
             "filter_options": filter_options,
             "can_undo": can_undo,
         }
+        if is_system_owner(user):
+            out_panel["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+        return out_panel
 
     return cached_json_ok(
         f"panel:{qs_key}",
@@ -1640,22 +1651,36 @@ def export_panel_excel():
 
 
 # ---------------------------------------------------------------------------
-# 9. Fotos en solo lectura desde GitHub MCP-REPOCITORIO y streaming local en RAM
+# 9. Fotos 100% SOLO LECTURA: Google Drive Cotizacipón (principal) y fallback local RAM
 # ---------------------------------------------------------------------------
 
 @panel_bp.route("/api/photos/sync", methods=["POST"])
-@auth_required()
+@auth_required("configuracion")
 def sync_github_photos():
+    """Sincroniza en solo lectura el índice de fotos (Google Drive Cotizacipón como fuente primaria).
+
+    Exclusivo del propietario técnico del sistema (Kevin Reyna).
+    """
     conn = get_db()
     user = g.current_user
+    check_system_owner(user)
     data = request.get_json(silent=True) or {}
-    include_local = bool(data.get("include_local", True))
+    include_drive = bool(data.get("include_drive", True))
+    include_local = bool(data.get("include_local", False))
+    include_github = bool(data.get("include_github", False))
+    force = bool(data.get("force", True))
 
     idx = get_photo_index()
-    status = idx.sync_now(timeout=12.0, include_local=include_local)
+    status = idx.sync_now(
+        timeout=12.0,
+        include_drive=include_drive,
+        include_local=include_local,
+        include_github=include_github,
+        force=force,
+    )
     invalidate_caches()
 
-    # Contar cuántos productos del catálogo hacen match en vivo (Prioridad 1 GitHub / Prioridad 2 Cotizacipón)
+    # Contar cuántos productos del catálogo hacen match en vivo (Prioridad 1 Drive Cotizacipón / Prioridad 2 Fallback local)
     prods = conn.execute("SELECT sku, photo_key, supplier_sku, name FROM products WHERE archived = 0").fetchall()
     matched = 0
     matched_github = 0
@@ -1672,18 +1697,27 @@ def sync_github_photos():
         )
         if info.get("has_product_photo"):
             matched += 1
-            if info.get("source") == "github":
-                matched_github += 1
+            if info.get("source") == "google_drive":
+                matched_drive += 1
             elif info.get("source") == "local_cotizacion":
                 matched_local += 1
-            elif info.get("source") == "google_drive":
-                matched_drive += 1
+            elif info.get("source") == "github":
+                matched_github += 1
         if info.get("has_finish_photo"):
             matched_finish += 1
 
     return json_ok(
         {
             "ok": True,
+            "primary_source": status.get("primary_source", "google_drive"),
+            "mode": status.get("mode", "solo_lectura_drive_ram"),
+            "drive_folder_id": status.get("drive_folder_id"),
+            "drive_configured": bool(status.get("drive_configured")),
+            "drive_indexed_files": int(status.get("drive_indexed_files", 0)),
+            "drive_indexed_skus": int(status.get("drive_indexed_skus", 0)),
+            "drive_finish_files": int(status.get("drive_finish_files", 0)),
+            "drive_last_scan_at": status.get("drive_last_scan_at"),
+            "drive_photos": status.get("drive_photos", {}),
             "repo": status["repo"],
             "indexed_count": status["indexed_files"],
             "indexed_files": status["indexed_files"],
@@ -1692,11 +1726,10 @@ def sync_github_photos():
             "local_indexed_files": status.get("local_indexed_files", 0),
             "local_indexed_skus": status.get("local_indexed_skus", 0),
             "local_last_scan_at": status.get("local_last_scan_at"),
-            "drive_photos": status.get("drive_photos", {}),
             "matched_products": matched,
-            "matched_github": matched_github,
-            "matched_local": matched_local,
             "matched_drive": matched_drive,
+            "matched_local": matched_local,
+            "matched_github": matched_github,
             "matched_with_finish": matched_finish,
             "last_sync_at": status["last_sync_at"],
             "not_modified": status.get("not_modified", False),

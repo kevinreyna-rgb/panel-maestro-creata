@@ -328,9 +328,11 @@ def sync_users_from_sheet(
     *,
     temp_password: str = "1234",
     deactivate_demo_users: bool = True,
+    reset_existing_passwords: bool = False,
     triggered_by: str = "sistema",
 ) -> Dict[str, Any]:
-    """Importa en solo lectura los usuarios reales a SQLite y desactiva los usuarios demo ficticios."""
+    """Importa en solo lectura los usuarios reales a SQLite con `must_change_password = 1`
+    para contraseñas temporales (`1234`) y desactiva los usuarios demo ficticios."""
     path = init_db(db_path)
     client = UsersSheetReadOnlyClient()
     parsed = client.fetch_parsed_users()
@@ -352,43 +354,65 @@ def sync_users_from_sheet(
         for u in users_data:
             store_id = store_by_code.get(u["store_code"]) if u.get("store_code") else None
             by_role[u["role"]] = by_role.get(u["role"], 0) + 1
+            # Garantizar alias corporativo de Kevin Reyna (los 3 correos @creatamuebles/@grupoanipa/@grupoanipaa los resuelve security.py)
+            alt_email = u["alt_email"]
+            if u["username"] == "kevin.reyna@creatamuebles.com" and not alt_email:
+                alt_email = "kevin.reyna@grupoanipa.com"
 
             existing = conn.execute(
-                "SELECT id FROM users WHERE LOWER(username) = LOWER(?)",
+                "SELECT id, password_hash, must_change_password FROM users WHERE LOWER(username) = LOWER(?)",
                 (u["username"],),
             ).fetchone()
             if existing:
-                conn.execute(
-                    """
-                    UPDATE users
-                    SET full_name = ?, email = ?, alt_email = ?, role = ?,
-                        store_id = ?, password_hash = ?, active = 1
-                    WHERE id = ?
-                    """,
-                    (
-                        u["full_name"],
-                        u["email"],
-                        u["alt_email"],
-                        u["role"],
-                        store_id,
-                        pwd_hash,
-                        existing["id"],
-                    ),
-                )
+                if reset_existing_passwords or not existing["password_hash"]:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET full_name = ?, email = ?, alt_email = ?, role = ?,
+                            store_id = ?, password_hash = ?, must_change_password = 1, active = 1
+                        WHERE id = ?
+                        """,
+                        (
+                            u["full_name"],
+                            u["email"],
+                            alt_email,
+                            u["role"],
+                            store_id,
+                            pwd_hash,
+                            existing["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET full_name = ?, email = ?, alt_email = ?, role = ?,
+                            store_id = ?, active = 1
+                        WHERE id = ?
+                        """,
+                        (
+                            u["full_name"],
+                            u["email"],
+                            alt_email,
+                            u["role"],
+                            store_id,
+                            existing["id"],
+                        ),
+                    )
                 updated += 1
             else:
                 conn.execute(
                     """
                     INSERT INTO users (
                         username, full_name, email, alt_email, role,
-                        store_id, password_hash, active, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        store_id, password_hash, must_change_password, active, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
                     """,
                     (
                         u["username"],
                         u["full_name"],
                         u["email"],
-                        u["alt_email"],
+                        alt_email,
                         u["role"],
                         store_id,
                         pwd_hash,

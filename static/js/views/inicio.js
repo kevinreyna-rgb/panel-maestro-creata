@@ -95,7 +95,7 @@
             <div class="kpi-grid">
               <div class="kpi-card">
                 <div class="kpi-label">Sucursal</div>
-                <div class="kpi-value" style="font-size:18px;">${window.UI.esc(sh.store_name || (window.App.state.user && window.App.state.user.store_name) || '')}</div>
+                <div class="kpi-value" style="">${window.UI.esc(sh.store_name || (window.App.state.user && window.App.state.user.store_name) || '')}</div>
                 <div class="kpi-sub">${sh.on_floor_count !== undefined ? `${window.UI.num(sh.on_floor_count, 0)} en piso` : ''}</div>
               </div>
               <div class="kpi-card">
@@ -243,7 +243,7 @@
           const po = btn.getAttribute('data-po');
           const auth = await window.App.promptProtectedAction({
             title: 'Cancelar orden',
-            summaryHtml: `Se cancelará la orden <strong>${window.UI.esc(po)}</strong> en modo sandbox y dejará de mostrarse como vencida.`,
+            summaryHtml: `Se cancelará la orden <strong>${window.UI.esc(po)}</strong> y dejará de mostrarse como vencida.`,
             confirmLabel: 'Cancelar orden',
             danger: true,
           });
@@ -269,7 +269,7 @@
 
     renderStoreMiniList(items, label) {
       if (!items.length) {
-        return `<div class="muted" style="font-size:12.5px;margin-bottom:8px;">${window.UI.esc(label)}: sin registros</div>`;
+        return `<div class="muted" style="margin-bottom:8px;">${window.UI.esc(label)}: sin registros</div>`;
       }
       return `<div class="stack-sm" style="margin-bottom:10px;">
         ${items
@@ -279,7 +279,7 @@
               <div>
                 <span class="pill">${window.UI.esc(label)}</span>
                 <strong style="margin-left:6px;">${window.UI.esc(it.name || it.product_name || it.sku)}</strong>
-                ${it.reason || it.detail ? `<div class="muted" style="font-size:12px;">${window.UI.esc(it.reason || it.detail)}</div>` : ''}
+                ${it.reason || it.detail ? `<div class="muted" style="">${window.UI.esc(it.reason || it.detail)}</div>` : ''}
               </div>
               ${it.new_discount_pct !== undefined ? `<span class="pill pill-accent">${window.UI.pct(it.new_discount_pct)}</span>` : ''}
             </div>`

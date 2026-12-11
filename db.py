@@ -295,6 +295,8 @@ CREATE TABLE IF NOT EXISTS users (
     ),
     store_id INTEGER REFERENCES stores(id),
     password_hash TEXT NOT NULL,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    custom_permissions_json TEXT NOT NULL DEFAULT '{}',
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -821,6 +823,20 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     summary_json TEXT NOT NULL DEFAULT '{}'
 );
 
+-- 32. Permisos configurables por rol (gestionados por Dirección y propietario técnico)
+CREATE TABLE IF NOT EXISTS role_permissions (
+    role TEXT PRIMARY KEY CHECK (
+        role IN (
+            'direccion', 'compras', 'gerente_comercial',
+            'gerente_tienda', 'almacen', 'administrador', 'asesor_ventas'
+        )
+    ),
+    spaces_json TEXT NOT NULL DEFAULT '[]',
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    updated_by TEXT NOT NULL DEFAULT 'sistema',
+    updated_at TEXT NOT NULL
+);
+
 -- Índices compuestos para filtros, joins y lecturas rápidas sobre catálogo real (4,258+ SKUs)
 CREATE INDEX IF NOT EXISTS ix_products_archived_id ON products(archived, id);
 CREATE INDEX IF NOT EXISTS ix_products_archived_cat ON products(archived, category);
@@ -847,6 +863,176 @@ CREATE INDEX IF NOT EXISTS ix_users_lower_username ON users(LOWER(username));
 """
 
 
+DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
+    "direccion": {
+        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": [
+                "comments",
+                "manual_order_qty",
+                "parameters",
+                "product_certify",
+                "simplified_max_qty",
+                "simplified_min_qty",
+                "top_subcategory_size",
+            ],
+            "actions": [
+                "admin_manage_delegates",
+                "admin_manage_users",
+                "budget_apply_simulator",
+                "import_excel",
+                "po_cancel",
+                "po_request_date",
+                "product_create",
+                "product_onboarding_approve",
+                "proposal_decide",
+                "proposal_submit",
+                "store_capacity_edit",
+            ],
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+    },
+    "compras": {
+        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": [
+                "cbm",
+                "comments",
+                "cost",
+                "dimensions",
+                "list_price",
+                "manual_order_qty",
+                "min_order_qty",
+                "order_multiple",
+                "product_certify",
+                "production_days",
+                "set_number",
+                "set_qty_per_set",
+                "set_role",
+                "simplified_max_qty",
+                "simplified_min_qty",
+                "supplier_freight",
+                "supplier_payment_terms",
+                "supplier_sku",
+            ],
+            "actions": [
+                "import_excel",
+                "po_cancel",
+                "po_request_date",
+                "product_create",
+                "proposal_submit",
+            ],
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+    },
+    "gerente_comercial": {
+        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": [
+                "allowed_cities_json",
+                "allowed_formats_json",
+                "characteristics_json",
+                "comments",
+                "is_top_manual",
+                "list_price",
+                "manual_discount_pct",
+                "peak_classification",
+                "product_certify",
+                "replaces_product_id",
+                "set_number",
+                "set_qty_per_set",
+                "set_role",
+                "status",
+                "store_exceptions",
+            ],
+            "actions": [
+                "admin_manage_delegates",
+                "discount_batch_apply",
+                "discount_batch_cancel",
+                "discount_batch_schedule",
+                "exchange_approve",
+                "exchange_submit",
+                "product_create",
+                "rezagado_clock_control",
+                "stockout_notice",
+                "store_capacity_edit",
+                "store_move_floor",
+            ],
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+    },
+    "gerente_tienda": {
+        "spaces": ["inicio", "panel_maestro", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": ["comments"],
+            "actions": [
+                "exchange_submit",
+                "stockout_notice",
+                "store_capacity_edit",
+                "store_move_floor",
+            ],
+            "can_access_panel": True,
+            "hide_financials": True,
+            "own_store_only": True,
+        },
+    },
+    "almacen": {
+        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": ["comments"],
+            "actions": ["store_move_floor"],
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+    },
+    "administrador": {
+        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "capabilities": {
+            "fields": [],
+            "actions": ["admin_manage_delegates", "import_excel"],
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+    },
+    "asesor_ventas": {
+        "spaces": [],
+        "capabilities": {
+            "fields": [],
+            "actions": [],
+            "can_access_panel": False,
+            "hide_financials": True,
+            "own_store_only": True,
+        },
+    },
+}
+
+
+def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
+    """Precarga de forma idempotente `role_permissions` con los permisos base de los 7 roles."""
+    now = now_iso()
+    for role_name, spec in DEFAULT_ROLE_PERMISSIONS_SEED.items():
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO role_permissions (role, spaces_json, capabilities_json, updated_by, updated_at)
+            VALUES (?, ?, ?, 'sistema', ?)
+            """,
+            (
+                role_name,
+                json.dumps(spec["spaces"], ensure_ascii=False),
+                json.dumps(spec["capabilities"], ensure_ascii=False),
+                now,
+            ),
+        )
+
+
 def init_db(db_path: Optional[str | Path] = None) -> Path:
     """Crea todas las tablas, índices y triggers inalterables de forma idempotente."""
     path = get_db_path(db_path)
@@ -858,11 +1044,16 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         except sqlite3.OperationalError:
             pass
         conn.executescript(SCHEMA_SQL)
-        # Migración segura e idempotente: agregar `alt_email` a `users` si aún no existe
+        # Migraciones seguras e idempotentes en `users` (sin tocar `audit_log` ni sus triggers)
         user_cols = {row[1] for row in conn.execute("PRAGMA table_info(users);").fetchall()}
         if "alt_email" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN alt_email TEXT;")
+        if "must_change_password" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;")
+        if "custom_permissions_json" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_users_lower_alt_email ON users(LOWER(alt_email));")
+        ensure_default_role_permissions(conn)
         conn.commit()
     finally:
         conn.close()

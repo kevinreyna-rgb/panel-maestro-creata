@@ -130,7 +130,7 @@
                     <div class="kv-item"><div class="kv-label">Comprometido</div><div class="kv-value money">${window.UI.money(st.C ?? cat.committed_cost ?? 0, 'costo')}</div></div>
                     <div class="kv-item"><div class="kv-label">Usado</div><div class="kv-value num">${window.UI.pct(usedPct, 1)}</div></div>
                   </div>
-                  ${cat.novelty_reserve ? `<div class="muted" style="font-size:11.5px;margin-top:8px;">Reserva novedades: ${window.UI.moneyInline(cat.novelty_reserve, 'costo')}</div>` : ''}
+                  ${cat.novelty_reserve ? `<div class="muted" style="margin-top:8px;">Reserva novedades: ${window.UI.moneyInline(cat.novelty_reserve, 'costo')}</div>` : ''}
                   ${col === 'rojo' ? `<div style="margin-top:10px;"><button type="button" class="btn btn-xs btn-danger js-goto-release" data-cat="${window.UI.esc(cat.category)}">Ver lista de liberación</button></div>` : ''}
                 </div>`;
               })
@@ -222,7 +222,7 @@
                 </select>
               </div>
             </div>
-            <div class="muted" style="font-size:12px;margin-top:8px;">Nada se guarda hasta pulsar Aplicar.</div>
+            <div class="muted" style="margin-top:8px;">Nada se guarda hasta pulsar Aplicar.</div>
           </div>
 
           <div class="card">
@@ -469,7 +469,7 @@
             <div class="card-header">
               <div>
                 <h3 class="card-title">Previsualización de aprobación · Pedido #${window.UI.esc(prop.id)}</h3>
-                <div class="muted" style="font-size:12px;">Estado: ${window.UI.esc(prop.status || 'Enviado')} · Enviado por: ${window.UI.esc(prop.created_by || 'Compras')}</div>
+                <div class="muted" style="">Estado: ${window.UI.esc(prop.status || 'Enviado')} · Enviado por: ${window.UI.esc(prop.created_by || 'Compras')}</div>
               </div>
               ${
                 canApprove
@@ -565,7 +565,7 @@
         const labelMap = { aprobar: 'Aprobar pedido', ajustar: 'Ajustar pedido', rechazar: 'Rechazar pedido' };
         const auth = await window.App.promptProtectedAction({
           title: labelMap[decision],
-          summaryHtml: `Al confirmar (${decision}) sobre el pedido #${window.UI.esc(prop.id)}, el sistema registrará el resultado en bitácora y creará las solicitudes de cotización en borrador por proveedor (modo sandbox).`,
+          summaryHtml: `Al confirmar (${decision}) sobre el pedido #${window.UI.esc(prop.id)}, el sistema registrará el resultado en bitácora y creará las solicitudes de cotización en borrador por proveedor.`,
           confirmLabel: labelMap[decision],
           danger: decision === 'rechazar',
         });

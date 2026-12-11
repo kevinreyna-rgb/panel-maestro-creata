@@ -26,10 +26,58 @@
         </div>
         <div class="field-group">
           <label for="login-password">Contraseña</label>
-          <input type="password" id="login-password" name="password" autocomplete="current-password" required>
+          <div class="password-field">
+            <input type="password" id="login-password" name="password" autocomplete="current-password" required>
+            <button type="button" class="password-toggle-btn" data-target="login-password" aria-label="Mostrar contraseña" aria-pressed="false">
+              <svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
         <div id="login-error" class="form-error hidden" role="alert"></div>
         <button type="submit" id="login-submit" class="btn btn-primary btn-block">Entrar</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Pantalla de cambio obligatorio de contraseña temporal -->
+  <div id="change-password-screen" class="login-screen hidden" aria-label="Cambiar contraseña">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/static/img/logo-creata.png" alt="CREATA Muebles" class="login-logo">
+        <div class="login-product">Cambiar contraseña</div>
+      </div>
+
+      <form id="change-password-form" class="login-form" novalidate>
+        <div class="field-group">
+          <label for="cp-current">Contraseña actual</label>
+          <div class="password-field">
+            <input type="password" id="cp-current" autocomplete="current-password" required>
+            <button type="button" class="password-toggle-btn" data-target="cp-current" aria-label="Mostrar contraseña" aria-pressed="false">
+              <svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="cp-new">Nueva contraseña (mínimo 6 caracteres)</label>
+          <div class="password-field">
+            <input type="password" id="cp-new" autocomplete="new-password" minlength="6" required>
+            <button type="button" class="password-toggle-btn" data-target="cp-new" aria-label="Mostrar contraseña" aria-pressed="false">
+              <svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="cp-confirm">Confirmar nueva contraseña</label>
+          <div class="password-field">
+            <input type="password" id="cp-confirm" autocomplete="new-password" minlength="6" required>
+            <button type="button" class="password-toggle-btn" data-target="cp-confirm" aria-label="Mostrar contraseña" aria-pressed="false">
+              <svg class="eye-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="cp-error" class="form-error hidden" role="alert"></div>
+        <button type="submit" id="cp-submit" class="btn btn-primary btn-block">Guardar contraseña</button>
+        <button type="button" id="cp-logout" class="btn btn-ghost btn-block">Salir</button>
       </form>
     </div>
   </div>
@@ -81,7 +129,10 @@
             <div id="user-display-name" class="user-name"></div>
             <div id="user-display-role" class="user-role"></div>
           </div>
-          <button type="button" id="logout-btn" class="btn btn-ghost btn-sm">Salir</button>
+          <div class="row-gap" style="gap:4px;flex-wrap:nowrap;">
+            <button type="button" id="change-pass-btn" class="btn btn-ghost btn-xs" title="Cambiar contraseña">Clave</button>
+            <button type="button" id="logout-btn" class="btn btn-ghost btn-xs">Salir</button>
+          </div>
         </div>
       </div>
     </aside>

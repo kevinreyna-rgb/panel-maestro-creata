@@ -85,8 +85,8 @@
                             <strong>${i + 1}. ${window.UI.esc(f.title || f.finding || f.headline || '')}</strong>
                             ${f.metric ? `<span class="pill pill-accent">${window.UI.esc(f.metric)}</span>` : ''}
                           </div>
-                          ${f.detail || f.text ? `<div style="margin-top:4px;font-size:13px;">${window.UI.esc(f.detail || f.text)}</div>` : ''}
-                          ${f.recommendation ? `<div style="margin-top:4px;font-size:12.5px;color:var(--accent);"><strong>Recomendación:</strong> ${window.UI.esc(f.recommendation)}</div>` : ''}
+                          ${f.detail || f.text ? `<div style="margin-top:4px;">${window.UI.esc(f.detail || f.text)}</div>` : ''}
+                          ${f.recommendation ? `<div style="margin-top:4px;color:var(--accent);"><strong>Recomendación:</strong> ${window.UI.esc(f.recommendation)}</div>` : ''}
                         </div>`
                       )
                       .join('')}
@@ -107,7 +107,7 @@
             <div class="card-header">
               <div>
                 <h3 class="card-title">${window.UI.esc(curRep.title || curMeta.label)}</h3>
-                ${curRep.question ? `<div class="muted" style="font-size:12.5px;">${window.UI.esc(curRep.question)}</div>` : ''}
+                ${curRep.question ? `<div class="muted" style="">${window.UI.esc(curRep.question)}</div>` : ''}
               </div>
               <button type="button" class="btn btn-sm btn-primary" id="an-open-panel">Abrir en Panel maestro</button>
             </div>

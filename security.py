@@ -10,12 +10,27 @@ import functools
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from db import now_iso, today_iso
+from db import (
+    DEFAULT_ROLE_PERMISSIONS_SEED,
+    ensure_default_role_permissions,
+    now_iso,
+    today_iso,
+)
+
+# Propietario técnico exclusivo del sistema (Kevin Reyna — cubre los 3 correos autorizados)
+SYSTEM_OWNER_EMAILS: FrozenSet[str] = frozenset(
+    {
+        "kevin.reyna@creatamuebles.com",
+        "kevin.reyna@grupoanipa.com",
+        "kevin.reyna@grupoanipaa.com",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # Roles válidos y etiquetas en español de México
@@ -343,7 +358,7 @@ ACTION_PERMISSIONS: Dict[str, Dict[str, Any]] = {
     # Administración
     "admin_manage_users": {
         "protected": True,
-        "roles": {"administrador"},
+        "roles": {"direccion"},
         "delegable_from": None,
     },
     "admin_manage_delegates": {
@@ -371,6 +386,369 @@ SPACE_ACCESS: Dict[str, Set[str]] = {
 
 
 # ---------------------------------------------------------------------------
+# Exclusividad técnica (Kevin) y caché de `role_permissions` + overrides por usuario
+# ---------------------------------------------------------------------------
+
+_ROLE_PERMS_LOCK = threading.RLock()
+_ROLE_PERMS_CACHE: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+
+def _conn_db_key(conn: Optional[sqlite3.Connection]) -> str:
+    if conn is None:
+        return ""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        return str(row[2] or ":memory:") if row else ":memory:"
+    except Exception:
+        return ":memory:"
+
+
+def invalidate_role_permissions_cache(db_path: Optional[str] = None) -> None:
+    """Invalida la caché en memoria de `role_permissions`."""
+    with _ROLE_PERMS_LOCK:
+        if db_path is None:
+            _ROLE_PERMS_CACHE.clear()
+        else:
+            _ROLE_PERMS_CACHE.pop(str(db_path), None)
+            # También limpiar por coincidencia normalizada en Windows
+            norm_target = str(db_path).lower()
+            for k in [key for key in _ROLE_PERMS_CACHE if key.lower() == norm_target]:
+                _ROLE_PERMS_CACHE.pop(k, None)
+
+
+def _user_identity_emails(user: Optional[Dict[str, Any]]) -> Set[str]:
+    if not user:
+        return set()
+    emails: Set[str] = set()
+    for field in ("username", "email", "alt_email"):
+        val = (user.get(field) or "").strip().lower()
+        if val:
+            emails.add(val)
+    return emails
+
+
+def is_system_owner(user: Optional[Dict[str, Any]]) -> bool:
+    """True únicamente si la cuenta activa corresponde al propietario técnico (Kevin Reyna)."""
+    if not user or not user.get("active", 1):
+        return False
+    return bool(_user_identity_emails(user) & SYSTEM_OWNER_EMAILS)
+
+
+def can_manage_accounts(user: Optional[Dict[str, Any]]) -> bool:
+    """True SOLO si es propietario técnico (Kevin) o tiene rol `direccion` (falso para otros `administrador`)."""
+    if not user or not user.get("active", 1):
+        return False
+    return is_system_owner(user) or user.get("role") == "direccion"
+
+
+def check_system_owner(user: Optional[Dict[str, Any]]) -> None:
+    """Exige que el usuario autenticado sea el propietario técnico del sistema (403 si no lo es)."""
+    check_panel_access(user)
+    if not is_system_owner(user):
+        raise PermissionDeniedError(
+            "Acceso denegado: esta sección técnica es exclusiva del propietario del sistema."
+        )
+
+
+def check_accounts_admin(user: Optional[Dict[str, Any]]) -> None:
+    """Exige ser propietario técnico o Dirección para gestionar cuentas, roles y permisos (403 si no)."""
+    check_panel_access(user)
+    if not can_manage_accounts(user):
+        raise PermissionDeniedError(
+            "Acceso denegado: solo Dirección o el propietario técnico pueden administrar cuentas, roles y permisos."
+        )
+
+
+def _normalize_role_perm_entry(
+    role: str,
+    spaces: Iterable[str],
+    capabilities: Dict[str, Any],
+    updated_by: str = "sistema",
+    updated_at: str = "",
+) -> Dict[str, Any]:
+    valid_spaces = sorted({s for s in spaces if s in SPACE_ACCESS})
+    caps_in = capabilities if isinstance(capabilities, dict) else {}
+    raw_fields = caps_in.get("fields", [])
+    raw_actions = caps_in.get("actions", [])
+    valid_fields = sorted({f for f in raw_fields if f in FIELD_PERMISSIONS and f not in LOCKED_FIELDS})
+    valid_actions = sorted({a for a in raw_actions if a in ACTION_PERMISSIONS})
+    # `admin_manage_users` nunca se asigna a roles fuera de `direccion` (Kevin lo obtiene vía `is_system_owner`)
+    if role != "direccion" and "admin_manage_users" in valid_actions:
+        valid_actions.remove("admin_manage_users")
+
+    default_caps = DEFAULT_ROLE_PERMISSIONS_SEED.get(role, {}).get("capabilities", {})
+    can_access = bool(caps_in.get("can_access_panel", default_caps.get("can_access_panel", role != "asesor_ventas")))
+    hide_fin = True if role == "gerente_tienda" else bool(caps_in.get("hide_financials", default_caps.get("hide_financials", False)))
+    own_store = True if role == "gerente_tienda" else bool(caps_in.get("own_store_only", default_caps.get("own_store_only", False)))
+
+    return {
+        "role": role,
+        "role_label": ROLE_LABELS.get(role, role),
+        "spaces": valid_spaces,
+        "capabilities": {
+            "fields": valid_fields,
+            "actions": valid_actions,
+            "can_access_panel": can_access,
+            "hide_financials": hide_fin,
+            "own_store_only": own_store,
+        },
+        "updated_by": updated_by or "sistema",
+        "updated_at": updated_at or "",
+    }
+
+
+def _default_role_permissions_map() -> Dict[str, Dict[str, Any]]:
+    return {
+        role: _normalize_role_perm_entry(
+            role,
+            spec["spaces"],
+            spec["capabilities"],
+            updated_by="sistema",
+            updated_at="",
+        )
+        for role, spec in DEFAULT_ROLE_PERMISSIONS_SEED.items()
+    }
+
+
+def _load_role_permissions_map(conn: Optional[sqlite3.Connection]) -> Dict[str, Dict[str, Any]]:
+    if conn is None:
+        return _default_role_permissions_map()
+
+    db_key = _conn_db_key(conn)
+    if db_key and db_key != ":memory:":
+        with _ROLE_PERMS_LOCK:
+            cached = _ROLE_PERMS_CACHE.get(db_key)
+            if cached is not None:
+                return cached
+
+    try:
+        rows = conn.execute(
+            "SELECT role, spaces_json, capabilities_json, updated_by, updated_at FROM role_permissions"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return _default_role_permissions_map()
+
+    if len(rows) < len(ROLES):
+        try:
+            ensure_default_role_permissions(conn)
+            rows = conn.execute(
+                "SELECT role, spaces_json, capabilities_json, updated_by, updated_at FROM role_permissions"
+            ).fetchall()
+        except sqlite3.Error:
+            pass
+
+    result = _default_role_permissions_map()
+    for r in rows:
+        role = r["role"]
+        if role not in ROLES:
+            continue
+        try:
+            spaces = json.loads(r["spaces_json"] or "[]")
+            if not isinstance(spaces, list):
+                spaces = []
+        except Exception:
+            spaces = list(DEFAULT_ROLE_PERMISSIONS_SEED[role]["spaces"])
+        try:
+            caps = json.loads(r["capabilities_json"] or "{}")
+            if not isinstance(caps, dict):
+                caps = {}
+        except Exception:
+            caps = dict(DEFAULT_ROLE_PERMISSIONS_SEED[role]["capabilities"])
+        result[role] = _normalize_role_perm_entry(
+            role,
+            spaces,
+            caps,
+            updated_by=r["updated_by"] or "sistema",
+            updated_at=r["updated_at"] or "",
+        )
+
+    if db_key and db_key != ":memory:":
+        with _ROLE_PERMS_LOCK:
+            _ROLE_PERMS_CACHE[db_key] = result
+    return result
+
+
+def get_all_role_permissions(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
+    """Devuelve la configuración completa de permisos para los 7 roles desde `role_permissions`."""
+    loaded = _load_role_permissions_map(conn)
+    return {
+        role: {
+            "role": loaded[role]["role"],
+            "role_label": loaded[role]["role_label"],
+            "spaces": list(loaded[role]["spaces"]),
+            "capabilities": {
+                "fields": list(loaded[role]["capabilities"]["fields"]),
+                "actions": list(loaded[role]["capabilities"]["actions"]),
+                "can_access_panel": bool(loaded[role]["capabilities"]["can_access_panel"]),
+                "hide_financials": bool(loaded[role]["capabilities"]["hide_financials"]),
+                "own_store_only": bool(loaded[role]["capabilities"]["own_store_only"]),
+            },
+            "updated_by": loaded[role]["updated_by"],
+            "updated_at": loaded[role]["updated_at"],
+        }
+        for role in ROLES
+        if role in loaded
+    }
+
+
+def update_role_permissions(
+    conn: sqlite3.Connection,
+    role: str,
+    spaces: List[str],
+    capabilities: Dict[str, Any],
+    updated_by: str,
+    *,
+    acting_user: Optional[Dict[str, Any]] = None,
+    reason: str = "Actualización de permisos de rol",
+) -> Dict[str, Any]:
+    """Actualiza permisos de un rol en `role_permissions`, invalida caché y registra en `audit_log`."""
+    if role not in ROLES:
+        raise ValidationSecurityError(f"Rol no válido: {role}")
+    if not isinstance(spaces, (list, tuple, set)):
+        raise ValidationSecurityError("`spaces` debe ser una lista de espacios válidos.")
+    if not isinstance(capabilities, dict):
+        raise ValidationSecurityError("`capabilities` debe ser un diccionario.")
+
+    prev_map = get_all_role_permissions(conn)
+    old_entry = prev_map.get(role)
+
+    now = now_iso()
+    cleaned = _normalize_role_perm_entry(
+        role,
+        spaces,
+        capabilities,
+        updated_by=updated_by or "sistema",
+        updated_at=now,
+    )
+    conn.execute(
+        """
+        INSERT INTO role_permissions (role, spaces_json, capabilities_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(role) DO UPDATE SET
+            spaces_json = excluded.spaces_json,
+            capabilities_json = excluded.capabilities_json,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at
+        """,
+        (
+            role,
+            json.dumps(cleaned["spaces"], ensure_ascii=False),
+            json.dumps(cleaned["capabilities"], ensure_ascii=False),
+            cleaned["updated_by"],
+            now,
+        ),
+    )
+
+    audit_actor = acting_user or {"id": None, "username": cleaned["updated_by"], "role": "sistema"}
+    record_audit(
+        conn,
+        user=audit_actor,
+        entity_type="role_permissions",
+        field_name=role,
+        old_value={"spaces": old_entry["spaces"], "capabilities": old_entry["capabilities"]} if old_entry else "",
+        new_value={"spaces": cleaned["spaces"], "capabilities": cleaned["capabilities"]},
+        reason=validate_reason(reason) if acting_user else (reason or "Actualización de permisos de rol"),
+    )
+    invalidate_role_permissions_cache(_conn_db_key(conn))
+    return cleaned
+
+
+def _parse_user_custom_permissions(user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not user:
+        return {}
+    raw = user.get("custom_permissions_json")
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_set_override(
+    base: Set[str],
+    custom: Dict[str, Any],
+    key: str,
+    valid_universe: Iterable[str],
+) -> Set[str]:
+    universe = set(valid_universe)
+    res = set(base) & universe
+    direct = custom.get(key)
+    if isinstance(direct, list):
+        res = {str(x) for x in direct if str(x) in universe}
+    elif isinstance(direct, dict):
+        for k, flag in direct.items():
+            if str(k) in universe:
+                if flag:
+                    res.add(str(k))
+                else:
+                    res.discard(str(k))
+    add_list = custom.get(f"{key}_add")
+    if isinstance(add_list, list):
+        for x in add_list:
+            if str(x) in universe:
+                res.add(str(x))
+    rem_list = custom.get(f"{key}_remove")
+    if isinstance(rem_list, list):
+        for x in rem_list:
+            res.discard(str(x))
+    return res
+
+
+def _resolve_effective_user_permissions(
+    user: Dict[str, Any],
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, Any]:
+    """Combina `role_permissions` del rol + overrides de `users.custom_permissions_json` respetando invariantes."""
+    role = user.get("role", "")
+    role_map = _load_role_permissions_map(conn)
+    role_entry = role_map.get(role) or _default_role_permissions_map().get(role) or {
+        "spaces": [],
+        "capabilities": {"fields": [], "actions": [], "can_access_panel": False, "hide_financials": True, "own_store_only": True},
+    }
+    caps = role_entry.get("capabilities") or {}
+    custom = _parse_user_custom_permissions(user)
+
+    spaces = _apply_set_override(set(role_entry.get("spaces") or ()), custom, "spaces", SPACE_ACCESS.keys())
+    fields = _apply_set_override(set(caps.get("fields") or ()), custom, "fields", FIELD_PERMISSIONS.keys())
+    actions = _apply_set_override(set(caps.get("actions") or ()), custom, "actions", ACTION_PERMISSIONS.keys())
+
+    # Invariante 1: campos de Odoo/ERP permanecen SIEMPRE bloqueados
+    fields -= LOCKED_FIELDS
+
+    # Invariante 2: `admin_manage_users` es exclusivo de Kevin (`is_system_owner`) o `direccion`
+    if can_manage_accounts(user):
+        actions.add("admin_manage_users")
+    else:
+        actions.discard("admin_manage_users")
+
+    can_access = bool(caps.get("can_access_panel", role != "asesor_ventas"))
+    if isinstance(custom.get("can_access_panel"), bool):
+        can_access = custom["can_access_panel"]
+
+    # Invariante 3: el propietario técnico siempre conserva acceso al panel y configuración técnica
+    if is_system_owner(user):
+        can_access = True
+        spaces.add("configuracion")
+
+    hide_fin = True if role == "gerente_tienda" else bool(caps.get("hide_financials", False))
+    own_store = True if role == "gerente_tienda" else bool(caps.get("own_store_only", False))
+
+    return {
+        "spaces": spaces,
+        "fields": fields,
+        "actions": actions,
+        "can_access_panel": can_access,
+        "hide_financials": hide_fin,
+        "own_store_only": own_store,
+        "custom_overrides": custom,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Contraseñas (PBKDF2 vía werkzeug.security)
 # ---------------------------------------------------------------------------
 
@@ -385,6 +763,53 @@ def verify_personal_password(user: Dict[str, Any], plain_password: Optional[str]
     if not stored_hash:
         return False
     return check_password_hash(stored_hash, str(plain_password))
+
+
+def change_user_password(
+    conn: sqlite3.Connection,
+    user: Dict[str, Any],
+    current_password: Optional[str],
+    new_password: Optional[str],
+) -> Dict[str, Any]:
+    """Cambia la contraseña personal validando la actual, exigiendo ≥6 caracteres y distinta a la actual.
+
+    Limpia `must_change_password = 0` y registra el evento en `audit_log` SIN texto plano de contraseñas.
+    """
+    if not user or not user.get("id"):
+        raise AuthenticationFailedError("Sesión no iniciada.")
+    if not user.get("active", 1):
+        raise PermissionDeniedError("Usuario desactivado.")
+    if not verify_personal_password(user, current_password):
+        raise AuthenticationFailedError("La contraseña actual es incorrecta.")
+
+    new_pwd = str(new_password or "")
+    cur_pwd = str(current_password or "")
+    if len(new_pwd) < 6:
+        raise ValidationSecurityError("La nueva contraseña debe tener al menos 6 caracteres.")
+    if new_pwd == cur_pwd:
+        raise ValidationSecurityError("La nueva contraseña debe ser diferente a la contraseña actual.")
+
+    new_hash = hash_password(new_pwd)
+    conn.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+        (new_hash, int(user["id"])),
+    )
+    record_audit(
+        conn,
+        user=user,
+        entity_type="user",
+        entity_id=int(user["id"]),
+        field_name="password_change",
+        old_value="[redacted]",
+        new_value="updated;must_change_password=0",
+        reason="Cambio de contraseña personal",
+    )
+    return {
+        "ok": True,
+        "user_id": int(user["id"]),
+        "username": user["username"],
+        "must_change_password": False,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -414,19 +839,46 @@ def get_user_by_username(conn: sqlite3.Connection, username: str) -> Optional[Di
         FROM users u
         LEFT JOIN stores s ON s.id = u.store_id
         WHERE LOWER(u.username) = ?
+           OR (u.email IS NOT NULL AND u.email <> '' AND LOWER(u.email) = ?)
            OR (u.alt_email IS NOT NULL AND u.alt_email <> '' AND LOWER(u.alt_email) = ?)
         ORDER BY u.active DESC, u.id ASC
         LIMIT 1
         """,
-        (cleaned, cleaned),
+        (cleaned, cleaned, cleaned),
     ).fetchone()
-    return dict(row) if row else None
+    if row:
+        return dict(row)
+
+    # Alias garantizados para el propietario técnico (Kevin Reyna: @creatamuebles.com, @grupoanipa.com, @grupoanipaa.com)
+    if cleaned in SYSTEM_OWNER_EMAILS:
+        owner_list = sorted(SYSTEM_OWNER_EMAILS)
+        ph = ",".join("?" for _ in owner_list)
+        owner_row = conn.execute(
+            f"""
+            SELECT u.*, s.code AS store_code, s.name AS store_name, s.format AS store_format, s.city AS store_city
+            FROM users u
+            LEFT JOIN stores s ON s.id = u.store_id
+            WHERE LOWER(u.username) IN ({ph})
+               OR LOWER(COALESCE(u.email, '')) IN ({ph})
+               OR LOWER(COALESCE(u.alt_email, '')) IN ({ph})
+            ORDER BY u.active DESC, u.id ASC
+            LIMIT 1
+            """,
+            tuple(owner_list) * 3,
+        ).fetchone()
+        if owner_row:
+            return dict(owner_row)
+    return None
 
 
-def public_user_view(user: Dict[str, Any], active_delegations: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def public_user_view(
+    user: Dict[str, Any],
+    active_delegations: Optional[List[Dict[str, Any]]] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, Any]:
     """Devuelve representación pública del usuario sin `password_hash`."""
     role = user["role"]
-    allowed_spaces = sorted(k for k, roles in SPACE_ACCESS.items() if role in roles)
+    eff = _resolve_effective_user_permissions(user, conn=conn)
     return {
         "id": user["id"],
         "username": user["username"],
@@ -439,7 +891,11 @@ def public_user_view(user: Dict[str, Any], active_delegations: Optional[List[Dic
         "store_code": user.get("store_code"),
         "store_name": user.get("store_name"),
         "active": bool(user.get("active", 1)),
-        "allowed_spaces": allowed_spaces,
+        "must_change_password": bool(user.get("must_change_password", 0)),
+        "is_system_owner": is_system_owner(user),
+        "can_manage_accounts": can_manage_accounts(user),
+        "allowed_spaces": sorted(eff["spaces"]),
+        "custom_permissions": eff["custom_overrides"],
         "active_delegations": active_delegations or [],
     }
 
@@ -499,23 +955,24 @@ def resolve_effective_authority(
 # Verificaciones estrictas de acceso
 # ---------------------------------------------------------------------------
 
-def check_panel_access(user: Optional[Dict[str, Any]]) -> None:
-    """Bloquea a usuarios inactivos o con rol `asesor_ventas` (403)."""
+def check_panel_access(user: Optional[Dict[str, Any]], conn: Optional[sqlite3.Connection] = None) -> None:
+    """Bloquea a usuarios inactivos o sin permiso de acceso al panel (por defecto `asesor_ventas`, 403)."""
     if not user:
         raise AuthenticationFailedError("Sesión no iniciada.")
     if not user.get("active", 1):
         raise PermissionDeniedError("Usuario desactivado.")
-    if user.get("role") == "asesor_ventas":
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    if not eff["can_access_panel"]:
         raise PermissionDeniedError(
             "Acceso denegado: el rol Asesor de ventas no tiene acceso al Panel Maestro."
         )
 
 
-def check_space_access(user: Dict[str, Any], space: str) -> None:
-    """Valida que el rol tenga acceso al espacio solicitado."""
-    check_panel_access(user)
-    allowed = SPACE_ACCESS.get(space)
-    if not allowed or user["role"] not in allowed:
+def check_space_access(user: Dict[str, Any], space: str, conn: Optional[sqlite3.Connection] = None) -> None:
+    """Valida que el rol (y overrides del usuario) tenga acceso al espacio solicitado."""
+    check_panel_access(user, conn=conn)
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    if space not in eff["spaces"]:
         raise PermissionDeniedError(
             f"Tu rol ({ROLE_LABELS.get(user['role'], user['role'])}) no tiene acceso a {space}."
         )
@@ -531,6 +988,34 @@ def check_store_scope(user: Dict[str, Any], target_store_id: int) -> None:
             )
 
 
+def _resolve_field_or_action_delegation(
+    conn: sqlite3.Connection,
+    user: Dict[str, Any],
+    kind: str,
+    perm_name: str,
+    delegable_from: Optional[str],
+    *,
+    as_of_date: Optional[str] = None,
+    active_delegations: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[bool, Optional[str]]:
+    if not delegable_from:
+        return False, None
+    role_map = _load_role_permissions_map(conn)
+    delegator_caps = (role_map.get(delegable_from) or {}).get("capabilities") or {}
+    delegator_set = set(delegator_caps.get(kind) or ())
+    if perm_name not in delegator_set:
+        return False, None
+    delegations = (
+        active_delegations
+        if active_delegations is not None
+        else get_active_delegations(conn, user["id"], as_of_date=as_of_date)
+    )
+    for d in delegations:
+        if d["scope_role"] == delegable_from:
+            return True, d["delegator_username"]
+    return False, None
+
+
 def get_field_access_for_user(
     conn: sqlite3.Connection,
     user: Dict[str, Any],
@@ -539,19 +1024,25 @@ def get_field_access_for_user(
     active_delegations: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Indica si una celda es bloqueada, editable normal, protegida o solo lectura para este usuario."""
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
     if field_name in LOCKED_FIELDS:
         return {"editable": False, "level": "bloqueada", "requires_password": False}
     spec = FIELD_PERMISSIONS.get(field_name)
     if not spec:
         return {"editable": False, "level": "solo_lectura", "requires_password": False}
-    ok, on_behalf = resolve_effective_authority(
-        conn,
-        user,
-        spec["roles"],
-        delegable_from=spec.get("delegable_from"),
-        active_delegations=active_delegations,
-    )
+
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    if field_name in eff["fields"]:
+        ok, on_behalf = True, None
+    else:
+        ok, on_behalf = _resolve_field_or_action_delegation(
+            conn,
+            user,
+            "fields",
+            field_name,
+            spec.get("delegable_from"),
+            active_delegations=active_delegations,
+        )
     if not ok:
         return {"editable": False, "level": "solo_lectura", "requires_password": False}
     level = spec["level"]
@@ -566,24 +1057,52 @@ def get_field_access_for_user(
 def get_role_capabilities_matrix(conn: sqlite3.Connection, user: Dict[str, Any]) -> Dict[str, Any]:
     """Devuelve al frontend la matriz exacta de campos editables/protegidos y acciones permitidas.
 
-    Precarga `approval_delegates` una sola vez (evita N+1 de ~40 consultas por login / `/api/me`).
+    Lee `role_permissions` + `users.custom_permissions_json` y precarga `approval_delegates` una sola vez.
     """
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
+    eff = _resolve_effective_user_permissions(user, conn=conn)
     delegations = get_active_delegations(conn, user["id"])
     fields: Dict[str, Dict[str, Any]] = {}
     for fname in LOCKED_FIELDS:
         fields[fname] = {"editable": False, "level": "bloqueada", "requires_password": False}
-    for fname in FIELD_PERMISSIONS:
-        fields[fname] = get_field_access_for_user(conn, user, fname, active_delegations=delegations)
+    for fname, spec in FIELD_PERMISSIONS.items():
+        if fname in eff["fields"]:
+            ok, on_behalf = True, None
+        else:
+            ok, on_behalf = _resolve_field_or_action_delegation(
+                conn,
+                user,
+                "fields",
+                fname,
+                spec.get("delegable_from"),
+                active_delegations=delegations,
+            )
+        if ok:
+            lvl = spec["level"]
+            fields[fname] = {
+                "editable": True,
+                "level": lvl,
+                "requires_password": lvl == "protegida",
+                "on_behalf_of": on_behalf,
+            }
+        else:
+            fields[fname] = {"editable": False, "level": "solo_lectura", "requires_password": False}
+
     actions: Dict[str, Dict[str, Any]] = {}
     for aname, spec in ACTION_PERMISSIONS.items():
-        ok, on_behalf = resolve_effective_authority(
-            conn,
-            user,
-            spec["roles"],
-            delegable_from=spec.get("delegable_from"),
-            active_delegations=delegations,
-        )
+        if aname == "admin_manage_users":
+            ok, on_behalf = can_manage_accounts(user), None
+        elif aname in eff["actions"]:
+            ok, on_behalf = True, None
+        else:
+            ok, on_behalf = _resolve_field_or_action_delegation(
+                conn,
+                user,
+                "actions",
+                aname,
+                spec.get("delegable_from"),
+                active_delegations=delegations,
+            )
         actions[aname] = {
             "allowed": ok,
             "requires_password": bool(spec["protected"]) if ok else False,
@@ -593,7 +1112,11 @@ def get_role_capabilities_matrix(conn: sqlite3.Connection, user: Dict[str, Any])
         "role": user["role"],
         "role_label": ROLE_LABELS.get(user["role"], user["role"]),
         "store_id": user.get("store_id"),
-        "spaces": sorted(k for k, roles in SPACE_ACCESS.items() if user["role"] in roles),
+        "is_system_owner": is_system_owner(user),
+        "can_manage_accounts": can_manage_accounts(user),
+        "technical_access": is_system_owner(user),
+        "must_change_password": bool(user.get("must_change_password", 0)),
+        "spaces": sorted(eff["spaces"]),
         "fields": fields,
         "actions": actions,
     }
@@ -619,7 +1142,7 @@ def authorize_field_edit(
     as_of_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Autoriza la edición de un campo. Exige contraseña personal + motivo si es celda protegida."""
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
     if field_name in LOCKED_FIELDS:
         raise PermissionDeniedError(
             f"El campo '{field_name}' proviene de Odoo y está bloqueado en el panel."
@@ -628,9 +1151,18 @@ def authorize_field_edit(
     if not spec:
         raise PermissionDeniedError(f"El campo '{field_name}' no es editable desde el panel.")
 
-    ok, on_behalf_of = resolve_effective_authority(
-        conn, user, spec["roles"], delegable_from=spec.get("delegable_from"), as_of_date=as_of_date
-    )
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    if field_name in eff["fields"]:
+        ok, on_behalf_of = True, None
+    else:
+        ok, on_behalf_of = _resolve_field_or_action_delegation(
+            conn,
+            user,
+            "fields",
+            field_name,
+            spec.get("delegable_from"),
+            as_of_date=as_of_date,
+        )
     if not ok:
         raise PermissionDeniedError(
             f"Tu rol ({ROLE_LABELS.get(user['role'], user['role'])}) no puede editar '{field_name}'."
@@ -661,14 +1193,26 @@ def authorize_action(
     as_of_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Autoriza una acción de flujo (aprobaciones, programaciones, traslados, administración)."""
-    check_panel_access(user)
+    check_panel_access(user, conn=conn)
     spec = ACTION_PERMISSIONS.get(action_name)
     if not spec:
         raise PermissionDeniedError(f"Acción no reconocida o no permitida: {action_name}")
 
-    ok, on_behalf_of = resolve_effective_authority(
-        conn, user, spec["roles"], delegable_from=spec.get("delegable_from"), as_of_date=as_of_date
-    )
+    if action_name == "admin_manage_users":
+        ok, on_behalf_of = can_manage_accounts(user), None
+    else:
+        eff = _resolve_effective_user_permissions(user, conn=conn)
+        if action_name in eff["actions"]:
+            ok, on_behalf_of = True, None
+        else:
+            ok, on_behalf_of = _resolve_field_or_action_delegation(
+                conn,
+                user,
+                "actions",
+                action_name,
+                spec.get("delegable_from"),
+                as_of_date=as_of_date,
+            )
     if not ok:
         raise PermissionDeniedError(
             f"Tu rol ({ROLE_LABELS.get(user['role'], user['role'])}) no tiene permiso para '{action_name}'."

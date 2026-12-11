@@ -53,7 +53,7 @@
         <section class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">Ciclo comercial</div>
-            <div class="kpi-value" style="font-size:17px;">${window.UI.esc((d.cycle && d.cycle.label) || 'Día 26 al 25')}</div>
+            <div class="kpi-value" style="">${window.UI.esc((d.cycle && d.cycle.label) || 'Día 26 al 25')}</div>
             <div class="kpi-sub">${window.UI.esc((d.cycle && d.cycle.next_start_date) ? `Siguiente inicio: ${d.cycle.next_start_date}` : '')}</div>
           </div>
           <div class="kpi-card">
@@ -195,7 +195,7 @@
                       <td><span class="pill">${window.UI.esc(r.status || '')}</span></td>
                       <td class="num">${window.UI.pct(r.current_discount_pct)}</td>
                       <td class="num muted">✦ ${window.UI.pct(r.suggested_discount_pct)}</td>
-                      <td style="max-width:260px;font-size:12px;">${window.UI.esc(r.why_discount || r.reason || '—')}</td>
+                      <td style="max-width:260px;">${window.UI.esc(r.why_discount || r.reason || '—')}</td>
                       <td class="num">
                         ${
                           canEdit
@@ -257,8 +257,8 @@
             <div class="field-group"><label>Fecha de fin</label><input type="date" id="sc-end" required></div>
           </div>
           <div class="field-group"><label>Motivo (una línea, obligatorio)</label><input type="text" id="sc-reason" required></div>
-          <div class="field-group"><label>Contraseña personal</label><input type="password" id="sc-pass" required></div>
-          <div class="muted" style="font-size:12px;">Se programarán ${items.length} productos. En la fecha de inicio se actualizan precios en sandbox y se genera el archivo imprimible.</div>
+          <div class="field-group"><label for="sc-pass">Contraseña personal</label>${window.UI.passwordInput('sc-pass', 'autocomplete="current-password" required')}</div>
+          <div class="muted" style="">Se programarán ${items.length} productos. En la fecha de inicio se actualizan precios y se genera el archivo imprimible.</div>
           <div id="sc-err" class="form-error hidden"></div>
         `,
         footerHtml: `
@@ -452,7 +452,7 @@
                           <strong>${window.UI.esc(cy.label || cy.name)}</strong>
                           <span class="pill">${window.UI.esc(cy.start_date || '')} – ${window.UI.esc(cy.end_date || '')}</span>
                         </div>
-                        <div class="muted" style="font-size:12.5px;margin-top:4px;">Mercancía que llega en este ciclo: ${window.UI.num(cy.arrivals_count ?? (cy.arrivals && cy.arrivals.length) ?? 0, 0)} órdenes</div>
+                        <div class="muted" style="margin-top:4px;">Mercancía que llega en este ciclo: ${window.UI.num(cy.arrivals_count ?? (cy.arrivals && cy.arrivals.length) ?? 0, 0)} órdenes</div>
                         ${
                           Array.isArray(cy.arrivals) && cy.arrivals.length
                             ? `<div class="row-gap" style="margin-top:8px;">${cy.arrivals.map((a) => `<span class="pill">${window.UI.esc(a.product_name || a.sku)} (${window.UI.num(a.qty, 0)} pzas · ${window.UI.esc(a.expected_date || '')})</span>`).join('')}</div>`

@@ -1,20 +1,16 @@
-"""Indexador automático en SOLO LECTURA de fotos de productos y telas/acabados.
+"""Indexador automático 100% SOLO LECTURA de fotos de productos y telas/acabados.
 
 Prioridad de resolución (100% SOLO LECTURA, cero copias/creación/borrado en disco):
-1. Repositorio público de GitHub `ikerreyna3942-debug/MCP-REPOCITORIO` (rama `main`, `fotos/`):
-   - Usa Git Trees API con `If-None-Match` (ETag) y TTL configurable + `sync_now()`.
-   - Devuelve URLs directas `https://raw.githubusercontent.com/...` eligiendo el timestamp más reciente.
-   - Prioridad foto producto: `hero` > `ambiente` > `view1` > `view2` > `view3` > `view4`.
-   - Foto de tela/acabado: `finish`.
-2. Carpeta local autorizada de SOLO LECTURA (cuando existe en disco):
+1. FUENTE PRINCIPAL — Google Drive API v3 (`Cotizacipón`, carpeta `1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`):
+   - Scope estricto `https://www.googleapis.com/auth/drive.readonly` (0 escrituras en Drive, 0 copias en disco).
+   - Activa tanto en local como en nube/Codespaces/Render siempre que existan credenciales Google.
+   - Prioriza empate por SKU exacto, SKU normalizado/compacto, SKU sin prefijo `INV-`/`INV_`, prefijo SKU ≥ 8,
+     y finalmente nombre normalizado / palabras ancla; distingue foto de producto y foto de tela/acabado.
+   - Devuelve URL relativa `/api/photos/drive/<file_id>` servida como miniatura WebP/JPEG en RAM (caché LRU).
+2. FALLBACK LOCAL — Carpeta local autorizada de SOLO LECTURA (únicamente cuando no hay credenciales Google):
    `G:\\Mi unidad\\DOC ANIPA\\Fotos general\\Informacion de fotos\\Cotizacipón`
    - Indexación únicamente en RAM (`os.scandir`, cero copias/archivos temporales en disco).
    - Devuelve URL relativa `/api/photos/local/<rel_path>` + `get_local_thumbnail_bytes()` en RAM.
-3. Google Drive API v3 (en nube/Render cuando no existe la carpeta local y está definido
-   `COTIZACION_DRIVE_FOLDER_ID` + credenciales Google):
-   - Scope estricto `https://www.googleapis.com/auth/drive.readonly`.
-   - Indexación recursiva en RAM por clave/nombre (misma heurística que el índice local).
-   - Devuelve URL relativa `/api/photos/drive/<file_id>` + `get_drive_thumbnail_bytes()` en RAM.
 """
 
 from __future__ import annotations
@@ -51,7 +47,16 @@ LOCAL_SCAN_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_LOCAL_PHOTOS_TTL_SEC"
 DRIVE_SCAN_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_DRIVE_PHOTOS_TTL_SEC", "900"))
 
 DRIVE_READONLY_SCOPE = ["https://www.googleapis.com/auth/drive.readonly"]
+DEFAULT_DRIVE_FOLDER_ID = "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"
 DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+FINISH_STEM_RE = re.compile(
+    r"(?:^|[\s_\-])(finish|swatch)(?:$|[\s_\-\d])|(?:[\-_]\s*(?:tela|acabado)\b)|(?:\s+-\s*(?:tela|acabado)\b)|(?:\b(?:tela|acabado)\s*$)",
+    re.IGNORECASE,
+)
+MEDIA_SUFFIX_STRIP_RE = re.compile(
+    r"(?:[\-_](?:hero|ambiente|finish|swatch|view\d+|tela|acabado)(?:[\-_]\d+)?|\s*\(\d+\)|[\-_]\d{1,2})$",
+    re.IGNORECASE,
+)
 
 _PARENTS = Path(__file__).resolve().parents
 ROOT_PROMOCION_ENV: Optional[Path] = (_PARENTS[2] / ".env") if len(_PARENTS) > 2 else None
@@ -131,6 +136,11 @@ def _strip_dims(norm_text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+def _is_finish_stem(stem: str) -> bool:
+    """Detecta si el nombre del archivo corresponde a foto de tela/acabado/finish (evitando falsos positivos en descripciones)."""
+    return bool(FINISH_STEM_RE.search(stem or ""))
+
+
 def _extract_local_sku_keys(stem: str) -> Set[str]:
     cleaned = stem.strip().upper()
     if not cleaned:
@@ -138,10 +148,18 @@ def _extract_local_sku_keys(stem: str) -> Set[str]:
     candidates = [cleaned]
     if cleaned.startswith("INV-") or cleaned.startswith("INV_"):
         candidates.append(cleaned[4:].strip())
+    stripped_suffix = MEDIA_SUFFIX_STRIP_RE.sub("", cleaned).strip(" -_")
+    if stripped_suffix and stripped_suffix != cleaned:
+        candidates.append(stripped_suffix)
+        if stripped_suffix.startswith("INV-") or stripped_suffix.startswith("INV_"):
+            candidates.append(stripped_suffix[4:].strip())
+
     keys: Set[str] = set()
     for base in candidates:
         if not base:
             continue
+        if " " not in base:
+            keys.add(base)
         for pattern in (r"[\s_\-]+", r"[\s_]+"):
             token = re.split(pattern, base, maxsplit=1)[0].strip()
             if token:
@@ -221,7 +239,7 @@ class DrivePhotoEntry:
 
 
 class GitHubPhotoIndex:
-    """Índice en memoria (100% solo lectura): Prioridad 1 GitHub -> 2 Local -> 3 Google Drive."""
+    """Índice en memoria (100% solo lectura): Prioridad 1 Google Drive Cotizacipón -> 2 Fallback local (si no hay credenciales Google)."""
 
     def __init__(
         self,
@@ -268,7 +286,8 @@ class GitHubPhotoIndex:
         self._local_lookup_cache: Dict[Tuple[str, str], Tuple[Optional[LocalPhotoEntry], Optional[LocalPhotoEntry]]] = {}
         self._thumb_cache: OrderedDict[Tuple[str, int, int], Tuple[bytes, str]] = OrderedDict()
 
-        # --- Prioridad 3: Google Drive (drive.readonly) in-memory read-only index ---
+        # --- Prioridad 1 (PRINCIPAL): Google Drive (drive.readonly) en RAM ---
+        self._drive_cfg_cache: Optional[Tuple[float, Dict[str, str], bool]] = None
         self._drive_creds = None
         self._drive_service = None
         self._drive_scanning: bool = False
@@ -337,67 +356,82 @@ class GitHubPhotoIndex:
         timeout: float = 12.0,
         *,
         include_local: bool = False,
-        include_drive: bool = False,
+        include_drive: bool = True,
+        include_github: bool = False,
+        force: bool = False,
     ) -> Dict[str, Any]:
-        """Consulta el árbol de GitHub en solo lectura usando ETag y actualiza el índice en RAM."""
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "CREATA-Panel-Maestro/1.0",
-        }
-        token = os.environ.get("GITHUB_TOKEN")
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        with self._lock:
-            if self._etag:
-                headers["If-None-Match"] = self._etag
+        """Sincroniza en SOLO LECTURA la fuente primaria de fotos: Google Drive `Cotizacipón`
+        (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, scope `drive.readonly`).
 
+        Si no hay credenciales Google configuradas, usa la carpeta local `Cotizacipón` como fallback en RAM.
+        GitHub `MCP-REPOCITORIO` ya no se consulta como fuente primaria (solo si `include_github=True`).
+        """
         not_modified: Optional[bool] = None
-        try:
-            resp = self._http_session.get(self.tree_api_url, headers=headers, timeout=timeout)
-            now = time.time()
-            now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        if include_drive and self.is_drive_configured():
+            self.sync_drive_index(force=force)
+        elif (include_local or not self.is_drive_configured()) and _safe_dir_exists(self.local_fallback_dir):
+            self.sync_local_index(force=force)
 
-            if resp.status_code == 304:
-                with self._lock:
-                    self._last_sync_ts = now
-                    self._last_sync_iso = now_str
-                    self._last_error = None
-                not_modified = True
-            elif resp.status_code == 200:
-                data = resp.json()
-                paths = [
-                    item["path"]
-                    for item in data.get("tree", [])
-                    if item.get("type") == "blob" and str(item.get("path", "")).startswith(GITHUB_FOLDER_PREFIX)
-                ]
-                with self._lock:
-                    self._index_paths(paths)
-                    self._etag = resp.headers.get("ETag") or self._etag
-                    self._last_sync_ts = now
-                    self._last_sync_iso = now_str
-                    self._last_error = None
-                not_modified = False
-            else:
-                with self._lock:
-                    self._last_error = f"GitHub API HTTP {resp.status_code}"
-                    self._last_sync_ts = now
-        except Exception as exc:
+        if include_github:
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "CREATA-Panel-Maestro/1.0",
+            }
+            token = os.environ.get("GITHUB_TOKEN")
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             with self._lock:
-                self._last_error = f"Sin conexión a GitHub ({type(exc).__name__})"
-                self._last_sync_ts = time.time()
+                if self._etag:
+                    headers["If-None-Match"] = self._etag
 
-        if include_local and _safe_dir_exists(self.local_fallback_dir):
-            self.sync_local_index()
-        elif include_drive or (include_local and not _safe_dir_exists(self.local_fallback_dir) and self.is_drive_configured()):
-            self.sync_drive_index()
+            try:
+                resp = self._http_session.get(self.tree_api_url, headers=headers, timeout=timeout)
+                now = time.time()
+                now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+                if resp.status_code == 304:
+                    with self._lock:
+                        self._last_sync_ts = now
+                        self._last_sync_iso = now_str
+                        self._last_error = None
+                    not_modified = True
+                elif resp.status_code == 200:
+                    data = resp.json()
+                    paths = [
+                        item["path"]
+                        for item in data.get("tree", [])
+                        if item.get("type") == "blob" and str(item.get("path", "")).startswith(GITHUB_FOLDER_PREFIX)
+                    ]
+                    with self._lock:
+                        self._index_paths(paths)
+                        self._etag = resp.headers.get("ETag") or self._etag
+                        self._last_sync_ts = now
+                        self._last_sync_iso = now_str
+                        self._last_error = None
+                    not_modified = False
+                else:
+                    with self._lock:
+                        self._last_error = f"GitHub API HTTP {resp.status_code}"
+                        self._last_sync_ts = now
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"Sin conexión a GitHub ({type(exc).__name__})"
+                    self._last_sync_ts = time.time()
 
         return self.get_status(not_modified=not_modified)
 
     def ensure_fresh(self) -> None:
-        with self._lock:
-            stale = (time.time() - self._last_sync_ts) > self.ttl_seconds or not self._by_key
-        if stale:
-            self.sync_now(include_local=False)
+        if self.is_drive_configured():
+            with self._lock:
+                stale = (time.time() - self._drive_last_scan_ts) > DRIVE_SCAN_TTL_SECONDS or not self._drive_total_files
+            if stale:
+                self.sync_drive_index()
+            return
+        if _safe_dir_exists(self.local_fallback_dir):
+            with self._lock:
+                stale = (time.time() - self._local_last_scan_ts) > LOCAL_SCAN_TTL_SECONDS or not self._local_total_files
+            if stale:
+                self.sync_local_index()
 
     # ------------------------------------------------------------------
     # Prioridad 2: Carpeta local Cotizacipón (solo lectura en memoria)
@@ -449,8 +483,7 @@ class GitHubPhotoIndex:
                                     size = ent.stat(follow_symlinks=False).st_size
                                 except OSError:
                                     size = 0
-                                stem_low = stem.lower()
-                                is_finish = any(tok in stem_low for tok in ("-finish", "_finish", " tela", " acabado", "swatch"))
+                                is_finish = _is_finish_stem(stem)
                                 item = LocalPhotoEntry(
                                     rel_path=rel,
                                     stem=stem,
@@ -537,13 +570,23 @@ class GitHubPhotoIndex:
                 return self._local_lookup_cache[ckey]
 
             candidates: List[LocalPhotoEntry] = list(self._local_sku_map.get(clave_up, []))
+            if not candidates and clave_up and (clave_up.startswith("INV-") or clave_up.startswith("INV_")):
+                candidates = list(self._local_sku_map.get(clave_up[4:].strip(), []))
             if not candidates and clave_up:
                 comp = re.sub(r"[^A-Z0-9]", "", clave_up)
                 candidates = list(self._local_compact_map.get(comp, []))
+                if not candidates and comp.startswith("INV") and len(comp) > 3:
+                    candidates = list(self._local_compact_map.get(comp[3:], []))
             if not candidates and len(clave_up) >= 8:
                 bucket = self._local_prefix8_map.get(clave_up[:8])
                 if bucket:
                     candidates = [ent for st, ent in bucket if st.startswith(clave_up)]
+            if not candidates and clave_up:
+                comp = re.sub(r"[^A-Z0-9]", "", clave_up)
+                if len(comp) >= 8:
+                    bucket = self._local_prefix8_map.get(comp[:8])
+                    if bucket:
+                        candidates = [ent for st, ent in bucket if re.sub(r"[^A-Z0-9]", "", st).startswith(comp)]
             if not candidates and norm_name:
                 candidates = list(self._local_name_map.get(norm_name, []))
                 if not candidates:
@@ -578,6 +621,10 @@ class GitHubPhotoIndex:
     # ------------------------------------------------------------------
 
     def _resolve_drive_config(self) -> Dict[str, str]:
+        now = time.monotonic()
+        cached = self._drive_cfg_cache
+        if cached is not None and (now - cached[0]) < 30.0:
+            return cached[1]
         cfg = {
             "folder_id": os.getenv("COTIZACION_DRIVE_FOLDER_ID", "").strip(),
             "sa_json": os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip(),
@@ -588,12 +635,18 @@ class GitHubPhotoIndex:
             cfg["folder_id"] = cfg["folder_id"] or (env_vals.get("COTIZACION_DRIVE_FOLDER_ID") or "").strip()
             cfg["sa_json"] = cfg["sa_json"] or (env_vals.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
             cfg["sa_path"] = cfg["sa_path"] or (env_vals.get("GOOGLE_SERVICE_ACCOUNT_PATH") or "").strip()
+        cfg["folder_id"] = cfg["folder_id"] or DEFAULT_DRIVE_FOLDER_ID
+        has_creds = bool(cfg["sa_json"] or (cfg["sa_path"] and os.path.isfile(cfg["sa_path"])))
+        self._drive_cfg_cache = (now, cfg, bool(cfg["folder_id"] and has_creds))
         return cfg
 
     def is_drive_configured(self) -> bool:
-        cfg = self._resolve_drive_config()
-        has_creds = bool(cfg["sa_json"] or (cfg["sa_path"] and os.path.isfile(cfg["sa_path"])))
-        return bool(cfg["folder_id"] and has_creds)
+        now = time.monotonic()
+        cached = self._drive_cfg_cache
+        if cached is not None and (now - cached[0]) < 30.0:
+            return cached[2]
+        self._resolve_drive_config()
+        return bool(self._drive_cfg_cache and self._drive_cfg_cache[2])
 
     def _load_drive_creds(self):
         with self._token_lock:
@@ -714,8 +767,7 @@ class GitHubPhotoIndex:
                         meta = f.get("imageMediaMetadata") or {}
                         raw_thumb = f.get("thumbnailLink") or ""
                         thumb_url = re.sub(r"=s\d+$", "=s360", raw_thumb) if raw_thumb else ""
-                        stem_low = stem.lower()
-                        is_finish = any(tok in stem_low for tok in ("-finish", "_finish", " tela", " acabado", "swatch"))
+                        is_finish = _is_finish_stem(stem)
                         entry = DrivePhotoEntry(
                             file_id=str(f["id"]),
                             stem=stem,
@@ -775,7 +827,7 @@ class GitHubPhotoIndex:
 
         return self.get_status()
 
-    def start_drive_background_scan(self, *, only_when_no_local: bool = True) -> None:
+    def start_drive_background_scan(self, *, only_when_no_local: bool = False) -> None:
         """Lanza la indexación en RAM de Google Drive (`drive.readonly`) en un hilo no bloqueante."""
         if only_when_no_local and _safe_dir_exists(self.local_fallback_dir):
             return
@@ -811,13 +863,23 @@ class GitHubPhotoIndex:
                 return self._drive_lookup_cache[ckey]
 
             candidates: List[DrivePhotoEntry] = list(self._drive_sku_map.get(clave_up, []))
+            if not candidates and clave_up and (clave_up.startswith("INV-") or clave_up.startswith("INV_")):
+                candidates = list(self._drive_sku_map.get(clave_up[4:].strip(), []))
             if not candidates and clave_up:
                 comp = re.sub(r"[^A-Z0-9]", "", clave_up)
                 candidates = list(self._drive_compact_map.get(comp, []))
+                if not candidates and comp.startswith("INV") and len(comp) > 3:
+                    candidates = list(self._drive_compact_map.get(comp[3:], []))
             if not candidates and len(clave_up) >= 8:
                 bucket = self._drive_prefix8_map.get(clave_up[:8])
                 if bucket:
                     candidates = [ent for st, ent in bucket if st.startswith(clave_up)]
+            if not candidates and clave_up:
+                comp = re.sub(r"[^A-Z0-9]", "", clave_up)
+                if len(comp) >= 8:
+                    bucket = self._drive_prefix8_map.get(comp[:8])
+                    if bucket:
+                        candidates = [ent for st, ent in bucket if re.sub(r"[^A-Z0-9]", "", st).startswith(comp)]
             if not candidates and norm_name:
                 candidates = list(self._drive_name_map.get(norm_name, []))
                 if not candidates:
@@ -927,19 +989,24 @@ class GitHubPhotoIndex:
         return result
 
     # ------------------------------------------------------------------
-    # Estado y resolución combinada (1 GitHub -> 2 Local -> 3 Drive)
+    # Estado y resolución combinada (1 Google Drive Cotizacipón -> 2 Local fallback si no hay creds Google)
     # ------------------------------------------------------------------
 
     def get_status(self, *, not_modified: Optional[bool] = None) -> Dict[str, Any]:
         local_avail = _safe_dir_exists(self.local_fallback_dir)
         drive_cfg = self.is_drive_configured()
+        drive_folder_id = self._resolve_drive_config()["folder_id"]
         with self._lock:
+            drive_finish_count = sum(1 for e in self._drive_by_file_id.values() if e.is_finish)
             drive_info = {
                 "configured": drive_cfg,
+                "folder_id": drive_folder_id,
+                "primary": True,
                 "mode": "solo_lectura_drive_ram",
                 "scope": DRIVE_READONLY_SCOPE[0],
                 "indexed_files": self._drive_total_files,
                 "indexed_skus": len(self._drive_sku_map),
+                "finish_files": drive_finish_count,
                 "folders_done": self._drive_folders_done,
                 "last_scan_at": self._drive_last_scan_iso,
                 "scanning": self._drive_scanning,
@@ -950,19 +1017,24 @@ class GitHubPhotoIndex:
                     else ("escaneando" if self._drive_scanning else ("listo" if drive_cfg else "sin_credenciales"))
                 ),
             }
+            primary_source = "google_drive" if drive_cfg else ("local_cotizacion" if local_avail else "none")
             status: Dict[str, Any] = {
+                "primary_source": primary_source,
+                "drive_folder_id": drive_folder_id,
                 "repo": f"{self.owner}/{self.repo}",
                 "branch": self.branch,
                 "folder": GITHUB_FOLDER_PREFIX,
-                "mode": "solo_lectura_github",
+                "mode": "solo_lectura_drive_ram" if drive_cfg else "solo_lectura_local_ram",
                 "local_fallback_mode": "solo_lectura_ram",
                 "etag": self._etag,
-                "last_sync_at": self._last_sync_iso,
-                "ttl_seconds": self.ttl_seconds,
-                "indexed_files": self._total_files,
-                "indexed_keys": len(self._by_key),
-                "keys_with_finish": sum(1 for v in self._by_key.values() if "finish" in v),
-                "last_error": self._last_error,
+                "last_sync_at": self._drive_last_scan_iso or self._local_last_scan_iso or self._last_sync_iso,
+                "ttl_seconds": DRIVE_SCAN_TTL_SECONDS,
+                "indexed_files": self._drive_total_files if drive_cfg else (self._local_total_files or self._total_files),
+                "indexed_keys": len(self._drive_sku_map) if drive_cfg else (len(self._local_sku_map) or len(self._by_key)),
+                "keys_with_finish": drive_finish_count if drive_cfg else sum(1 for v in self._by_key.values() if "finish" in v),
+                "github_indexed_files": self._total_files,
+                "github_indexed_keys": len(self._by_key),
+                "last_error": self._drive_last_error if drive_cfg else (self._local_last_error or self._last_error),
                 "local_fallback_available": local_avail,
                 "local_indexed_files": self._local_total_files,
                 "local_indexed_skus": len(self._local_sku_map),
@@ -972,6 +1044,7 @@ class GitHubPhotoIndex:
                 "drive_configured": drive_cfg,
                 "drive_indexed_files": self._drive_total_files,
                 "drive_indexed_skus": len(self._drive_sku_map),
+                "drive_finish_files": drive_finish_count,
                 "drive_last_scan_at": self._drive_last_scan_iso,
                 "drive_scanning": self._drive_scanning,
                 "drive_last_error": self._drive_last_error,
@@ -1009,60 +1082,86 @@ class GitHubPhotoIndex:
         product_name: str = "",
         auto_sync: bool = True,
     ) -> Dict[str, Any]:
-        """Devuelve URLs (1: GitHub MCP-REPOCITORIO, 2: Cotizacipón local RAM, 3: Google Drive RAM)."""
+        """Devuelve URLs de fotos (1: Google Drive `Cotizacipón` en RAM; 2: fallback local solo si no hay creds Google)."""
         if auto_sync:
             self.ensure_fresh()
 
-        matched_key, kind_map = self._lookup_github_entry(photo_key, sku, supplier_sku)
+        matched_key: Optional[str] = None
         product_url: Optional[str] = None
         finish_url: Optional[str] = None
         gallery: List[Dict[str, str]] = []
         source = "none"
 
-        # Prioridad 1: GitHub MCP-REPOCITORIO
-        if kind_map:
-            source = "github"
-            for kind in PRODUCT_KIND_PRIORITY:
-                if kind in kind_map:
-                    product_url = self.build_raw_url(kind_map[kind][1])
-                    break
-            for kind in FINISH_KIND_PRIORITY:
-                if kind in kind_map:
-                    finish_url = self.build_raw_url(kind_map[kind][1])
-                    break
-            for kind in ("hero", "ambiente", "finish", "view1", "view2", "view3", "view4"):
-                if kind in kind_map:
-                    gallery.append(
-                        {
-                            "kind": kind,
-                            "url": self.build_raw_url(kind_map[kind][1]),
-                            "path": kind_map[kind][1],
-                        }
-                    )
+        # Prioridad 1 (PRINCIPAL): Google Drive `Cotizacipón` (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, drive.readonly)
+        cand_skus: List[str] = []
+        for raw_c in (sku, photo_key, supplier_sku):
+            cs = (raw_c or "").strip()
+            if cs and cs not in cand_skus:
+                cand_skus.append(cs)
+        if not cand_skus and product_name:
+            cand_skus = [""]
 
-        # Prioridad 2: Fallback local Cotizacipón en RAM (solo lectura, sin copiar archivos)
-        if not product_url:
-            local_prod, local_fin = self._lookup_local_entry(sku or photo_key or "", product_name=product_name)
-            if local_prod:
-                source = "local_cotizacion"
-                matched_key = local_prod.stem
-                product_url = self.build_local_api_url(local_prod.rel_path)
-                gallery.append({"kind": "local_product", "url": product_url, "path": local_prod.rel_path})
-            if not finish_url and local_fin:
-                finish_url = self.build_local_api_url(local_fin.rel_path)
-                gallery.append({"kind": "local_finish", "url": finish_url, "path": local_fin.rel_path})
+        if self._drive_total_files > 0:
+            for idx_c, cand_sku in enumerate(cand_skus):
+                drive_prod, drive_fin = self._lookup_drive_entry(
+                    cand_sku, product_name=(product_name if idx_c == 0 else "")
+                )
+                if drive_prod or drive_fin:
+                    if drive_prod:
+                        source = "google_drive"
+                        matched_key = drive_prod.stem
+                        product_url = self.build_drive_api_url(drive_prod.file_id)
+                        gallery.append({"kind": "drive_product", "url": product_url, "path": drive_prod.file_id})
+                    if drive_fin:
+                        if source == "none":
+                            source = "google_drive"
+                            matched_key = drive_fin.stem
+                        finish_url = self.build_drive_api_url(drive_fin.file_id)
+                        gallery.append({"kind": "drive_finish", "url": finish_url, "path": drive_fin.file_id})
+                    if product_url:
+                        break
 
-        # Prioridad 3: Fallback nube Google Drive (`drive.readonly`, RAM, cero archivos en disco)
-        if not product_url:
-            drive_prod, drive_fin = self._lookup_drive_entry(sku or photo_key or "", product_name=product_name)
-            if drive_prod:
-                source = "google_drive"
-                matched_key = drive_prod.stem
-                product_url = self.build_drive_api_url(drive_prod.file_id)
-                gallery.append({"kind": "drive_product", "url": product_url, "path": drive_prod.file_id})
-            if not finish_url and drive_fin:
-                finish_url = self.build_drive_api_url(drive_fin.file_id)
-                gallery.append({"kind": "drive_finish", "url": finish_url, "path": drive_fin.file_id})
+        # Prioridad 2 (FALLBACK SOLO SIN CREDENCIALES GOOGLE): Carpeta local `Cotizacipón` en RAM
+        if not product_url and self._local_total_files > 0 and not self.is_drive_configured():
+            for idx_c, cand_sku in enumerate(cand_skus):
+                local_prod, local_fin = self._lookup_local_entry(
+                    cand_sku, product_name=(product_name if idx_c == 0 else "")
+                )
+                if local_prod or local_fin:
+                    if local_prod:
+                        source = "local_cotizacion"
+                        matched_key = local_prod.stem
+                        product_url = self.build_local_api_url(local_prod.rel_path)
+                        gallery.append({"kind": "local_product", "url": product_url, "path": local_prod.rel_path})
+                    if not finish_url and local_fin:
+                        finish_url = self.build_local_api_url(local_fin.rel_path)
+                        gallery.append({"kind": "local_finish", "url": finish_url, "path": local_fin.rel_path})
+                    if product_url:
+                        break
+
+        # Compatibilidad unitaria en memoria cuando `_index_paths()` fue poblado explícitamente en pruebas aisladas
+        if not product_url and self._by_key:
+            gh_key, kind_map = self._lookup_github_entry(photo_key, sku, supplier_sku)
+            if kind_map:
+                source = "github"
+                matched_key = gh_key
+                for kind in PRODUCT_KIND_PRIORITY:
+                    if kind in kind_map:
+                        product_url = self.build_raw_url(kind_map[kind][1])
+                        break
+                for kind in FINISH_KIND_PRIORITY:
+                    if kind in kind_map:
+                        finish_url = self.build_raw_url(kind_map[kind][1])
+                        break
+                for kind in ("hero", "ambiente", "finish", "view1", "view2", "view3", "view4"):
+                    if kind in kind_map:
+                        gallery.append(
+                            {
+                                "kind": kind,
+                                "url": self.build_raw_url(kind_map[kind][1]),
+                                "path": kind_map[kind][1],
+                            }
+                        )
 
         return {
             "matched_key": matched_key,

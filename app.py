@@ -112,14 +112,14 @@ def _start_background_warmup(db_path: str, *, warm_pipeline: bool = True) -> Non
     def _photo_worker() -> None:
         try:
             idx = get_photo_index()
-            idx.start_local_background_scan()
-            if os.environ.get("COTIZACION_DRIVE_FOLDER_ID") and hasattr(idx, "start_drive_background_scan"):
-                idx.start_drive_background_scan(only_when_no_local=True)
-            idx.sync_now(timeout=10.0)
+            if idx.is_drive_configured():
+                idx.start_drive_background_scan(only_when_no_local=False)
+            else:
+                idx.start_local_background_scan()
         except Exception:
             pass
 
-    threading.Thread(target=_photo_worker, name="github-photo-sync", daemon=True).start()
+    threading.Thread(target=_photo_worker, name="drive-photo-sync", daemon=True).start()
 
     if warm_pipeline:
         threading.Thread(

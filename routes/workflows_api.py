@@ -33,6 +33,7 @@ from security import (
     authorize_action,
     authorize_field_edit,
     check_store_scope,
+    is_system_owner,
     record_audit,
 )
 from services.github_photos import get_photo_index
@@ -150,8 +151,7 @@ def get_budget():
             "payment_grand_total": raw_cal.get("grand_total", 0.0),
         }
 
-        return {
-            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
+        out_budget = {
             "summary": summary,
             "categories": cats_formatted,
             "release_list": release_list,
@@ -167,6 +167,9 @@ def get_budget():
             "proposals": proposals,
             "overdue_orders": pipe.get("overdue_orders") or [],
         }
+        if is_system_owner(user):
+            out_budget["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+        return out_budget
 
     return cached_json_ok("budget", _build, user, conn=conn)
 
@@ -829,8 +832,7 @@ def get_promotions():
             """
         ).fetchall()
 
-        return {
-            "sandbox_mode": get_odoo_adapter().mode == "sandbox",
+        out_promos = {
             "cycle": {
                 "label": f"Día 26 al 25 ({cur_start.isoformat()} a {cur_end.isoformat()})",
                 "start": cur_start.isoformat(),
@@ -846,6 +848,9 @@ def get_promotions():
             "previous_promotion_result": prev_items,
             "batches": [dict(b) for b in batches_rows],
         }
+        if is_system_owner(user):
+            out_promos["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
+        return out_promos
 
     return cached_json_ok("promotions", _build, user, conn=conn)
 

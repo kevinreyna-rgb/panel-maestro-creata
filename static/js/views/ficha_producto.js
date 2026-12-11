@@ -79,7 +79,7 @@
           </div>
           <div class="kv-item">
             <div class="kv-label">Por llegar</div>
-            <div class="kv-value num">${window.UI.num(p.incoming_qty, 0)} ${p.next_arrival_date ? `<span class="muted" style="font-size:10.5px;">(${window.UI.esc(p.next_arrival_date)})</span>` : ''}</div>
+            <div class="kv-value num">${window.UI.num(p.incoming_qty, 0)} ${p.next_arrival_date ? `<span class="muted" style="">(${window.UI.esc(p.next_arrival_date)})</span>` : ''}</div>
           </div>
           <div class="kv-item">
             <div class="kv-label">Venta 3 meses</div>
@@ -104,7 +104,7 @@
         </div>
         ${
           p.analysis_short
-            ? `<div style="font-size:12px;background:var(--bg-canvas);padding:8px 10px;border-radius:6px;">
+            ? `<div style="background:var(--bg-canvas);padding:8px 10px;border-radius:6px;">
                 ${p.analysis_label ? `<strong>${window.UI.esc(p.analysis_label)}:</strong> ` : ''}${window.UI.esc(p.analysis_short)}
               </div>`
             : ''
@@ -311,7 +311,7 @@
                     </div>
                   </div>
                   <p style="margin:0 0 8px;">${window.UI.esc(analysis.full_text || analysis.short_text || '')}</p>
-                  ${analysis.recommended_action ? `<div style="font-size:12.5px;"><strong>Acción sugerida:</strong> ${window.UI.esc(analysis.recommended_action)}</div>` : ''}
+                  ${analysis.recommended_action ? `<div style=""><strong>Acción sugerida:</strong> ${window.UI.esc(analysis.recommended_action)}</div>` : ''}
                   ${
                     canFeedback
                       ? `<div class="row-gap" style="margin-top:10px;">
@@ -455,12 +455,12 @@
                   ? comments
                       .map(
                         (c) => `<div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg-canvas);">
-                          <div class="row-between" style="font-size:11.5px;margin-bottom:3px;">
+                          <div class="row-between" style="margin-bottom:3px;">
                             <strong>${window.UI.esc(c.author || c.username || '')}</strong>
                             <span class="muted">${window.UI.esc(c.created_at || '')}</span>
                           </div>
                           <div>${window.UI.esc(c.body || c.text)}</div>
-                          ${c.is_task ? `<div style="margin-top:4px;font-size:11.5px;"><span class="pill pill-accent">Tarea</span> ${(c.assigned_to || c.assigned_role) ? `Responsable: ${window.UI.esc(c.assigned_to || c.assigned_role)}` : ''} ${c.due_date ? `· Compromiso: ${window.UI.esc(c.due_date)}` : ''}</div>` : ''}
+                          ${c.is_task ? `<div style="margin-top:4px;"><span class="pill pill-accent">Tarea</span> ${(c.assigned_to || c.assigned_role) ? `Responsable: ${window.UI.esc(c.assigned_to || c.assigned_role)}` : ''} ${c.due_date ? `· Compromiso: ${window.UI.esc(c.due_date)}` : ''}</div>` : ''}
                         </div>`
                       )
                       .join('')
@@ -470,17 +470,17 @@
             <form id="drawer-comment-form" class="stack-sm">
               <textarea id="comment-body" rows="2" placeholder="Agregar comentario o tarea…" required></textarea>
               <div class="row-gap">
-                <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;">
+                <label style="display:inline-flex;align-items:center;gap:4px;">
                   <input type="checkbox" id="comment-is-task"> Tarea
                 </label>
-                <select id="comment-role" style="font-size:12px;padding:4px 7px;">
+                <select id="comment-role" style="padding:4px 7px;">
                   <option value="">Responsable</option>
                   <option value="compras">Compras</option>
                   <option value="gerente_comercial">Gerente comercial</option>
                   <option value="direccion">Dirección</option>
                   <option value="almacen">Almacén</option>
                 </select>
-                <input type="date" id="comment-due" style="font-size:12px;padding:4px 7px;">
+                <input type="date" id="comment-due" style="padding:4px 7px;">
                 <button type="submit" class="btn btn-xs btn-primary">Guardar</button>
               </div>
             </form>

@@ -291,6 +291,8 @@ class GitHubPhotoIndex:
         self._drive_creds = None
         self._drive_service = None
         self._drive_scanning: bool = False
+        self._drive_scan_done_event = threading.Event()
+        self._drive_scan_done_event.set()
         self._drive_last_scan_ts: float = 0.0
         self._drive_last_scan_iso: Optional[str] = None
         self._drive_last_error: Optional[str] = None
@@ -709,13 +711,20 @@ class GitHubPhotoIndex:
                 self._drive_last_error = None
             return self.get_status()
 
+        wait_event: Optional[threading.Event] = None
         with self._lock:
             if self._drive_scanning:
+                wait_event = self._drive_scan_done_event
+            elif not force and self._drive_total_files > 0 and (time.time() - self._drive_last_scan_ts) < DRIVE_SCAN_TTL_SECONDS:
                 return self.get_status()
-            if not force and self._drive_total_files > 0 and (time.time() - self._drive_last_scan_ts) < DRIVE_SCAN_TTL_SECONDS:
-                return self.get_status()
-            self._drive_scanning = True
-            self._drive_folders_done = 0
+            else:
+                self._drive_scanning = True
+                self._drive_folders_done = 0
+                self._drive_scan_done_event.clear()
+
+        if wait_event is not None:
+            wait_event.wait(timeout=90.0)
+            return self.get_status()
 
         try:
             drive = self._get_drive_service()
@@ -824,6 +833,7 @@ class GitHubPhotoIndex:
         finally:
             with self._lock:
                 self._drive_scanning = False
+                self._drive_scan_done_event.set()
 
         return self.get_status()
 

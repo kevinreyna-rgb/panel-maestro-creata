@@ -1,0 +1,3 @@
+# Garantizar fin de línea LF en scripts de shell para Linux / GitHub Codespaces
+*.sh text eol=lf
+.devcontainer/*.sh text eol=lf

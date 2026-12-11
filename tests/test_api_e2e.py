@@ -226,10 +226,16 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertIn(ph_st["mode"], ("solo_lectura_drive_ram", "solo_lectura_local_ram"))
         self.assertEqual(ph_st["drive_folder_id"], "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg")
 
-        # 5. Verificar .gitignore y render.yaml de despliegue (0 secretos literales, 0 BDs versionadas)
+        # 5. Verificar .gitignore, .gitattributes, .devcontainer/start.sh (LF sin CRLF) y render.yaml (0 secretos, 0 BDs)
         gi_txt = (PANEL_ROOT / ".gitignore").read_text(encoding="utf-8")
         for pat in (".env", "data/*.db", "__pycache__/"):
             self.assertIn(pat, gi_txt, f"Falta regla '{pat}' en panel_maestro/.gitignore")
+        ga_path = PANEL_ROOT / ".gitattributes"
+        self.assertTrue(ga_path.is_file(), "Falta panel_maestro/.gitattributes")
+        self.assertIn("*.sh text eol=lf", ga_path.read_text(encoding="utf-8"))
+        start_sh = PANEL_ROOT / ".devcontainer" / "start.sh"
+        self.assertTrue(start_sh.is_file(), "Falta panel_maestro/.devcontainer/start.sh")
+        self.assertEqual(start_sh.read_bytes().count(b"\r"), 0, "start.sh no debe contener CRLF (\\r)")
         ry_txt = (PANEL_ROOT / "render.yaml").read_text(encoding="utf-8")
         self.assertIn("gunicorn wsgi:app", ry_txt)
         self.assertIn("sync: false", ry_txt)
@@ -937,7 +943,54 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             403,
         )
 
-        # 5. Edición completa de cuenta (full_name, username, alt_email, role, store_id, active, new_password) + reset clave
+        # 5. Migración idempotente init_db(): usuarios reales con clave temporal "1234" y must_change_password=0 pasan a 1;
+        #    usuarios con clave personalizada permanecen en must_change_password=0 (compatibilidad Codespace existente)
+        from db import init_db, now_iso
+        from security import hash_password
+
+        mig_db = os.path.join(self.tmp_dir, "codespace_mig_check.db")
+        init_db(mig_db)
+        cm = get_connection(mig_db)
+        try:
+            ts = now_iso()
+            cm.execute(
+                """
+                INSERT INTO users (username, full_name, email, role, password_hash, active, must_change_password, created_at)
+                VALUES (?, ?, ?, 'compras', ?, 1, 0, ?),
+                       (?, ?, ?, 'direccion', ?, 1, 0, ?)
+                """,
+                (
+                    "temp.user@creatamuebles.com",
+                    "Temp User",
+                    "temp.user@creatamuebles.com",
+                    hash_password("1234"),
+                    ts,
+                    "custom.user@creatamuebles.com",
+                    "Custom User",
+                    "custom.user@creatamuebles.com",
+                    hash_password("ClavePersonal99!"),
+                    ts,
+                ),
+            )
+            cm.commit()
+        finally:
+            cm.close()
+
+        init_db(mig_db)
+        cm2 = get_connection(mig_db)
+        try:
+            mcp_temp = cm2.execute(
+                "SELECT must_change_password FROM users WHERE username = 'temp.user@creatamuebles.com'"
+            ).fetchone()[0]
+            mcp_custom = cm2.execute(
+                "SELECT must_change_password FROM users WHERE username = 'custom.user@creatamuebles.com'"
+            ).fetchone()[0]
+            self.assertEqual(mcp_temp, 1)
+            self.assertEqual(mcp_custom, 0)
+        finally:
+            cm2.close()
+
+        # 6. Edición completa de cuenta (full_name, username, alt_email, role, store_id, active, new_password) + reset clave
         self._login("kevin.reyna@creatamuebles.com", kevin_pwd)
         r_me_kev = self.client.get("/api/me").get_json()
         self.assertIn("sandbox_mode", r_me_kev)

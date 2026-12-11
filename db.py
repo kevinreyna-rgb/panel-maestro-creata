@@ -1033,6 +1033,59 @@ def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
         )
 
 
+def _enforce_temp_password_change_flag(conn: sqlite3.Connection) -> int:
+    """Marca `must_change_password = 1` de forma idempotente en cuentas reales activas
+    que aún conservan la contraseña temporal inicial (`1234`).
+
+    Garantiza que una BD existente (p. ej. GitHub Codespace previo a `must_change_password`)
+    exija el cambio de clave al reiniciar sin afectar a cuentas que ya cambiaron su clave
+    ni a los usuarios demo de `seed_data.py`.
+    """
+    rows = conn.execute(
+        """
+        SELECT u.id, u.password_hash
+        FROM users u
+        WHERE u.active = 1
+          AND u.username LIKE '%@%'
+          AND COALESCE(u.must_change_password, 0) = 0
+          AND COALESCE(u.password_hash, '') <> ''
+          AND NOT EXISTS (
+              SELECT 1
+              FROM audit_log a
+              WHERE a.entity_type = 'user'
+                AND a.entity_id = u.id
+                AND a.field_name = 'password_change'
+          )
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+    try:
+        from werkzeug.security import check_password_hash
+    except ImportError:
+        return 0
+
+    # Cache por hash idéntico (los 47 usuarios importados por lote comparten hash -> 1 sola verificación PBKDF2)
+    hash_is_temp_cache: Dict[str, bool] = {}
+    ids_to_flag: List[int] = []
+    for row in rows:
+        pwd_hash = str(row["password_hash"] or "")
+        if pwd_hash not in hash_is_temp_cache:
+            try:
+                hash_is_temp_cache[pwd_hash] = bool(check_password_hash(pwd_hash, "1234"))
+            except Exception:
+                hash_is_temp_cache[pwd_hash] = False
+        if hash_is_temp_cache[pwd_hash]:
+            ids_to_flag.append(int(row["id"]))
+
+    if ids_to_flag:
+        conn.executemany(
+            "UPDATE users SET must_change_password = 1 WHERE id = ?",
+            [(uid,) for uid in ids_to_flag],
+        )
+    return len(ids_to_flag)
+
+
 def init_db(db_path: Optional[str | Path] = None) -> Path:
     """Crea todas las tablas, índices y triggers inalterables de forma idempotente."""
     path = get_db_path(db_path)
@@ -1054,6 +1107,7 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
             conn.execute("ALTER TABLE users ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_users_lower_alt_email ON users(LOWER(alt_email));")
         ensure_default_role_permissions(conn)
+        _enforce_temp_password_change_flag(conn)
         conn.commit()
     finally:
         conn.close()

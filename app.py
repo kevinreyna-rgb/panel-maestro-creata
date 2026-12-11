@@ -130,8 +130,8 @@ def _start_background_warmup(db_path: str, *, warm_pipeline: bool = True) -> Non
         ).start()
 
 
-def _start_cloud_data_sync_background(db_path: str) -> None:
-    """Sincroniza fuentes externas (100% solo lectura) en segundo plano al iniciar en Render."""
+def _start_cloud_data_sync_background(db_path: str) -> threading.Thread:
+    """Sincroniza fuentes externas (100% solo lectura) en segundo plano al iniciar en nube/Codespaces."""
 
     def _cloud_worker() -> None:
         try:
@@ -139,9 +139,9 @@ def _start_cloud_data_sync_background(db_path: str) -> None:
             from engines.pipeline import recompute_all
 
             sync_all_sources(db_path=db_path, triggered_by="cloud_startup")
-            conn = get_connection(db_path)
+            conn = get_connection(db_path, reuse=False)
             try:
-                recompute_all(conn, write_cache=True)
+                recompute_all(conn, write_cache=True, include_heavy_detail=False)
             finally:
                 conn.close()
             invalidate_caches(db_path)
@@ -149,7 +149,74 @@ def _start_cloud_data_sync_background(db_path: str) -> None:
         except Exception:
             pass
 
-    threading.Thread(target=_cloud_worker, name="cloud-readonly-sync", daemon=True).start()
+    t = threading.Thread(target=_cloud_worker, name="cloud-readonly-sync", daemon=True)
+    t.start()
+    return t
+
+
+def _start_cloud_drive_photo_refresh_or_warmup(
+    db_path: str,
+    *,
+    cache_exists: bool,
+    warm_when_clean: bool = True,
+) -> threading.Thread:
+    """Verifica en segundo plano si una BD existente en nube/Codespaces aún contiene
+    URLs antiguas de GitHub o carece de fotos de Google Drive (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`)
+    en `panel_cache`, recalculando el caché automáticamente sin bloquear `/api/health`."""
+
+    def _refresh_worker() -> None:
+        try:
+            idx = get_photo_index()
+            drive_configured = idx.is_drive_configured()
+
+            needs_recompute = not cache_exists
+            if not needs_recompute and drive_configured:
+                conn_chk = get_connection(db_path, reuse=False)
+                try:
+                    row = conn_chk.execute(
+                        """
+                        SELECT
+                            EXISTS(
+                                SELECT 1 FROM panel_cache
+                                WHERE metrics_json LIKE '%raw.githubusercontent.com%'
+                            ) AS has_github_photos,
+                            EXISTS(
+                                SELECT 1 FROM panel_cache
+                                WHERE metrics_json LIKE '%/api/photos/drive/%'
+                            ) AS has_drive_photos
+                        """
+                    ).fetchone()
+                    has_github_photos = bool(row[0]) if row else False
+                    has_drive_photos = bool(row[1]) if row else False
+                    if has_github_photos or not has_drive_photos:
+                        needs_recompute = True
+                finally:
+                    conn_chk.close()
+
+            if needs_recompute:
+                from engines.pipeline import recompute_all
+
+                if drive_configured:
+                    idx.sync_drive_index(force=True)
+                conn = get_connection(db_path, reuse=False)
+                try:
+                    recompute_all(conn, write_cache=True, include_heavy_detail=False)
+                finally:
+                    conn.close()
+                invalidate_caches(db_path)
+                warm_caches(db_path)
+            elif warm_when_clean:
+                if drive_configured:
+                    idx.sync_drive_index(force=False)
+                else:
+                    idx.sync_local_index(force=False)
+                warm_caches(db_path)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_refresh_worker, name="cloud-drive-photo-refresh", daemon=True)
+    t.start()
+    return t
 
 
 def create_app(
@@ -197,6 +264,10 @@ def create_app(
     conn_init = get_connection(resolved_db)
     try:
         prod_count = int(conn_init.execute("SELECT COUNT(*) FROM products").fetchone()[0])
+        archived_count = int(conn_init.execute("SELECT COUNT(*) FROM products WHERE archived = 1").fetchone()[0])
+        sales_smuebleria_count = int(
+            conn_init.execute("SELECT COUNT(*) FROM sales_history WHERE source = 'smuebleria'").fetchone()[0]
+        )
         cache_exists = conn_init.execute("SELECT 1 FROM panel_cache LIMIT 1").fetchone() is not None
         real_users_count = int(
             conn_init.execute("SELECT COUNT(*) FROM users WHERE active = 1 AND username LIKE '%@%'").fetchone()[0]
@@ -208,7 +279,7 @@ def create_app(
 
     # En modo nube real (`PANEL_MAESTRO_AUTO_CLOUD_SYNC=1`), NUNCA poblar datos ficticios de `seed_data.py`:
     # inicializar únicamente estructura base (tiendas, ubicaciones, capacidades, parámetros, vistas)
-    # y extraer usuarios + catálogo/inventario/ventas reales en solo lectura.
+    # y extraer/migrar usuarios + catálogo/inventario/ventas + fotos Drive reales en solo lectura.
     if auto_cloud_sync and not testing:
         from connectors.live_sync import bootstrap_structural_data
 
@@ -228,9 +299,22 @@ def create_app(
             except Exception:
                 pass
 
-        if prod_count == 0 or real_users_count == 0:
-            # Extraer catálogo/precios/inventario/ventas/OC en hilo no bloqueante (mantiene /api/health 200 inmediato)
-            _start_cloud_data_sync_background(str(resolved_db))
+        needs_full_cloud_sync = (
+            prod_count == 0
+            or real_users_count == 0
+            or archived_count > 0
+            or sales_smuebleria_count == 0
+        )
+        if needs_full_cloud_sync:
+            # Extraer catálogo/precios/inventario/ventas/OC y purgar seed en hilo no bloqueante (mantiene /api/health 200 inmediato)
+            app.extensions["cloud_startup_thread"] = _start_cloud_data_sync_background(str(resolved_db))
+        else:
+            # BD ya poblada: verificar/migrar fotos Google Drive en `panel_cache` y precalentar en segundo plano
+            app.extensions["cloud_startup_thread"] = _start_cloud_drive_photo_refresh_or_warmup(
+                str(resolved_db),
+                cache_exists=cache_exists,
+                warm_when_clean=sync_photos_async,
+            )
     else:
         if seed and prod_count == 0:
             seed_all(resolved_db)
@@ -248,8 +332,8 @@ def create_app(
             except ImportError:
                 pass
 
-    if sync_photos_async and not testing:
-        _start_background_warmup(str(resolved_db), warm_pipeline=not (auto_cloud_sync and (prod_count == 0 or real_users_count == 0)))
+    if sync_photos_async and not testing and not auto_cloud_sync:
+        _start_background_warmup(str(resolved_db), warm_pipeline=True)
 
     # Registro de blueprints REST y manejadores de error
     register_blueprints(app)

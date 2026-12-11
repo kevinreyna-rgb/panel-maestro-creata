@@ -131,7 +131,7 @@
       const openBtn = c.querySelector('#an-open-panel');
       if (openBtn) {
         openBtn.addEventListener('click', () => {
-          window.App.navigate('panel_maestro', curRep.filter_params || {});
+          window.App.navigate('panel_maestro', curRep.panel_filter || curRep.filter_params || {});
         });
       }
 
@@ -164,6 +164,39 @@
       });
     },
 
+    formatReportValue(val, col) {
+      if (val === null || val === undefined || val === '') return '—';
+      if (col.type === 'currency') return window.UI.money(val, col.kind || 'costo');
+      if (col.type === 'percent') return window.UI.pct(val, 1);
+      if (typeof val === 'number') return window.UI.num(val, Number.isInteger(val) ? 0 : 1);
+      if (typeof val === 'boolean') return val ? 'Sí' : 'No';
+      if (Array.isArray(val)) {
+        if (!val.length) return '—';
+        return val
+          .map((item) => {
+            if (item === null || item === undefined) return '';
+            if (typeof item === 'object') {
+              const label = item.name || item.category || item.characteristic || item.store || item.label || item.key || '';
+              const metric = item.units !== undefined ? `${window.UI.num(item.units, 0)} pzas` : item.count !== undefined ? window.UI.num(item.count, 0) : item.value !== undefined ? item.value : '';
+              if (label && metric !== '') return `<span class="pill">${window.UI.esc(label)}: ${window.UI.esc(metric)}</span>`;
+              if (label) return `<span class="pill">${window.UI.esc(label)}</span>`;
+              return `<span class="pill">${window.UI.esc(Object.entries(item).map(([k, v]) => `${k}: ${v}`).join(', '))}</span>`;
+            }
+            return `<span class="pill">${window.UI.esc(item)}</span>`;
+          })
+          .filter(Boolean)
+          .join(' ');
+      }
+      if (typeof val === 'object') {
+        const entries = Object.entries(val);
+        if (!entries.length) return '—';
+        return entries
+          .map(([k, v]) => `<span class="pill">${window.UI.esc(k)}: ${window.UI.esc(typeof v === 'number' ? window.UI.num(v, Number.isInteger(v) ? 0 : 1) : v)}</span>`)
+          .join(' ');
+      }
+      return window.UI.esc(val);
+    },
+
     renderReportBody(rep) {
       const rows = Array.isArray(rep.rows) ? rep.rows : Array.isArray(rep.items) ? rep.items : Array.isArray(rep) ? rep : [];
       if (!rows.length) {
@@ -186,14 +219,7 @@
                     .map((col) => {
                       const val = r[col.key];
                       const isNum = typeof val === 'number';
-                      const disp =
-                        col.type === 'currency'
-                          ? window.UI.money(val, col.kind || 'costo')
-                          : col.type === 'percent'
-                            ? window.UI.pct(val, 1)
-                            : isNum
-                              ? window.UI.num(val, Number.isInteger(val) ? 0 : 1)
-                              : window.UI.esc(val ?? '—');
+                      const disp = this.formatReportValue(val, col);
                       return `<td class="${col.align === 'right' || isNum || col.type === 'currency' ? 'num' : ''}">${disp}</td>`;
                     })
                     .join('')}</tr>`

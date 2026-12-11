@@ -369,10 +369,43 @@
 
     renderPagos(el, calendar) {
       const weeks = Array.isArray(calendar) ? calendar : (calendar && calendar.weeks) || [];
+      const freightBreakdown = (calendar && calendar.freight_breakdown) || (this.state.data && this.state.data.freight_breakdown) || null;
       const maxTotal = Math.max(
         1,
         ...weeks.map((w) => (Number(w.committed) || 0) + (Number(w.draft) || 0) + (Number(w.freight_and_duties ?? w.freight) || 0))
       );
+
+      const LABELS_FB = {
+        nacional_flete: 'Flete nacional',
+        importado_total: 'Gastos de traída importados',
+        flete_maritimo: 'Flete marítimo',
+        arancel: 'Arancel',
+        agente_aduanal: 'Agente aduanal',
+        logistica_nacional: 'Logística nacional',
+        total_gastos_traida: 'Total gastos de traída',
+      };
+
+      const renderBreakdown = (fb) => {
+        if (!fb || typeof fb !== 'object') return '';
+        const flat = [];
+        if (Array.isArray(fb)) {
+          fb.forEach((it) => flat.push({ label: it.label || it.concept || it.name || '', amount: it.amount ?? it.cost ?? it.value }));
+        } else {
+          Object.entries(fb).forEach(([k, v]) => {
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              Object.entries(v).forEach(([sk, sv]) => flat.push({ label: LABELS_FB[sk] || sk, amount: sv }));
+            } else {
+              flat.push({ label: LABELS_FB[k] || k, amount: v });
+            }
+          });
+        }
+        if (!flat.length) return '';
+        return `<div class="kv-grid" style="margin-top:14px;">
+          ${flat
+            .map((it) => `<div class="kv-item"><div class="kv-label">${window.UI.esc(it.label)}</div><div class="kv-value money">${typeof it.amount === 'number' ? window.UI.money(it.amount, 'costo') : window.UI.esc(it.amount ?? '—')}</div></div>`)
+            .join('')}
+        </div>`;
+      };
 
       el.innerHTML = `
         <div class="card">
@@ -393,9 +426,12 @@
                       const dr = Number(w.draft) || 0;
                       const fr = Number(w.freight_and_duties ?? w.freight) || 0;
                       const tot = comm + dr + fr;
+                      const wkFb = w.freight_breakdown && typeof w.freight_breakdown === 'object'
+                        ? Object.entries(w.freight_breakdown).map(([k, v]) => `${k}: ${window.UI.moneyInline(v)}`).join(' · ')
+                        : '';
                       return `<div class="cashflow-row">
                         <div><strong>${window.UI.esc(w.week || w.label)}</strong></div>
-                        <div class="cashflow-track" title="Comprometido: ${window.UI.moneyInline(comm)} · Pedido: ${window.UI.moneyInline(dr)} · Traída: ${window.UI.moneyInline(fr)}">
+                        <div class="cashflow-track" title="Comprometido: ${window.UI.moneyInline(comm)} · Pedido: ${window.UI.moneyInline(dr)} · Traída: ${window.UI.moneyInline(fr)}${wkFb ? ' (' + wkFb + ')' : ''}">
                           <div class="cashflow-committed" style="width:${(comm / maxTotal) * 100}%;"></div>
                           <div class="cashflow-draft" style="width:${(dr / maxTotal) * 100}%;"></div>
                           <div class="cashflow-freight" style="width:${(fr / maxTotal) * 100}%;"></div>
@@ -407,6 +443,7 @@
                 </div>`
               : '<div class="empty-state"><div class="empty-state-title">Sin pagos programados en el calendario</div></div>'
           }
+          ${renderBreakdown(freightBreakdown)}
         </div>
       `;
     },
@@ -488,6 +525,7 @@
                         </td>
                         <td class="money">${window.UI.money(l.line_cost ?? l.cost, 'costo')}</td>
                         <td>
+                          ${l.is_exhibition_line || l.for_exhibition ? `<span class="pill pill-accent">Para exhibición${l.target_store_name ? ' · ' + window.UI.esc(l.target_store_name) : ''}</span>` : ''}
                           ${l.out_of_budget ? window.UI.semBadge('rojo', 'Fuera de presupuesto') : ''}
                           ${Number(l.final_qty ?? l.qty) !== Number(l.suggested_qty) ? '<span class="pill pill-accent">Cambiado por Compras</span>' : ''}
                         </td>

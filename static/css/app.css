@@ -949,6 +949,21 @@ input:focus, select:focus, textarea:focus {
   white-space: nowrap;
   cursor: pointer;
   user-select: none;
+  padding-right: 14px;
+}
+
+.col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 2;
+}
+
+.col-resize-handle:hover {
+  background: var(--accent-border);
 }
 
 .pm-table thead tr.col-row th:hover {
@@ -1217,6 +1232,18 @@ input:focus, select:focus, textarea:focus {
   background: var(--amber-soft);
   color: var(--amber);
   border-color: var(--amber-border);
+}
+
+.store-chip.sin-stock {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: var(--red-border);
+}
+
+.store-chip.no-aplica {
+  background: var(--gray-soft);
+  color: var(--gray);
+  border-color: var(--gray-border);
 }
 
 /* ==========================================================================

@@ -927,6 +927,23 @@ def evaluate_semaphores_and_alerts(
     if ind_rep["color"] == "rojo":
         _add_alert("Más de 30 días en reparación", "rojo", ind_rep["detail"], ["Resolver o rematar"])
 
+    if sales_info.get("is_top_vaca"):
+        _add_alert(
+            "Top es Vaca",
+            "ámbar",
+            "Producto Top con margen por debajo de la mediana de su subcategoría: negociar costo o revisar precio.",
+            ["Revisar precio o descuento"],
+        )
+
+    if sales_info.get("performance_label_changed"):
+        prev_lbl = product.get("previous_performance_label") or "Sin clasificar"
+        curr_lbl = sales_info.get("performance_label") or "Sin clasificar"
+        _add_alert(
+            "Cambio de etiqueta",
+            "ámbar",
+            f"Etiqueta de desempeño cambió de {prev_lbl} a {curr_lbl}.",
+        )
+
     if missing_req:
         _add_alert("Sin datos", "gris", f"Faltan datos obligatorios: {', '.join(missing_req)}.")
 

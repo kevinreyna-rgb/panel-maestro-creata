@@ -347,9 +347,9 @@
                       .map(
                         (loc) => `<tr>
                           <td>${window.UI.esc(loc.location_name || loc.location)}</td>
-                          <td class="num">${window.UI.num(loc.physical_qty ?? loc.qty, 0)}</td>
-                          <td class="num">${window.UI.num(loc.reserved_qty ?? 0, 0)}</td>
-                          <td class="num"><strong>${window.UI.num(loc.available_qty ?? loc.qty, 0)}</strong></td>
+                          <td class="num">${window.UI.num(loc.qty_physical ?? loc.physical_qty ?? loc.qty, 0)}</td>
+                          <td class="num">${window.UI.num(loc.qty_reserved ?? loc.reserved_qty ?? 0, 0)}</td>
+                          <td class="num"><strong>${window.UI.num(loc.qty_available ?? loc.available_qty ?? loc.qty, 0)}</strong></td>
                         </tr>`
                       )
                       .join('')}</tbody>
@@ -367,18 +367,20 @@
                     <thead><tr><th>Orden</th><th>Fecha compromiso</th><th class="num">Piezas</th><th>Estado</th>${canManageOrders ? '<th>Acción</th>' : ''}</tr></thead>
                     <tbody>${openOrders
                       .map((o) => {
+                        const oid = o.po_id ?? o.id;
+                        const qtyVal = o.qty_pending ?? o.qty ?? o.qty_ordered;
                         const isOver = Number(o.days_overdue) > 0;
                         const is90 = Boolean(o.over_90_days || Number(o.days_overdue) > 90);
                         return `<tr>
-                          <td><strong>${window.UI.esc(o.po_number || o.id)}</strong></td>
-                          <td>${window.UI.esc(o.expected_date || '—')}</td>
-                          <td class="num">${window.UI.num(o.qty, 0)}</td>
+                          <td><strong>${window.UI.esc(o.po_number || oid)}</strong></td>
+                          <td>${window.UI.esc(o.expected_date || o.promised_date || '—')}</td>
+                          <td class="num">${window.UI.num(qtyVal, 0)}</td>
                           <td>${is90 ? window.UI.semBadge('rojo', 'Orden vencida más de 90 días') : isOver ? window.UI.semBadge('rojo', `Atrasada (${o.days_overdue} d)`) : window.UI.semBadge('verde', 'En tiempo')}</td>
                           ${
                             canManageOrders && isOver
                               ? `<td><div class="row-gap">
-                                  <button type="button" class="btn btn-xs btn-danger js-drawer-cancel-po" data-oid="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Cancelar orden</button>
-                                  <button type="button" class="btn btn-xs js-drawer-date-po" data-oid="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Exigir fecha al proveedor</button>
+                                  <button type="button" class="btn btn-xs btn-danger js-drawer-cancel-po" data-oid="${window.UI.esc(oid)}" data-po="${window.UI.esc(o.po_number || oid)}">Cancelar orden</button>
+                                  <button type="button" class="btn btn-xs js-drawer-date-po" data-oid="${window.UI.esc(oid)}" data-po="${window.UI.esc(o.po_number || oid)}">Exigir fecha al proveedor</button>
                                 </div></td>`
                               : canManageOrders
                                 ? '<td>—</td>'
@@ -400,15 +402,18 @@
                 ? `<div class="data-table-wrap"><table class="data-table">
                     <thead><tr><th>Tienda</th><th>Estado</th><th class="num">Días en piso</th><th class="num">Piezas / mes exhibido</th><th class="num">Venta 6 m</th></tr></thead>
                     <tbody>${storePerf
-                      .map(
-                        (s) => `<tr>
+                      .map((s) => {
+                        const stState = s.exhibition_state || s.exhibition_status || s.status || '—';
+                        const rateVal = s.avg_monthly ?? s.units_per_exhibited_month;
+                        const ins = s.sample_insufficient || rateVal === 'muestra insuficiente';
+                        return `<tr>
                           <td>${window.UI.esc(s.store_name || s.store)}</td>
-                          <td><span class="pill">${window.UI.esc(s.exhibition_status || s.status || '—')}</span></td>
+                          <td><span class="pill">${window.UI.esc(stState)}</span></td>
                           <td class="num">${window.UI.num(s.days_on_floor, 0)}</td>
-                          <td class="num">${s.sample_insufficient || s.units_per_exhibited_month === 'muestra insuficiente' ? '<span class="muted">muestra insuficiente</span>' : window.UI.num(s.units_per_exhibited_month, 1)}</td>
-                          <td class="num">${window.UI.num(s.sales_6m_units ?? s.units_6m, 0)}</td>
-                        </tr>`
-                      )
+                          <td class="num">${ins ? '<span class="muted">muestra insuficiente</span>' : window.UI.num(rateVal, 1)}</td>
+                          <td class="num">${window.UI.num(s.sales_6m_units ?? s.units_6m ?? s.units_6m_clean, 0)}</td>
+                        </tr>`;
+                      })
                       .join('')}</tbody>
                   </table></div>`
                 : '<div class="muted">Sin registros de exhibición por tienda.</div>'
@@ -416,9 +421,9 @@
             ${
               sellThrough
                 ? `<div class="kv-grid" style="margin-top:10px;">
-                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 30 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d30 ?? sellThrough.days_30, 1)}</div></div>
-                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 60 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d60 ?? sellThrough.days_60, 1)}</div></div>
-                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 90 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d90 ?? sellThrough.days_90, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 30 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d30_pct ?? sellThrough['30d'] ?? sellThrough.d30 ?? sellThrough.days_30, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 60 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d60_pct ?? sellThrough['60d'] ?? sellThrough.d60 ?? sellThrough.days_60, 1)}</div></div>
+                    <div class="kv-item"><div class="kv-label">Venta sobre recibido 90 d</div><div class="kv-value num">${window.UI.pct(sellThrough.d90_pct ?? sellThrough['90d'] ?? sellThrough.d90 ?? sellThrough.days_90, 1)}</div></div>
                   </div>`
                 : ''
             }
@@ -455,7 +460,7 @@
                             <span class="muted">${window.UI.esc(c.created_at || '')}</span>
                           </div>
                           <div>${window.UI.esc(c.body || c.text)}</div>
-                          ${c.is_task ? `<div style="margin-top:4px;font-size:11.5px;"><span class="pill pill-accent">Tarea</span> ${c.assigned_role ? `Responsable: ${window.UI.esc(c.assigned_role)}` : ''} ${c.due_date ? `· Compromiso: ${window.UI.esc(c.due_date)}` : ''}</div>` : ''}
+                          ${c.is_task ? `<div style="margin-top:4px;font-size:11.5px;"><span class="pill pill-accent">Tarea</span> ${(c.assigned_to || c.assigned_role) ? `Responsable: ${window.UI.esc(c.assigned_to || c.assigned_role)}` : ''} ${c.due_date ? `· Compromiso: ${window.UI.esc(c.due_date)}` : ''}</div>` : ''}
                         </div>`
                       )
                       .join('')

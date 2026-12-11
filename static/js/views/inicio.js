@@ -78,7 +78,10 @@
             <div class="kpi-card">
               <div class="kpi-label">Órdenes vencidas</div>
               <div class="kpi-value num" style="${overdueCount > 0 ? 'color:var(--red);' : ''}">${window.UI.num(overdueCount, 0)}</div>
-              <div class="kpi-sub">${overdue90 > 0 ? `${window.UI.num(overdue90, 0)} vencidas más de 90 días · Meta: 0` : 'Meta: 0'}</div>
+              <div class="kpi-sub">
+                ${kpis.overdue_orders_cost !== undefined ? `${window.UI.moneyInline(kpis.overdue_orders_cost, 'costo')} · ` : ''}
+                ${overdue90 > 0 ? `${window.UI.num(overdue90, 0)} vencidas más de 90 días · Meta: 0` : 'Meta: 0'}
+              </div>
             </div>
           </section>
         `);
@@ -177,28 +180,32 @@
                 <tbody>
                   ${overdue
                     .map(
-                      (o) => `<tr>
-                        <td><strong>${window.UI.esc(o.po_number || o.id)}</strong></td>
+                      (o) => {
+                        const oid = o.po_id ?? o.id;
+                        const qtyVal = o.qty_pending ?? o.qty ?? o.qty_ordered;
+                        return `<tr>
+                        <td><strong>${window.UI.esc(o.po_number || oid)}</strong></td>
                         <td>${window.UI.esc(o.supplier_name)}</td>
                         <td>
                           <button type="button" class="prod-name-btn js-open-product" data-product-id="${window.UI.esc(o.product_id)}">${window.UI.esc(o.product_name || o.sku)}</button>
                           <span class="prod-sku">${window.UI.esc(o.sku || '')}</span>
                         </td>
-                        <td>${window.UI.esc(o.expected_date || '—')}</td>
+                        <td>${window.UI.esc(o.expected_date || o.promised_date || '—')}</td>
                         <td class="num" style="color:var(--red);font-weight:600;">${window.UI.num(o.days_overdue, 0)}</td>
-                        <td class="num">${window.UI.num(o.qty, 0)}</td>
+                        <td class="num">${window.UI.num(qtyVal, 0)}</td>
                         <td>${window.UI.semBadge('rojo', o.over_90_days ? 'Orden vencida más de 90 días' : 'Atrasada')}</td>
                         ${
                           canManageOrders
                             ? `<td>
                                 <div class="row-gap">
-                                  <button type="button" class="btn btn-xs btn-danger js-cancel-order" data-order-id="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Cancelar orden</button>
-                                  <button type="button" class="btn btn-xs js-req-date" data-order-id="${window.UI.esc(o.id)}" data-po="${window.UI.esc(o.po_number || o.id)}">Exigir fecha al proveedor</button>
+                                  <button type="button" class="btn btn-xs btn-danger js-cancel-order" data-order-id="${window.UI.esc(oid)}" data-po="${window.UI.esc(o.po_number || oid)}">Cancelar orden</button>
+                                  <button type="button" class="btn btn-xs js-req-date" data-order-id="${window.UI.esc(oid)}" data-po="${window.UI.esc(o.po_number || oid)}">Exigir fecha al proveedor</button>
                                 </div>
                               </td>`
                             : ''
                         }
-                      </tr>`
+                      </tr>`;
+                      }
                     )
                     .join('')}
                 </tbody>

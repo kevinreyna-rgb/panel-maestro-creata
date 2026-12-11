@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import uuid
 from collections import defaultdict
 from datetime import datetime
@@ -271,15 +272,70 @@ def _enrich_row_for_ui(
             "suggested": r.get("suggested_order_qty"),
             "current": r.get("order_qty"),
             "edited": True,
+            "user": r.get("manual_order_qty_by"),
+            "at": r.get("manual_order_qty_at"),
         }
     if r.get("discount_edited"):
         overrides["next_discount_pct"] = {
             "suggested": r.get("suggested_discount_pct"),
             "current": r.get("next_discount_pct"),
             "edited": True,
+            "user": r.get("manual_discount_by"),
+            "at": r.get("manual_discount_at"),
         }
     r["overrides"] = overrides
     return r
+
+
+AUDIT_FIELD_UI_ALIASES: Dict[str, str] = {
+    "manual_order_qty": "order_qty",
+    "manual_discount_pct": "next_discount_pct",
+    "cost": "supplier_cost",
+    "allowed_formats_json": "format",
+    "allowed_cities_json": "city",
+    "dimensions": "measures",
+    "set_number": "set_code",
+}
+
+
+def _attach_last_audit_map(conn, rows: List[Dict[str, Any]]) -> None:
+    """Adjunta `last_audit` (último cambio por campo en 1 sola consulta) para tooltip de bitácora."""
+    if not rows:
+        return
+    pids = sorted({int(r["id"]) for r in rows if r.get("id") is not None})
+    if not pids:
+        return
+    ph = ",".join("?" for _ in pids)
+    audit_rows = conn.execute(
+        f"""
+        SELECT product_id, field_name, username, on_behalf_of, old_value, new_value, reason, created_at
+        FROM audit_log
+        WHERE product_id IN ({ph})
+        ORDER BY id DESC
+        """,
+        pids,
+    ).fetchall()
+    by_pid: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for ar in audit_rows:
+        pid = int(ar["product_id"])
+        fname = ar["field_name"]
+        pmap = by_pid.setdefault(pid, {})
+        entry = {
+            "field": fname,
+            "username": ar["username"],
+            "on_behalf_of": ar["on_behalf_of"],
+            "old_value": ar["old_value"],
+            "new_value": ar["new_value"],
+            "reason": ar["reason"],
+            "created_at": ar["created_at"],
+        }
+        if fname not in pmap:
+            pmap[fname] = entry
+        alias = AUDIT_FIELD_UI_ALIASES.get(fname)
+        if alias and alias not in pmap:
+            pmap[alias] = entry
+    for r in rows:
+        r["last_audit"] = by_pid.get(int(r["id"]), {})
 
 
 def _build_columns_for_user(conn, user: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -366,6 +422,12 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
     is_top_f = (args.get("is_top") or "").strip().lower()
     alert_f = (args.get("alert") or "").strip().lower()
     store_f = (args.get("store_id") or "").strip()
+    sens_f = (args.get("price_sensitivity") or "").strip().lower()
+    rot_f = (args.get("rotation_label") or "").strip().lower()
+    perf_f = (args.get("performance_label") or "").strip().lower()
+    subst_f = (args.get("has_substitute") or "").strip().lower()
+    edited_f = (args.get("edited_only") or "").strip().lower()
+    set_f = (args.get("is_set") or "").strip().lower()
 
     extra_filters: Dict[str, Any] = {}
     raw_filters = args.get("filters")
@@ -418,6 +480,22 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
             names = [str(a).lower() for a in (r.get("alert_names") or [])]
             if not any(alert_f in n for n in names):
                 continue
+        if sens_f and (r.get("price_sensitivity") or "").strip().lower() != sens_f:
+            continue
+        if rot_f and (r.get("rotation_label") or "").strip().lower() != rot_f:
+            continue
+        if perf_f and (r.get("performance_label") or "").strip().lower() != perf_f:
+            continue
+        if subst_f in ("1", "true", "si") and not r.get("replaces_product_id"):
+            continue
+        if subst_f in ("0", "false", "no") and r.get("replaces_product_id"):
+            continue
+        if edited_f in ("1", "true", "si") and not (r.get("order_qty_edited") or r.get("discount_edited")):
+            continue
+        if set_f in ("1", "true", "si") and not (r.get("is_set") or r.get("set_code")):
+            continue
+        if set_f in ("0", "false", "no") and (r.get("is_set") or r.get("set_code")):
+            continue
         if store_f and store_f.isdigit():
             sid = int(store_f)
             if user["role"] == "gerente_tienda" and user.get("store_id") and sid != int(user["store_id"]):
@@ -531,8 +609,30 @@ def get_inicio():
     def _build():
         pipe = get_cached_pipeline(conn)
         rows = pipe["panel_rows"]
+        panel_by_id = pipe["panel_by_product"]
         kpis = dict(pipe["summary_kpis"])
-        overdue_orders = pipe["overdue_orders"]
+        raw_overdue = pipe["overdue_orders"] or []
+        overdue_orders = []
+        overdue_cost_total = 0.0
+        for o in raw_overdue:
+            pid = o.get("product_id")
+            prow = panel_by_id.get(pid, {})
+            qty_p = float(o.get("qty_pending") if o.get("qty_pending") is not None else (o.get("qty") or 0.0))
+            unit_landed = float(prow.get("landed_cost") or o.get("unit_cost") or 0.0)
+            line_cost = round(float(o.get("overdue_cost_landed")) if o.get("overdue_cost_landed") is not None else qty_p * unit_landed, 2)
+            overdue_cost_total += line_cost
+            po_id = o.get("po_id") if o.get("po_id") is not None else o.get("id")
+            overdue_orders.append(
+                {
+                    **o,
+                    "id": po_id,
+                    "po_id": po_id,
+                    "qty": qty_p,
+                    "qty_pending": qty_p,
+                    "overdue_cost_landed": line_cost,
+                }
+            )
+        kpis["overdue_orders_cost"] = round(overdue_cost_total, 2)
         budgets = pipe["budgets"]["categories"]
         exh = pipe["exhibition"]
         disc = pipe["discounts"]
@@ -707,12 +807,14 @@ def get_panel():
             slice_raw = filtered_raw
             has_more = False
 
-        # Enriquecer y compactar (sin blobs de Ficha) solo las filas devueltas
+        # Enriquecer y compactar (sin blobs de Ficha) solo las filas devueltas + último cambio de bitácora
         overlay_now = len(slice_raw) <= 300
         paged_rows = [
             _enrich_row_for_ui(r, sku_by_id, overlay_photos=overlay_now, slim_for_table=True)
             for r in slice_raw
         ]
+        if len(paged_rows) <= 500:
+            _attach_last_audit_map(conn, paged_rows)
 
         totals = {
             "count": total_count,
@@ -1241,7 +1343,8 @@ def save_view():
     if not name:
         raise ValidationSecurityError("Indica un nombre para la vista.")
 
-    scope = (data.get("scope") or "personal").strip().lower()
+    raw_scope = (data.get("scope") or "personal").strip().lower()
+    scope = "personal" if raw_scope in ("personal", "user", "") else raw_scope
     if scope != "personal" and user["role"] not in ("direccion", "administrador"):
         raise PermissionDeniedError(
             "Solo Dirección o Administrador pueden crear vistas compartidas por rol."
@@ -1324,36 +1427,39 @@ def create_product():
     prod_days = int(data["production_days"]) if data.get("production_days") not in (None, "") else None
     replaces_id = int(data["replaces_product_id"]) if data.get("replaces_product_id") not in (None, "") else None
 
-    cur = conn.execute(
-        """
-        INSERT INTO products (
-            sku, supplier_sku, photo_key, name, dimensions, category, catalog_subcategory,
-            model_name, collection_name, supplier_id, cost, list_price, cbm, production_days,
-            min_order_qty, order_multiple, status, replaces_product_id, created_at, onboarding_approved
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-        """,
-        (
-            sku,
-            data.get("supplier_sku") or sku,
-            data.get("photo_key") or sku.lower(),
-            name,
-            data.get("dimensions") or "",
-            category,
-            data.get("subcategory") or "",
-            model_name,
-            data.get("collection") or "",
-            int(supplier_id),
-            cost,
-            list_price,
-            cbm,
-            prod_days,
-            int(data.get("min_order_qty") or 1),
-            int(data.get("order_multiple") or 1),
-            status,
-            replaces_id,
-            now_iso(),
-        ),
-    )
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO products (
+                sku, supplier_sku, photo_key, name, dimensions, category, catalog_subcategory,
+                model_name, collection_name, supplier_id, cost, list_price, cbm, production_days,
+                min_order_qty, order_multiple, status, replaces_product_id, created_at, onboarding_approved
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                sku,
+                data.get("supplier_sku") or sku,
+                data.get("photo_key") or sku.lower(),
+                name,
+                data.get("dimensions") or "",
+                category,
+                data.get("subcategory") or "",
+                model_name,
+                data.get("collection") or "",
+                int(supplier_id),
+                cost,
+                list_price,
+                cbm,
+                prod_days,
+                int(data.get("min_order_qty") or 1),
+                int(data.get("order_multiple") or 1),
+                status,
+                replaces_id,
+                now_iso(),
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raise ValidationSecurityError(f"La clave '{sku}' ya existe en el catálogo.")
     new_pid = int(cur.lastrowid)
 
     sandbox_doc = get_odoo_adapter().register_product_sync(

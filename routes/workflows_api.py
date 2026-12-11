@@ -156,11 +156,13 @@ def get_budget():
             "categories": cats_formatted,
             "release_list": release_list,
             "payment_calendar": weeks_out,
+            "freight_breakdown": raw_cal.get("freight_breakdown") or {},
             "payment_calendar_totals": {
                 "total_committed": raw_cal.get("total_committed", 0.0),
                 "total_proposed": raw_cal.get("total_proposed", 0.0),
                 "total_freight": raw_cal.get("total_freight", 0.0),
                 "grand_total": raw_cal.get("grand_total", 0.0),
+                "freight_breakdown": raw_cal.get("freight_breakdown") or {},
             },
             "proposals": proposals,
             "overdue_orders": pipe.get("overdue_orders") or [],
@@ -1280,11 +1282,13 @@ def printable_promo_batch(batch_id: int):
             """
         )
 
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    batch_version = int(batch["version"] or 1)
     doc_html = f"""<!doctype html>
 <html lang="es-MX">
 <head>
 <meta charset="utf-8">
-<title>{html.escape(batch['name'])} — Lista de precios imprimible</title>
+<title>{html.escape(batch['name'])} (v{batch_version}) — Lista de precios imprimible</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Raleway:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -1314,7 +1318,8 @@ def printable_promo_batch(batch_id: int):
     <div>
       <h1>{html.escape(batch['name'])}</h1>
       <div class="meta">
-        Vigencia: <strong>{html.escape(batch['start_date'])}</strong> al <strong>{html.escape(batch['end_date'])}</strong>
+        Versión <strong>v{batch_version}</strong> · Generado: {html.escape(generated_at)}
+        · Vigencia: <strong>{html.escape(batch['start_date'])}</strong> al <strong>{html.escape(batch['end_date'])}</strong>
         · Estado: {html.escape(batch['status'])}
         · Precios en pesos mexicanos (MXN) sin IVA · Aprobado por: {html.escape(batch['approved_by'] or batch['created_by'])}
       </div>

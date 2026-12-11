@@ -56,6 +56,7 @@ AUXILIARY_PARAMETERS: List[Tuple[str, str, str, str, str, str, str, str]] = [
     ("aging_buckets_days", "global", "*", "[90, 180, 365]", "json", "Tramos de antigüedad de inventario", "Cortes en días para el reporte de antigüedad (0-90, 91-180, 181-365, >365).", "días"),
     ("commercial_analysis_stock_boost_pct", "global", "*", "15.0", "float", "Ajuste resurtido — Limitado por existencia", "Porcentaje de refuerzo al nivel objetivo cuando el análisis marca Limitado por existencia.", "%"),
     ("commercial_analysis_discount_damp_pct", "global", "*", "20.0", "float", "Ajuste resurtido — Depende del descuento", "Porcentaje de reducción al nivel objetivo cuando el análisis marca Depende del descuento.", "%"),
+    ("imported_freight_components_pct", "global", "*", '{"flete_maritimo":45.0,"arancel":25.0,"agente_aduanal":15.0,"logistica_nacional":15.0}', "json", "Desglose de gastos de traída importados", "Distribución porcentual (suma 100%) de los gastos de traída en importados (55% sobre mercancía): flete marítimo, arancel, agente aduanal y logística nacional.", "%"),
 ]
 
 

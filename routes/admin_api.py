@@ -15,6 +15,7 @@ from connectors.odoo_adapter import get_odoo_adapter
 from db import now_iso, parse_param_value, set_param_value
 from routes import auth_required, cached_json_ok, get_db, invalidate_caches, json_ok, trigger_recompute
 from security import (
+    AuthenticationFailedError,
     PermissionDeniedError,
     ROLE_LABELS,
     ROLES,
@@ -25,6 +26,8 @@ from security import (
     hash_password,
     record_audit,
     record_bulk_audit,
+    validate_reason,
+    verify_personal_password,
 )
 from services.excel_service import (
     export_audit_log_to_csv,
@@ -846,3 +849,483 @@ def run_live_extract():
         },
         user,
     )
+
+
+# ---------------------------------------------------------------------------
+# Catálogos controlados: Características, Subcategorías de Top,
+# Excepciones por tienda y Comunicados automáticos (PM Sec. 6, 12, 16)
+# ---------------------------------------------------------------------------
+
+DEFAULT_COMMUNICATION_PREFERENCES: List[Dict[str, Any]] = [
+    {
+        "event_key": "pedido_aprobado",
+        "label": "Pedido de compra aprobado",
+        "enabled": True,
+        "recipients_roles": ["compras", "almacen", "direccion"],
+    },
+    {
+        "event_key": "promocion_programada",
+        "label": "Promoción programada o vigente",
+        "enabled": True,
+        "recipients_roles": ["gerente_tienda", "gerente_comercial", "direccion"],
+    },
+    {
+        "event_key": "ajuste_dinamico",
+        "label": "Ajuste dinámico de descuento aplicado",
+        "enabled": True,
+        "recipients_roles": ["gerente_tienda", "gerente_comercial"],
+    },
+    {
+        "event_key": "intercambio_exhibicion",
+        "label": "Intercambio de exhibición aprobado",
+        "enabled": True,
+        "recipients_roles": ["gerente_tienda", "almacen", "gerente_comercial"],
+    },
+    {
+        "event_key": "llegada_proxima",
+        "label": "Llegada próxima de mercancía (15 días)",
+        "enabled": True,
+        "recipients_roles": ["almacen", "compras", "gerente_tienda"],
+    },
+    {
+        "event_key": "orden_vencida",
+        "label": "Orden de compra vencida",
+        "enabled": True,
+        "recipients_roles": ["compras", "direccion"],
+    },
+    {
+        "event_key": "cambio_estatus_rezagado_baja",
+        "label": "Cambio a Rezagado, Outlet o Baja",
+        "enabled": True,
+        "recipients_roles": ["gerente_tienda", "gerente_comercial", "almacen"],
+    },
+]
+
+
+@admin_bp.route("/api/config/characteristics", methods=["GET"])
+@auth_required("configuracion")
+def list_characteristics():
+    conn = get_db()
+    user = g.current_user
+
+    def _build():
+        rows = conn.execute(
+            "SELECT * FROM characteristics_catalog ORDER BY active DESC, name ASC"
+        ).fetchall()
+        items = [dict(r) for r in rows]
+        for it in items:
+            it["active"] = bool(it["active"])
+        return {"characteristics": items, "can_edit": user["role"] == "gerente_comercial"}
+
+    return cached_json_ok("config_characteristics", _build, user, conn=conn)
+
+
+@admin_bp.route("/api/config/characteristics", methods=["POST"])
+@auth_required("configuracion")
+def save_characteristic():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    auth_info = authorize_field_edit(
+        conn,
+        user,
+        "characteristics_json",
+        password=data.get("password"),
+        reason=data.get("reason") or "Administración de catálogo de características",
+    )
+
+    char_id = data.get("id")
+    action = (data.get("action") or "").strip().lower()
+    if char_id and action == "deactivate":
+        existing = conn.execute(
+            "SELECT * FROM characteristics_catalog WHERE id = ?", (int(char_id),)
+        ).fetchone()
+        if not existing:
+            raise ValidationSecurityError("Característica no encontrada.")
+        conn.execute("UPDATE characteristics_catalog SET active = 0 WHERE id = ?", (int(char_id),))
+        record_audit(
+            conn,
+            user=user,
+            entity_type="characteristic",
+            entity_id=int(char_id),
+            field_name="active",
+            old_value="1",
+            new_value="0",
+            reason=auth_info["reason"] or "Desactivar característica",
+            on_behalf_of=auth_info["on_behalf_of"],
+        )
+        conn.commit()
+        invalidate_caches()
+        return json_ok({"ok": True, "id": int(char_id), "active": False}, user)
+
+    name = (data.get("name") or "").strip()
+    description = (data.get("description") or "").strip()
+    if char_id:
+        existing = conn.execute(
+            "SELECT * FROM characteristics_catalog WHERE id = ?", (int(char_id),)
+        ).fetchone()
+        if not existing:
+            raise ValidationSecurityError("Característica no encontrada.")
+        new_name = name or existing["name"]
+        new_desc = description if "description" in data else existing["description"]
+        new_active = (1 if data["active"] else 0) if "active" in data else int(existing["active"])
+        try:
+            conn.execute(
+                "UPDATE characteristics_catalog SET name = ?, description = ?, active = ? WHERE id = ?",
+                (new_name, new_desc, new_active, int(char_id)),
+            )
+        except sqlite3.IntegrityError:
+            raise ValidationSecurityError(f"La característica '{new_name}' ya existe.")
+        record_audit(
+            conn,
+            user=user,
+            entity_type="characteristic",
+            entity_id=int(char_id),
+            field_name="characteristic_update",
+            old_value=existing["name"],
+            new_value=new_name,
+            reason=auth_info["reason"] or "Actualización de característica",
+            on_behalf_of=auth_info["on_behalf_of"],
+        )
+        conn.commit()
+        invalidate_caches()
+        return json_ok({"ok": True, "id": int(char_id), "name": new_name, "active": bool(new_active)}, user)
+
+    if not name:
+        raise ValidationSecurityError("Indica el nombre de la característica.")
+    try:
+        cur = conn.execute(
+            """
+            INSERT INTO characteristics_catalog (name, description, active, created_by, created_at)
+            VALUES (?, ?, 1, ?, ?)
+            """,
+            (name, description, user["username"], now_iso()),
+        )
+    except sqlite3.IntegrityError:
+        raise ValidationSecurityError(f"La característica '{name}' ya existe.")
+    new_id = int(cur.lastrowid)
+    record_audit(
+        conn,
+        user=user,
+        entity_type="characteristic",
+        entity_id=new_id,
+        field_name="characteristic_create",
+        old_value="",
+        new_value=name,
+        reason=auth_info["reason"] or "Alta de característica",
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    invalidate_caches()
+    return json_ok({"ok": True, "id": new_id, "name": name, "description": description, "active": True}, user, status=201)
+
+
+@admin_bp.route("/api/config/top-subcategories", methods=["GET"])
+@auth_required("configuracion")
+def list_top_subcategories():
+    conn = get_db()
+    user = g.current_user
+
+    def _build():
+        rows = conn.execute(
+            "SELECT * FROM top_subcategories ORDER BY category, name"
+        ).fetchall()
+        return {"subcategories": [dict(r) for r in rows], "can_edit": user["role"] == "direccion"}
+
+    return cached_json_ok("config_top_subcategories", _build, user, conn=conn)
+
+
+@admin_bp.route("/api/config/top-subcategories", methods=["POST"])
+@auth_required("configuracion")
+def update_top_subcategory():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    auth_info = authorize_field_edit(
+        conn,
+        user,
+        "top_subcategory_size",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+
+    sc_id = data.get("id")
+    raw_size = data.get("top_size")
+    if not sc_id or raw_size is None:
+        raise ValidationSecurityError("Indica la subcategoría (id) y el tamaño Top (2 a 8).")
+    try:
+        top_size = int(raw_size)
+    except (ValueError, TypeError):
+        raise ValidationSecurityError("El tamaño Top debe ser un entero entre 2 y 8.")
+    if top_size < 2 or top_size > 8:
+        raise ValidationSecurityError("El tamaño de Top por subcategoría debe estar entre 2 y 8.")
+
+    existing = conn.execute("SELECT * FROM top_subcategories WHERE id = ?", (int(sc_id),)).fetchone()
+    if not existing:
+        raise ValidationSecurityError("Subcategoría de Top no encontrada.")
+
+    conn.execute(
+        "UPDATE top_subcategories SET top_size = ?, updated_at = ? WHERE id = ?",
+        (top_size, now_iso(), int(sc_id)),
+    )
+    record_audit(
+        conn,
+        user=user,
+        entity_type="top_subcategory",
+        entity_id=int(sc_id),
+        field_name="top_size",
+        old_value=existing["top_size"],
+        new_value=top_size,
+        reason=auth_info["reason"],
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    trigger_recompute(conn)
+    return json_ok({"ok": True, "id": int(sc_id), "name": existing["name"], "top_size": top_size}, user)
+
+
+@admin_bp.route("/api/config/store-exceptions", methods=["GET"])
+@auth_required("configuracion")
+def list_store_exceptions():
+    conn = get_db()
+    user = g.current_user
+
+    def _build():
+        rows = conn.execute(
+            """
+            SELECT e.*, p.sku, p.name AS product_name, s.code AS store_code, s.name AS store_name
+            FROM product_store_exceptions e
+            JOIN products p ON p.id = e.product_id
+            JOIN stores s ON s.id = e.store_id
+            ORDER BY e.active DESC, e.id DESC
+            LIMIT 200
+            """
+        ).fetchall()
+        stores = [
+            dict(s)
+            for s in conn.execute("SELECT id, code, name, format, city FROM stores WHERE active = 1 ORDER BY id").fetchall()
+        ]
+        items = [dict(r) for r in rows]
+        for it in items:
+            it["active"] = bool(it["active"])
+        return {"exceptions": items, "stores": stores, "can_edit": user["role"] == "gerente_comercial"}
+
+    return cached_json_ok("config_store_exceptions", _build, user, conn=conn)
+
+
+@admin_bp.route("/api/config/store-exceptions", methods=["POST"])
+@auth_required("configuracion")
+def save_store_exception():
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    auth_info = authorize_field_edit(
+        conn,
+        user,
+        "store_exceptions",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+
+    ex_id = data.get("id")
+    action = (data.get("action") or "").strip().lower()
+    if ex_id and action == "deactivate":
+        existing = conn.execute(
+            "SELECT * FROM product_store_exceptions WHERE id = ?", (int(ex_id),)
+        ).fetchone()
+        if not existing:
+            raise ValidationSecurityError("Excepción por tienda no encontrada.")
+        conn.execute("UPDATE product_store_exceptions SET active = 0 WHERE id = ?", (int(ex_id),))
+        record_audit(
+            conn,
+            user=user,
+            entity_type="store_exception",
+            entity_id=int(ex_id),
+            product_id=existing["product_id"],
+            field_name="active",
+            old_value="1",
+            new_value="0",
+            reason=auth_info["reason"],
+            on_behalf_of=auth_info["on_behalf_of"],
+        )
+        conn.commit()
+        trigger_recompute(conn)
+        return json_ok({"ok": True, "id": int(ex_id), "active": False}, user)
+
+    product_id = data.get("product_id")
+    sku = (data.get("sku") or "").strip()
+    if not product_id and sku:
+        prow = conn.execute("SELECT id FROM products WHERE LOWER(sku) = LOWER(?) AND archived = 0", (sku,)).fetchone()
+        if prow:
+            product_id = prow["id"]
+    store_id = data.get("store_id")
+    ex_type = (data.get("exception_type") or "").strip().lower()
+    expires_at = (data.get("expires_at") or "").strip() or None
+
+    if not product_id or not store_id or ex_type not in ("include", "exclude"):
+        raise ValidationSecurityError("Indica producto (product_id o sku), tienda (store_id) y tipo ('include' o 'exclude').")
+
+    cur = conn.execute(
+        """
+        INSERT INTO product_store_exceptions (
+            product_id, store_id, exception_type, reason, created_by, expires_at, active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        """,
+        (int(product_id), int(store_id), ex_type, auth_info["reason"], user["username"], expires_at, now_iso()),
+    )
+    new_id = int(cur.lastrowid)
+    record_audit(
+        conn,
+        user=user,
+        entity_type="store_exception",
+        entity_id=new_id,
+        product_id=int(product_id),
+        field_name="store_exceptions",
+        old_value="",
+        new_value=f"store:{store_id} {ex_type}",
+        reason=auth_info["reason"],
+        on_behalf_of=auth_info["on_behalf_of"],
+    )
+    conn.commit()
+    trigger_recompute(conn)
+    return json_ok(
+        {
+            "ok": True,
+            "id": new_id,
+            "product_id": int(product_id),
+            "store_id": int(store_id),
+            "exception_type": ex_type,
+            "expires_at": expires_at,
+            "active": True,
+        },
+        user,
+        status=201,
+    )
+
+
+def _load_comm_preferences(conn) -> List[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT value_text FROM parameters WHERE param_key = 'communication_preferences' AND scope_type = 'global' AND scope_value = '*'"
+    ).fetchone()
+    if row:
+        try:
+            parsed = json.loads(row["value_text"])
+            if isinstance(parsed, list) and parsed:
+                return parsed
+        except Exception:
+            pass
+    return [dict(item) for item in DEFAULT_COMMUNICATION_PREFERENCES]
+
+
+@admin_bp.route("/api/config/communications", methods=["GET"])
+@auth_required("configuracion")
+def list_communications():
+    conn = get_db()
+    user = g.current_user
+
+    def _build():
+        rows = conn.execute(
+            "SELECT * FROM communications ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+        comms = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.get("payload_json") or "{}")
+            except Exception:
+                d["payload"] = d.get("payload_json")
+            comms.append(d)
+        prefs = _load_comm_preferences(conn)
+        return {
+            "communications": comms,
+            "preferences": prefs,
+            "can_edit": user["role"] in ("direccion", "gerente_comercial", "administrador"),
+        }
+
+    return cached_json_ok("config_communications", _build, user, conn=conn)
+
+
+@admin_bp.route("/api/config/communications", methods=["POST"])
+@auth_required("configuracion")
+def update_communication_preferences():
+    conn = get_db()
+    user = g.current_user
+    if user["role"] not in ("direccion", "gerente_comercial", "administrador"):
+        raise PermissionDeniedError("Solo Dirección, Gerente comercial o Administrador pueden editar comunicados automáticos.")
+
+    data = request.get_json(silent=True) or {}
+    if not verify_personal_password(user, data.get("password")):
+        raise AuthenticationFailedError("Contraseña personal incorrecta para actualizar preferencias de comunicados.")
+    cleaned_reason = validate_reason(data.get("reason"))
+
+    incoming = data.get("preferences")
+    if not isinstance(incoming, list) or not incoming:
+        raise ValidationSecurityError("Envía la lista de preferencias de los 7 eventos de comunicados.")
+
+    default_by_key = {p["event_key"]: p for p in DEFAULT_COMMUNICATION_PREFERENCES}
+    normalized: List[Dict[str, Any]] = []
+    for item in incoming:
+        ekey = (item.get("event_key") or "").strip()
+        if ekey not in default_by_key:
+            continue
+        base = default_by_key[ekey]
+        roles_raw = item.get("recipients_roles")
+        roles_clean = (
+            [r for r in roles_raw if r in ROLES]
+            if isinstance(roles_raw, list)
+            else list(base["recipients_roles"])
+        )
+        normalized.append(
+            {
+                "event_key": ekey,
+                "label": base["label"],
+                "enabled": bool(item.get("enabled", True)),
+                "recipients_roles": roles_clean,
+            }
+        )
+    if not normalized:
+        raise ValidationSecurityError("Ningún evento de comunicado válido encontrado.")
+
+    old_prefs = _load_comm_preferences(conn)
+    new_json = json.dumps(normalized, ensure_ascii=False)
+    existing = conn.execute(
+        "SELECT id FROM parameters WHERE param_key = 'communication_preferences' AND scope_type = 'global' AND scope_value = '*'"
+    ).fetchone()
+    now = now_iso()
+    if existing:
+        conn.execute(
+            "UPDATE parameters SET value_text = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+            (new_json, user["username"], now, existing["id"]),
+        )
+        ent_id = existing["id"]
+    else:
+        cur = conn.execute(
+            """
+            INSERT INTO parameters (
+                param_key, scope_type, scope_value, value_text, value_type,
+                label, description, unit, editable_by, updated_by, updated_at
+            ) VALUES ('communication_preferences', 'global', '*', ?, 'json',
+                      'Preferencias de comunicados automáticos',
+                      'Configuración de envío de los 7 eventos automáticos del sistema (PM Sec. 12).',
+                      '', 'direccion', ?, ?)
+            """,
+            (new_json, user["username"], now),
+        )
+        ent_id = int(cur.lastrowid)
+
+    record_audit(
+        conn,
+        user=user,
+        entity_type="communications_preferences",
+        entity_id=ent_id,
+        field_name="communication_preferences",
+        old_value=old_prefs,
+        new_value=normalized,
+        reason=cleaned_reason,
+    )
+    conn.commit()
+    invalidate_caches()
+    return json_ok({"ok": True, "preferences": normalized}, user)

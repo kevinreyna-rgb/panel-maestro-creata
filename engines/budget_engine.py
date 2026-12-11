@@ -517,10 +517,36 @@ def compute_payment_calendar(
     exclude_90_enabled = bool(params("exclude_po_overdue_enabled"))
     exclude_90_days = int(params("exclude_po_overdue_days"))
     overdue_eta_days = int(params("overdue_po_estimated_eta_days"))
+    imp_comp_raw = params("imported_freight_components_pct") or {
+        "flete_maritimo": 45.0,
+        "arancel": 25.0,
+        "agente_aduanal": 15.0,
+        "logistica_nacional": 15.0,
+    }
+    imp_comp_total = sum(float(v) for v in imp_comp_raw.values()) or 100.0
+    imp_comp_ratios = {k: float(v) / imp_comp_total for k, v in imp_comp_raw.items()}
 
     weeks: Dict[str, Dict[str, Any]] = {}
+    totals_fb = {
+        "nacional_flete": 0.0,
+        "importado_total": 0.0,
+        "importado_desglose": {
+            "flete_maritimo": 0.0,
+            "arancel": 0.0,
+            "agente_aduanal": 0.0,
+            "logistica_nacional": 0.0,
+        },
+        "total_gastos_traida": 0.0,
+    }
 
-    def _add_payment(pay_date: date, kind: str, amount: float, detail: Dict[str, Any]) -> None:
+    def _add_payment(
+        pay_date: date,
+        kind: str,
+        amount: float,
+        detail: Dict[str, Any],
+        *,
+        freight_origin: Optional[str] = None,
+    ) -> None:
         if amount <= 0.01:
             return
         iso_y, iso_w, _ = pay_date.isocalendar()
@@ -538,6 +564,17 @@ def compute_payment_calendar(
                 "committed_total": 0.0,
                 "proposed_total": 0.0,
                 "total": 0.0,
+                "freight_breakdown": {
+                    "nacional_flete": 0.0,
+                    "importado_total": 0.0,
+                    "importado_desglose": {
+                        "flete_maritimo": 0.0,
+                        "arancel": 0.0,
+                        "agente_aduanal": 0.0,
+                        "logistica_nacional": 0.0,
+                    },
+                    "total_gastos_traida": 0.0,
+                },
                 "items": [],
             },
         )
@@ -545,6 +582,28 @@ def compute_payment_calendar(
         entry["committed_total"] = round(entry["committed_merchandise"] + entry["committed_freight"], 2)
         entry["proposed_total"] = round(entry["proposed_merchandise"] + entry["proposed_freight"], 2)
         entry["total"] = round(entry["committed_total"] + entry["proposed_total"], 2)
+
+        if freight_origin is not None:
+            wfb = entry["freight_breakdown"]
+            if freight_origin == "importado":
+                wfb["importado_total"] = round(wfb["importado_total"] + amount, 2)
+                totals_fb["importado_total"] = round(totals_fb["importado_total"] + amount, 2)
+                for comp_key, ratio in imp_comp_ratios.items():
+                    part = round(amount * ratio, 2)
+                    wfb["importado_desglose"][comp_key] = round(
+                        wfb["importado_desglose"].get(comp_key, 0.0) + part, 2
+                    )
+                    totals_fb["importado_desglose"][comp_key] = round(
+                        totals_fb["importado_desglose"].get(comp_key, 0.0) + part, 2
+                    )
+            else:
+                wfb["nacional_flete"] = round(wfb["nacional_flete"] + amount, 2)
+                totals_fb["nacional_flete"] = round(totals_fb["nacional_flete"] + amount, 2)
+            wfb["total_gastos_traida"] = round(wfb["nacional_flete"] + wfb["importado_total"], 2)
+            totals_fb["total_gastos_traida"] = round(
+                totals_fb["nacional_flete"] + totals_fb["importado_total"], 2
+            )
+
         entry["items"].append({**detail, "pay_date": pay_date.isoformat(), "amount": round(amount, 2), "bucket": kind})
 
     def _schedule_line(
@@ -620,8 +679,14 @@ def compute_payment_calendar(
                 {
                     "supplier": sup["name"],
                     "category": category,
-                    "concept": f"Gastos de traída ({'55% importación' if origin == 'importado' else 'flete nacional'}) — {label}",
+                    "origin": origin,
+                    "concept": (
+                        f"Gastos de traída (55% importación: flete marítimo, arancel, agente aduanal, logística nacional) — {label}"
+                        if origin == "importado"
+                        else f"Gastos de traída (flete nacional) — {label}"
+                    ),
                 },
+                freight_origin=origin,
             )
 
     # A. Órdenes abiertas comprometidas
@@ -706,6 +771,7 @@ def compute_payment_calendar(
         "total_committed": round(sum(w["committed_total"] for w in ordered_weeks), 2),
         "total_proposed": round(sum(w["proposed_total"] for w in ordered_weeks), 2),
         "total_freight": round(sum(w["committed_freight"] + w["proposed_freight"] for w in ordered_weeks), 2),
+        "freight_breakdown": totals_fb,
         "grand_total": round(sum(w["total"] for w in ordered_weeks), 2),
     }
 

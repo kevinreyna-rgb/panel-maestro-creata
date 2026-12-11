@@ -312,6 +312,14 @@
     },
     getCertifications(key) { return key ? this.getCancellable(key, '/api/config/certifications') : this.get('/api/config/certifications'); },
     certifyProduct(payload) { return this.post('/api/config/certifications/certify', payload); },
+    getCharacteristics(key) { return key ? this.getCancellable(key, '/api/config/characteristics') : this.get('/api/config/characteristics'); },
+    saveCharacteristic(payload) { return this.post('/api/config/characteristics', payload); },
+    getTopSubcategories(key) { return key ? this.getCancellable(key, '/api/config/top-subcategories') : this.get('/api/config/top-subcategories'); },
+    saveTopSubcategory(payload) { return this.post('/api/config/top-subcategories', payload); },
+    getStoreExceptions(key) { return key ? this.getCancellable(key, '/api/config/store-exceptions') : this.get('/api/config/store-exceptions'); },
+    saveStoreException(payload) { return this.post('/api/config/store-exceptions', payload); },
+    getCommunications(key) { return key ? this.getCancellable(key, '/api/config/communications') : this.get('/api/config/communications'); },
+    saveCommunications(payload) { return this.post('/api/config/communications', payload); },
     getSandboxLog(key) { return key ? this.getCancellable(key, '/api/sandbox/odoo-log') : this.get('/api/sandbox/odoo-log'); },
     getSyncStatus(key) { return key ? this.getCancellable(key, '/api/sync/status') : this.get('/api/sync/status'); },
     extractLiveData() { return this.post('/api/sync/extract', {}); },
@@ -402,7 +410,8 @@
 
     semBadge(color, word, customIcon) {
       const c = this.semColor(color);
-      const icon = customIcon || this.semIcon(c);
+      const useCustom = customIcon && !/[a-zA-Z]{2,}/.test(String(customIcon));
+      const icon = useCustom ? customIcon : this.semIcon(c);
       const text = word || this.semDefaultWord(c);
       return `<span class="sem-badge sem-${c}"><span aria-hidden="true">${this.esc(icon)}</span><span>${this.esc(text)}</span></span>`;
     },

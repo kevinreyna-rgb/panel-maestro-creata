@@ -31,6 +31,7 @@
           <button type="button" class="tab-btn ${this.state.tab === 'bitacora' ? 'active' : ''}" data-tab="bitacora">Bitácora</button>
           <button type="button" class="tab-btn ${this.state.tab === 'carga' ? 'active' : ''}" data-tab="carga">Carga masiva</button>
           <button type="button" class="tab-btn ${this.state.tab === 'pendientes' ? 'active' : ''}" data-tab="pendientes">Datos pendientes / Sin certificar</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'catalogos' ? 'active' : ''}" data-tab="catalogos">Catálogos y comunicados</button>
           <button type="button" class="tab-btn ${this.state.tab === 'sandbox' ? 'active' : ''}" data-tab="sandbox">Modo sandbox y fotos</button>
         </div>
         <div id="cfg-body">${window.UI.skeleton('table')}</div>
@@ -54,6 +55,7 @@
         else if (this.state.tab === 'bitacora') await this.renderBitacora(body);
         else if (this.state.tab === 'carga') this.renderCargaMasiva(body);
         else if (this.state.tab === 'pendientes') await this.renderPendientes(body);
+        else if (this.state.tab === 'catalogos') await this.renderCatalogos(body);
         else if (this.state.tab === 'sandbox') await this.renderSandbox(body);
       } catch (err) {
         if (window.API.isAbortError(err)) return;
@@ -165,12 +167,24 @@
 
     /* ---- 2. Permisos y suplentes ---- */
     async renderPermisos(el) {
-      const [uRes, dRes] = await Promise.all([
-        window.API.getUsers().catch(() => ({ users: [] })),
+      const [uRes, dRes, stRes] = await Promise.all([
+        window.API.getUsers().catch(() => ({ users: [], roles: [] })),
         window.API.getDelegates().catch(() => ({ delegates: [] })),
+        window.API.getStoreExceptions().catch(() => ({ stores: [] })),
       ]);
       const users = Array.isArray(uRes) ? uRes : (uRes && uRes.users) || [];
+      const roles = (uRes && uRes.roles) || [
+        { key: 'direccion', label: 'Dirección' },
+        { key: 'compras', label: 'Compras' },
+        { key: 'gerente_comercial', label: 'Gerente comercial' },
+        { key: 'gerente_tienda', label: 'Gerente de tienda' },
+        { key: 'almacen', label: 'Almacén' },
+        { key: 'administrador', label: 'Administrador del sistema' },
+        { key: 'asesor_ventas', label: 'Asesor de ventas' },
+      ];
+      const stores = (stRes && stRes.stores) || [];
       const delegates = Array.isArray(dRes) ? dRes : (dRes && dRes.delegates) || [];
+      const canManageUsers = window.App.hasRole(['administrador']);
       const canDelegate = window.App.hasRole(['direccion', 'gerente_comercial', 'administrador']);
 
       el.innerHTML = `
@@ -179,16 +193,39 @@
             <div class="card-header"><h3 class="card-title">Usuarios y roles</h3></div>
             <div class="data-table-wrap">
               <table class="data-table">
-                <thead><tr><th>Usuario</th><th>Nombre</th><th>Rol</th><th>Tienda</th><th>Estado</th></tr></thead>
+                <thead><tr><th>Usuario</th><th>Nombre</th><th>Rol</th><th>Tienda</th><th>Estado</th>${canManageUsers ? '<th>Acción</th>' : ''}</tr></thead>
                 <tbody>
                   ${users
                     .map(
                       (u) => `<tr>
                         <td><strong>${window.UI.esc(u.username)}</strong></td>
                         <td>${window.UI.esc(u.full_name || '')}</td>
-                        <td><span class="pill">${window.UI.esc(u.role_label || u.role)}</span></td>
-                        <td>${window.UI.esc(u.store_name || 'Todas')}</td>
-                        <td>${u.active !== false ? window.UI.semBadge('verde', 'Activo') : window.UI.semBadge('gris', 'Inactivo')}</td>
+                        <td>
+                          ${
+                            canManageUsers
+                              ? `<select class="js-u-role" data-uid="${window.UI.esc(u.id)}">${roles.map((ro) => `<option value="${window.UI.esc(ro.key)}" ${u.role === ro.key ? 'selected' : ''}>${window.UI.esc(ro.label)}</option>`).join('')}</select>`
+                              : `<span class="pill">${window.UI.esc(u.role_label || u.role)}</span>`
+                          }
+                        </td>
+                        <td>
+                          ${
+                            canManageUsers
+                              ? `<select class="js-u-store" data-uid="${window.UI.esc(u.id)}"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}" ${String(u.store_id || '') === String(s.id) ? 'selected' : ''}>${window.UI.esc(s.name)}</option>`).join('')}</select>`
+                              : window.UI.esc(u.store_name || 'Todas')
+                          }
+                        </td>
+                        <td>
+                          ${
+                            canManageUsers
+                              ? `<select class="js-u-active" data-uid="${window.UI.esc(u.id)}"><option value="1" ${u.active !== false ? 'selected' : ''}>Activo</option><option value="0" ${u.active === false ? 'selected' : ''}>Inactivo</option></select>`
+                              : (u.active !== false ? window.UI.semBadge('verde', 'Activo') : window.UI.semBadge('gris', 'Inactivo'))
+                          }
+                        </td>
+                        ${
+                          canManageUsers
+                            ? `<td><button type="button" class="btn btn-xs btn-primary js-save-user" data-uid="${window.UI.esc(u.id)}" data-uname="${window.UI.esc(u.username)}">Guardar</button></td>`
+                            : ''
+                        }
                       </tr>`
                     )
                     .join('')}
@@ -205,7 +242,7 @@
                     <div class="field-group">
                       <label for="del-user">Suplente</label>
                       <select id="del-user">
-                        ${users.map((u) => `<option value="${window.UI.esc(u.id)}">${window.UI.esc(u.full_name || u.username)} (${window.UI.esc(u.role_label || u.role)})</option>`).join('')}
+                        ${users.filter((u) => u.active !== false).map((u) => `<option value="${window.UI.esc(u.id)}">${window.UI.esc(u.full_name || u.username)} (${window.UI.esc(u.role_label || u.role)})</option>`).join('')}
                       </select>
                     </div>
                     <div class="field-group"><label for="del-from">Vigencia inicio</label><input type="date" id="del-from"></div>
@@ -216,7 +253,7 @@
             }
             <div class="data-table-wrap">
               <table class="data-table">
-                <thead><tr><th>Aprobador</th><th>Suplente</th><th>Inicio</th><th>Fin</th><th>Estado</th></tr></thead>
+                <thead><tr><th>Aprobador</th><th>Suplente</th><th>Inicio</th><th>Fin</th><th>Estado</th>${canDelegate ? '<th>Acción</th>' : ''}</tr></thead>
                 <tbody>
                   ${
                     delegates.length
@@ -228,10 +265,15 @@
                               <td>${window.UI.esc(dl.start_date)}</td>
                               <td>${window.UI.esc(dl.end_date)}</td>
                               <td>${dl.active ? window.UI.semBadge('verde', 'Vigente') : window.UI.semBadge('gris', 'Inactivo')}</td>
+                              ${
+                                canDelegate
+                                  ? `<td>${dl.active ? `<button type="button" class="btn btn-xs btn-danger js-deact-del" data-did="${window.UI.esc(dl.id)}">Desactivar</button>` : '—'}</td>`
+                                  : ''
+                              }
                             </tr>`
                           )
                           .join('')
-                      : '<tr><td colspan="5" class="muted">Sin suplentes registrados.</td></tr>'
+                      : `<tr><td colspan="${canDelegate ? 6 : 5}" class="muted">Sin suplentes registrados.</td></tr>`
                   }
                 </tbody>
               </table>
@@ -239,6 +281,56 @@
           </div>
         </div>
       `;
+
+      el.querySelectorAll('.js-save-user').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const uid = btn.getAttribute('data-uid');
+          const uname = btn.getAttribute('data-uname');
+          const role = el.querySelector(`.js-u-role[data-uid="${uid}"]`).value;
+          const storeVal = el.querySelector(`.js-u-store[data-uid="${uid}"]`).value;
+          const active = el.querySelector(`.js-u-active[data-uid="${uid}"]`).value === '1';
+          const auth = await window.App.promptProtectedAction({
+            title: `Actualizar usuario · ${uname}`,
+            summaryHtml: `Rol: <strong>${window.UI.esc(role)}</strong> · Estado: <strong>${active ? 'Activo' : 'Inactivo'}</strong>.`,
+            confirmLabel: 'Guardar',
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveUser({
+              id: Number(uid),
+              role,
+              store_id: storeVal ? Number(storeVal) : null,
+              active,
+              password: auth.password,
+              reason: auth.reason,
+            });
+            window.App.toast('Usuario actualizado.', 'success');
+            this.renderPermisos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      el.querySelectorAll('.js-deact-del').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const did = btn.getAttribute('data-did');
+          const auth = await window.App.promptProtectedAction({
+            title: 'Desactivar suplente',
+            summaryHtml: `Se desactivará la suplencia #${window.UI.esc(did)}.`,
+            confirmLabel: 'Desactivar',
+            danger: true,
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveDelegate({ id: Number(did), action: 'deactivate', password: auth.password, reason: auth.reason });
+            window.App.toast('Suplente desactivado.', 'success');
+            this.renderPermisos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
 
       const addDel = el.querySelector('#btn-add-delegate');
       if (addDel) {
@@ -455,6 +547,305 @@
           }
         });
       });
+    },
+
+    /* ---- 5b. Catálogos controlados y comunicados automáticos ---- */
+    async renderCatalogos(el) {
+      const [charRes, topRes, excRes, commRes] = await Promise.all([
+        window.API.getCharacteristics('cfg_char').catch(() => ({ characteristics: [], can_edit: false })),
+        window.API.getTopSubcategories('cfg_top').catch(() => ({ subcategories: [], can_edit: false })),
+        window.API.getStoreExceptions('cfg_exc').catch(() => ({ exceptions: [], stores: [], can_edit: false })),
+        window.API.getCommunications('cfg_comm').catch(() => ({ communications: [], preferences: [], can_edit: false })),
+      ]);
+
+      const chars = charRes.characteristics || [];
+      const canEditChar = Boolean(charRes.can_edit);
+      const topSubs = topRes.subcategories || [];
+      const canEditTop = Boolean(topRes.can_edit);
+      const excs = excRes.exceptions || [];
+      const stores = excRes.stores || [];
+      const canEditExc = Boolean(excRes.can_edit);
+      const prefs = commRes.preferences || [];
+      const comms = commRes.communications || [];
+      const canEditComm = Boolean(commRes.can_edit);
+
+      el.innerHTML = `
+        <div class="stack-lg">
+          <!-- Catálogo de características -->
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">Catálogo de características del producto</h3></div>
+            ${
+              canEditChar
+                ? `<div class="toolbar-row" style="margin-bottom:12px;">
+                    <input type="text" id="cat-char-name" placeholder="Nombre de característica">
+                    <input type="text" id="cat-char-desc" placeholder="Descripción">
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-add-char">Agregar</button>
+                  </div>`
+                : ''
+            }
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Característica</th><th>Descripción</th><th>Estado</th>${canEditChar ? '<th>Acción</th>' : ''}</tr></thead>
+                <tbody>
+                  ${
+                    chars.length
+                      ? chars
+                          .map(
+                            (ch) => `<tr>
+                              <td><strong>${window.UI.esc(ch.name)}</strong></td>
+                              <td>${window.UI.esc(ch.description || '—')}</td>
+                              <td>${ch.active ? window.UI.semBadge('verde', 'Activa') : window.UI.semBadge('gris', 'Inactiva')}</td>
+                              ${canEditChar ? `<td>${ch.active ? `<button type="button" class="btn btn-xs btn-danger js-deact-char" data-cid="${window.UI.esc(ch.id)}">Desactivar</button>` : '—'}</td>` : ''}
+                            </tr>`
+                          )
+                          .join('')
+                      : `<tr><td colspan="${canEditChar ? 4 : 3}" class="muted">Sin características registradas.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Subcategorías de Top -->
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">Subcategorías de Top (tamaño 2 a 8)</h3></div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Categoría</th><th>Subcategoría de Top</th><th class="num">Propuesto</th><th class="num">Tamaño Top</th>${canEditTop ? '<th>Acción</th>' : ''}</tr></thead>
+                <tbody>
+                  ${
+                    topSubs.length
+                      ? topSubs
+                          .map(
+                            (sc) => `<tr>
+                              <td>${window.UI.esc(sc.category || '')}</td>
+                              <td><strong>${window.UI.esc(sc.name)}</strong></td>
+                              <td class="num muted">${window.UI.num(sc.auto_proposed_size, 0)}</td>
+                              <td class="num">
+                                ${canEditTop ? `<input type="number" class="js-top-size" data-scid="${window.UI.esc(sc.id)}" value="${window.UI.esc(sc.top_size)}" min="2" max="8" style="width:70px;text-align:right;">` : window.UI.num(sc.top_size, 0)}
+                              </td>
+                              ${canEditTop ? `<td><button type="button" class="btn btn-xs btn-primary js-save-top-size" data-scid="${window.UI.esc(sc.id)}" data-name="${window.UI.esc(sc.name)}">Guardar</button></td>` : ''}
+                            </tr>`
+                          )
+                          .join('')
+                      : `<tr><td colspan="${canEditTop ? 5 : 4}" class="muted">Sin subcategorías de Top configuradas.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Excepciones por tienda -->
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">Excepciones por tienda</h3></div>
+            ${
+              canEditExc
+                ? `<div class="toolbar-row" style="margin-bottom:12px;">
+                    <input type="text" id="exc-sku" placeholder="Clave de producto">
+                    <select id="exc-store">${stores.map((s) => `<option value="${window.UI.esc(s.id)}">${window.UI.esc(s.name)}</option>`).join('')}</select>
+                    <select id="exc-type"><option value="include">Incluir</option><option value="exclude">Excluir</option></select>
+                    <input type="date" id="exc-exp" title="Fecha de vencimiento">
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-add-exc">Guardar excepción</button>
+                  </div>`
+                : ''
+            }
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Producto</th><th>Tienda</th><th>Tipo</th><th>Vencimiento</th><th>Motivo</th><th>Estado</th>${canEditExc ? '<th>Acción</th>' : ''}</tr></thead>
+                <tbody>
+                  ${
+                    excs.length
+                      ? excs
+                          .map(
+                            (ex) => `<tr>
+                              <td><strong>${window.UI.esc(ex.product_name || ex.sku)}</strong> <span class="prod-sku">${window.UI.esc(ex.sku || '')}</span></td>
+                              <td>${window.UI.esc(ex.store_name || ex.store_code)}</td>
+                              <td><span class="pill">${ex.exception_type === 'include' ? 'Incluir' : 'Excluir'}</span></td>
+                              <td>${window.UI.esc(ex.expires_at || 'Sin vencimiento')}</td>
+                              <td>${window.UI.esc(ex.reason || '—')}</td>
+                              <td>${ex.active ? window.UI.semBadge('verde', 'Vigente') : window.UI.semBadge('gris', 'Inactiva')}</td>
+                              ${canEditExc ? `<td>${ex.active ? `<button type="button" class="btn btn-xs btn-danger js-deact-exc" data-eid="${window.UI.esc(ex.id)}">Desactivar</button>` : '—'}</td>` : ''}
+                            </tr>`
+                          )
+                          .join('')
+                      : `<tr><td colspan="${canEditExc ? 7 : 6}" class="muted">Sin excepciones por tienda registradas.</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Comunicados automáticos (7 eventos) -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Comunicados automáticos</h3>
+              ${canEditComm ? '<button type="button" class="btn btn-sm btn-primary" id="btn-save-comm-prefs">Guardar preferencias</button>' : ''}
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead><tr><th>Evento</th><th>Destinatarios</th><th>Activo</th></tr></thead>
+                <tbody>
+                  ${prefs
+                    .map(
+                      (pf) => `<tr>
+                        <td><strong>${window.UI.esc(pf.label || pf.event_key)}</strong></td>
+                        <td>${(pf.recipients_roles || []).map((r) => `<span class="pill">${window.UI.esc(r)}</span>`).join(' ')}</td>
+                        <td><input type="checkbox" class="js-comm-chk" data-ekey="${window.UI.esc(pf.event_key)}" ${pf.enabled ? 'checked' : ''} ${canEditComm ? '' : 'disabled'}></td>
+                      </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+            ${
+              comms.length
+                ? `<div style="margin-top:14px;">
+                    <h4 style="margin:0 0 8px;">Comunicados recientes</h4>
+                    <div class="data-table-wrap"><table class="data-table">
+                      <thead><tr><th>Fecha</th><th>Evento</th><th>Destinatarios</th><th>Asunto</th></tr></thead>
+                      <tbody>${comms
+                        .slice(0, 15)
+                        .map(
+                          (cm) => `<tr>
+                            <td style="white-space:nowrap;">${window.UI.esc(cm.created_at || '')}</td>
+                            <td><span class="pill">${window.UI.esc(cm.event_type || cm.channel || '—')}</span></td>
+                            <td>${window.UI.esc(cm.recipients || '—')}</td>
+                            <td>${window.UI.esc(cm.subject || cm.title || '—')}</td>
+                          </tr>`
+                        )
+                        .join('')}</tbody>
+                    </table></div>
+                  </div>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+
+      // Bindings Catálogo de características
+      const addChar = el.querySelector('#btn-add-char');
+      if (addChar) {
+        addChar.addEventListener('click', async () => {
+          const name = (el.querySelector('#cat-char-name').value || '').trim();
+          const description = (el.querySelector('#cat-char-desc').value || '').trim();
+          if (!name) return;
+          try {
+            await window.API.saveCharacteristic({ name, description });
+            window.App.toast('Característica guardada.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
+      el.querySelectorAll('.js-deact-char').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await window.API.saveCharacteristic({ id: Number(btn.getAttribute('data-cid')), action: 'deactivate' });
+            window.App.toast('Característica desactivada.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      // Bindings Subcategorías de Top
+      el.querySelectorAll('.js-save-top-size').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const scid = btn.getAttribute('data-scid');
+          const name = btn.getAttribute('data-name');
+          const top_size = Number(el.querySelector(`.js-top-size[data-scid="${scid}"]`).value);
+          const auth = await window.App.promptProtectedAction({
+            title: `Tamaño Top · ${name}`,
+            summaryHtml: `Nuevo tamaño Top para <strong>${window.UI.esc(name)}</strong>: <strong>${top_size}</strong>.`,
+            confirmLabel: 'Guardar',
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveTopSubcategory({ id: Number(scid), top_size, password: auth.password, reason: auth.reason });
+            window.App.toast('Tamaño Top actualizado.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      // Bindings Excepciones por tienda
+      const addExc = el.querySelector('#btn-add-exc');
+      if (addExc) {
+        addExc.addEventListener('click', async () => {
+          const sku = (el.querySelector('#exc-sku').value || '').trim();
+          const store_id = Number(el.querySelector('#exc-store').value);
+          const exception_type = el.querySelector('#exc-type').value;
+          const expires_at = el.querySelector('#exc-exp').value || null;
+          if (!sku) {
+            window.App.toast('Captura la clave del producto.', 'error');
+            return;
+          }
+          const auth = await window.App.promptProtectedAction({
+            title: 'Excepción por tienda',
+            summaryHtml: `Clave <strong>${window.UI.esc(sku)}</strong> · Tipo: <strong>${exception_type === 'include' ? 'Incluir' : 'Excluir'}</strong>.`,
+            confirmLabel: 'Guardar excepción',
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveStoreException({ sku, store_id, exception_type, expires_at, password: auth.password, reason: auth.reason });
+            window.App.toast('Excepción guardada.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
+      el.querySelectorAll('.js-deact-exc').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const eid = Number(btn.getAttribute('data-eid'));
+          const auth = await window.App.promptProtectedAction({
+            title: 'Desactivar excepción por tienda',
+            summaryHtml: `Se desactivará la excepción #${eid}.`,
+            confirmLabel: 'Desactivar',
+            danger: true,
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveStoreException({ id: eid, action: 'deactivate', password: auth.password, reason: auth.reason });
+            window.App.toast('Excepción desactivada.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      // Bindings Comunicados automáticos
+      const saveComm = el.querySelector('#btn-save-comm-prefs');
+      if (saveComm) {
+        saveComm.addEventListener('click', async () => {
+          const updatedPrefs = prefs.map((pf) => {
+            const chk = el.querySelector(`.js-comm-chk[data-ekey="${pf.event_key}"]`);
+            return {
+              event_key: pf.event_key,
+              enabled: chk ? chk.checked : Boolean(pf.enabled),
+              recipients_roles: pf.recipients_roles || [],
+            };
+          });
+          const auth = await window.App.promptProtectedAction({
+            title: 'Guardar preferencias de comunicados',
+            summaryHtml: 'Se actualizarán las preferencias de los 7 eventos de comunicados automáticos.',
+            confirmLabel: 'Guardar preferencias',
+          });
+          if (!auth) return;
+          try {
+            await window.API.saveCommunications({ preferences: updatedPrefs, password: auth.password, reason: auth.reason });
+            window.App.toast('Preferencias de comunicados guardadas.', 'success');
+            this.renderCatalogos(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      }
     },
 
     /* ---- 6. Modo sandbox, conexiones solo lectura y fotos ---- */

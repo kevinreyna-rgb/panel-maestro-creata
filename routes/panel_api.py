@@ -1667,7 +1667,7 @@ def sync_github_photos():
     data = request.get_json(silent=True) or {}
     include_drive = bool(data.get("include_drive", True))
     include_local = bool(data.get("include_local", False))
-    include_github = bool(data.get("include_github", False))
+    include_github = bool(data.get("include_github", True))
     force = bool(data.get("force", True))
 
     idx = get_photo_index()

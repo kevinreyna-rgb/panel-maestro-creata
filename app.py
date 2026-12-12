@@ -116,6 +116,8 @@ def _start_background_warmup(db_path: str, *, warm_pipeline: bool = True) -> Non
                 idx.start_drive_background_scan(only_when_no_local=False)
             else:
                 idx.start_local_background_scan()
+            # Cargar en RAM fotos/acabados de respaldo de MCP-REPOCITORIO (0 copias en disco)
+            idx.sync_github_and_mcp_index(force=False)
         except Exception:
             pass
 
@@ -160,46 +162,109 @@ def _start_cloud_drive_photo_refresh_or_warmup(
     cache_exists: bool,
     warm_when_clean: bool = True,
 ) -> threading.Thread:
-    """Verifica en segundo plano si una BD existente en nube/Codespaces aún contiene
-    URLs antiguas de GitHub o carece de fotos de Google Drive (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`)
-    en `panel_cache`, recalculando el caché automáticamente sin bloquear `/api/health`."""
+    """Verifica en segundo plano si una BD existente en nube/Codespaces requiere:
+    1) Enriquecimiento no destructivo desde `MCP-REPOCITORIO` (medidas, CBM, características,
+       salas modulares y 2ª foto de tela/acabado sin llamar a SMueblería ni borrar nada), y/o
+    2) Actualización de fotos Google Drive (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`) en `panel_cache`,
+    recalculando el caché automáticamente sin bloquear `/api/health`."""
 
     def _refresh_worker() -> None:
         try:
             idx = get_photo_index()
             drive_configured = idx.is_drive_configured()
 
-            needs_recompute = not cache_exists
-            if not needs_recompute and drive_configured:
-                conn_chk = get_connection(db_path, reuse=False)
-                try:
-                    row = conn_chk.execute(
-                        """
-                        SELECT
-                            EXISTS(
-                                SELECT 1 FROM panel_cache
-                                WHERE metrics_json LIKE '%raw.githubusercontent.com%'
-                            ) AS has_github_photos,
-                            EXISTS(
-                                SELECT 1 FROM panel_cache
-                                WHERE metrics_json LIKE '%/api/photos/drive/%'
-                            ) AS has_drive_photos
-                        """
-                    ).fetchone()
-                    has_github_photos = bool(row[0]) if row else False
-                    has_drive_photos = bool(row[1]) if row else False
-                    if has_github_photos or not has_drive_photos:
-                        needs_recompute = True
-                finally:
-                    conn_chk.close()
+            needs_drive_recompute = not cache_exists
+            needs_mcp_enrichment = False
 
-            if needs_recompute:
+            conn_chk = get_connection(db_path, reuse=False)
+            try:
+                row = conn_chk.execute(
+                    """
+                    SELECT
+                        EXISTS(
+                            SELECT 1 FROM panel_cache
+                            WHERE metrics_json LIKE '%/api/photos/drive/%'
+                        ) AS has_drive_photos,
+                        (SELECT COUNT(*) FROM products WHERE archived = 0) AS active_prods,
+                        (SELECT COUNT(*) FROM products WHERE archived = 0 AND TRIM(COALESCE(dimensions, '')) <> '') AS dim_prods,
+                        EXISTS(
+                            SELECT 1 FROM products
+                            WHERE archived = 0 AND COALESCE(characteristics_json, '[]') NOT IN ('', '[]')
+                        ) AS has_chars,
+                        EXISTS(
+                            SELECT 1 FROM sync_runs
+                            WHERE summary_json LIKE '%"mcp_repositorio"%'
+                        ) AS has_mcp_sync_run
+                    """
+                ).fetchone()
+                if row:
+                    has_drive_photos = bool(row[0])
+                    active_prods = int(row[1] or 0)
+                    dim_prods = int(row[2] or 0)
+                    has_chars = bool(row[3])
+                    has_mcp_sync_run = bool(row[4])
+                    if drive_configured and not has_drive_photos:
+                        needs_drive_recompute = True
+                    if active_prods > 0 and not has_mcp_sync_run and (
+                        not has_chars or (active_prods > 1000 and dim_prods < 500)
+                    ):
+                        needs_mcp_enrichment = True
+            finally:
+                conn_chk.close()
+
+            if needs_drive_recompute or needs_mcp_enrichment:
+                import json as _json
+                from connectors.live_sync import enrich_existing_products_from_mcp
+                from connectors.mcp_repositorio_readonly import get_mcp_repositorio_client
+                from db import now_iso
                 from engines.pipeline import recompute_all
 
+                mcp_data = None
+                try:
+                    mcp_data = get_mcp_repositorio_client().fetch_mcp_catalog(force=False)
+                except Exception:
+                    mcp_data = None
+
                 if drive_configured:
-                    idx.sync_drive_index(force=True)
+                    idx.sync_drive_index(force=needs_drive_recompute)
+                idx.sync_github_and_mcp_index(force=False, mcp_catalog=mcp_data)
+
                 conn = get_connection(db_path, reuse=False)
                 try:
+                    if needs_mcp_enrichment and mcp_data is not None:
+                        started = now_iso()
+                        mcp_counts = enrich_existing_products_from_mcp(conn, mcp_data)
+                        finished = now_iso()
+                        run_summary = {
+                            "status": "ok",
+                            "mode": "solo_lectura_enriquecimiento_mcp",
+                            "triggered_by": "cloud_mcp_enrichment",
+                            "preserved_existing_smuebleria_snapshot": True,
+                            "stats": mcp_counts,
+                            "sources": {
+                                "mcp_repositorio": {
+                                    "connected": True,
+                                    "readonly": True,
+                                    "zero_disk_copies": True,
+                                    "repo": mcp_data.get("repo", "ikerreyna3942-debug/MCP-REPOCITORIO"),
+                                    "branch": mcp_data.get("branch", "main"),
+                                    "catalog_skus": (mcp_data.get("stats") or {}).get("total_skus", 0),
+                                    "matched_active_skus": mcp_counts.get("mcp_matched_skus", 0),
+                                    "enriched_dimensions": mcp_counts.get("mcp_enriched_dimensions", 0),
+                                    "enriched_cbm": mcp_counts.get("mcp_enriched_cbm", 0),
+                                    "enriched_model_name": mcp_counts.get("mcp_enriched_model_name", 0),
+                                    "enriched_characteristics": mcp_counts.get("mcp_enriched_characteristics", 0),
+                                    "enriched_modular_sets": mcp_counts.get("mcp_enriched_modular_sets", 0),
+                                    "enriched_cost": mcp_counts.get("mcp_enriched_cost", 0),
+                                    "enriched_list_price": mcp_counts.get("mcp_enriched_list_price", 0),
+                                },
+                            },
+                        }
+                        conn.execute(
+                            "INSERT INTO sync_runs (started_at, finished_at, status, triggered_by, summary_json) VALUES (?, ?, 'ok', 'cloud_mcp_enrichment', ?)",
+                            (started, finished, _json.dumps(run_summary, ensure_ascii=False)),
+                        )
+                        conn.commit()
                     recompute_all(conn, write_cache=True, include_heavy_detail=False)
                 finally:
                     conn.close()
@@ -210,6 +275,7 @@ def _start_cloud_drive_photo_refresh_or_warmup(
                     idx.sync_drive_index(force=False)
                 else:
                     idx.sync_local_index(force=False)
+                idx.sync_github_and_mcp_index(force=False)
                 warm_caches(db_path)
         except Exception:
             pass

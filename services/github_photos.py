@@ -7,7 +7,13 @@ Prioridad de resolución (100% SOLO LECTURA, cero copias/creación/borrado en di
    - Prioriza empate por SKU exacto, SKU normalizado/compacto, SKU sin prefijo `INV-`/`INV_`, prefijo SKU ≥ 8,
      y finalmente nombre normalizado / palabras ancla; distingue foto de producto y foto de tela/acabado.
    - Devuelve URL relativa `/api/photos/drive/<file_id>` servida como miniatura WebP/JPEG en RAM (caché LRU).
-2. FALLBACK LOCAL — Carpeta local autorizada de SOLO LECTURA (únicamente cuando no hay credenciales Google):
+2. FUENTE SECUNDARIA (por slot independiente: foto de producto y 2ª foto de tela/acabado) —
+   `ikerreyna3942-debug/MCP-REPOCITORIO` (rama `main`, 100% en RAM vía HTTPS GET, 0 copias):
+   - Carpeta `fotos/` (`-hero`, `-ambiente`, `-view1..4`, `-finish`) y `admin-data-1..2.js` -> URL directa `raw.githubusercontent.com/...`.
+   - Swatches de acabado (`creata-finishes.js` / `admin-sku-db-1..2.js`) y `file_id` de Drive en `inventario-data-1..3.js`
+     -> `/api/photos/drive/<file_id>` en RAM cuando Drive está configurado.
+   - Permite que un producto con foto principal en Drive `Cotizacipón` obtenga su 2ª foto de tela/acabado desde `MCP-REPOCITORIO`.
+3. FALLBACK LOCAL — Carpeta local autorizada de SOLO LECTURA (únicamente cuando no hay credenciales Google):
    `G:\\Mi unidad\\DOC ANIPA\\Fotos general\\Informacion de fotos\\Cotizacipón`
    - Indexación únicamente en RAM (`os.scandir`, cero copias/archivos temporales en disco).
    - Devuelve URL relativa `/api/photos/local/<rel_path>` + `get_local_thumbnail_bytes()` en RAM.
@@ -308,6 +314,15 @@ class GitHubPhotoIndex:
         self._drive_lookup_cache: Dict[Tuple[str, str], Tuple[Optional[DrivePhotoEntry], Optional[DrivePhotoEntry]]] = {}
         self._drive_thumb_cache: OrderedDict[Tuple[str, int, int], Tuple[bytes, str]] = OrderedDict()
 
+        # --- Prioridad 2 (COMPLEMENTO EN RAM): MCP-REPOCITORIO (fotos/ + finishes/swatches + Drive IDs) ---
+        self._mcp_product_url_by_sku: Dict[str, str] = {}
+        self._mcp_finish_url_by_sku: Dict[str, str] = {}
+        self._mcp_gallery_by_sku: Dict[str, List[str]] = {}
+        self._mcp_product_drive_by_sku: Dict[str, str] = {}
+        self._mcp_finish_drive_by_sku: Dict[str, str] = {}
+        self._mcp_compact_to_sku: Dict[str, str] = {}
+        self._mcp_refs_last_sync_iso: Optional[str] = None
+
     @property
     def tree_api_url(self) -> str:
         return f"https://api.github.com/repos/{self.owner}/{self.repo}/git/trees/{self.branch}?recursive=1"
@@ -353,28 +368,90 @@ class GitHubPhotoIndex:
         self._by_compact = by_compact
         self._total_files = count
 
-    def sync_now(
+    def load_mcp_photo_references(self, mcp_catalog: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+        """Carga en RAM las referencias de fotos y telas/acabados desde `MCP-REPOCITORIO` (0 copias en disco)."""
+        data = mcp_catalog
+        if data is None:
+            try:
+                from connectors.mcp_repositorio_readonly import fetch_mcp_catalog
+
+                data = fetch_mcp_catalog(force=False)
+            except Exception:
+                return {"product_urls": 0, "finish_urls": 0, "product_drive_ids": 0, "finish_drive_ids": 0}
+
+        by_sku = data.get("by_sku") if isinstance(data, dict) else None
+        if not isinstance(by_sku, dict):
+            return {"product_urls": 0, "finish_urls": 0, "product_drive_ids": 0, "finish_drive_ids": 0}
+
+        prod_urls: Dict[str, str] = {}
+        fin_urls: Dict[str, str] = {}
+        gal_map: Dict[str, List[str]] = {}
+        prod_drive: Dict[str, str] = {}
+        fin_drive: Dict[str, str] = {}
+        compact_map: Dict[str, str] = {}
+
+        for raw_sku, rec in by_sku.items():
+            if not isinstance(rec, dict):
+                continue
+            sk = str(raw_sku or "").strip().upper()
+            if not sk:
+                continue
+            has_any = False
+            if rec.get("product_photo_url"):
+                prod_urls[sk] = str(rec["product_photo_url"])
+                has_any = True
+            if rec.get("finish_photo_url"):
+                fin_urls[sk] = str(rec["finish_photo_url"])
+                has_any = True
+            if rec.get("gallery_urls"):
+                gal_map[sk] = [str(u) for u in rec["gallery_urls"] if u]
+                has_any = True
+            pfid = rec.get("product_drive_file_id")
+            if pfid and DRIVE_FILE_ID_RE.fullmatch(str(pfid)):
+                prod_drive[sk] = str(pfid)
+                has_any = True
+            ffid = rec.get("finish_drive_file_id")
+            if ffid and DRIVE_FILE_ID_RE.fullmatch(str(ffid)):
+                fin_drive[sk] = str(ffid)
+                has_any = True
+            if has_any:
+                comp = re.sub(r"[^A-Z0-9]", "", sk)
+                if comp and comp not in compact_map:
+                    compact_map[comp] = sk
+
+        with self._lock:
+            self._mcp_product_url_by_sku = prod_urls
+            self._mcp_finish_url_by_sku = fin_urls
+            self._mcp_gallery_by_sku = gal_map
+            self._mcp_product_drive_by_sku = prod_drive
+            self._mcp_finish_drive_by_sku = fin_drive
+            self._mcp_compact_to_sku = compact_map
+            self._mcp_refs_last_sync_iso = data.get("last_sync_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        return {
+            "product_urls": len(prod_urls),
+            "finish_urls": len(fin_urls),
+            "product_drive_ids": len(prod_drive),
+            "finish_drive_ids": len(fin_drive),
+        }
+
+    def sync_github_and_mcp_index(
         self,
-        timeout: float = 12.0,
         *,
-        include_local: bool = False,
-        include_drive: bool = True,
-        include_github: bool = False,
+        timeout: float = 12.0,
         force: bool = False,
-    ) -> Dict[str, Any]:
-        """Sincroniza en SOLO LECTURA la fuente primaria de fotos: Google Drive `Cotizacipón`
-        (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, scope `drive.readonly`).
-
-        Si no hay credenciales Google configuradas, usa la carpeta local `Cotizacipón` como fallback en RAM.
-        GitHub `MCP-REPOCITORIO` ya no se consulta como fuente primaria (solo si `include_github=True`).
-        """
+        mcp_catalog: Optional[Dict[str, Any]] = None,
+    ) -> Optional[bool]:
+        """Sincroniza en RAM el árbol `fotos/` y referencias de `ikerreyna3942-debug/MCP-REPOCITORIO` (0 copias)."""
         not_modified: Optional[bool] = None
-        if include_drive and self.is_drive_configured():
-            self.sync_drive_index(force=force)
-        elif (include_local or not self.is_drive_configured()) and _safe_dir_exists(self.local_fallback_dir):
-            self.sync_local_index(force=force)
+        with self._lock:
+            tree_fresh = (
+                not force
+                and self._total_files > 0
+                and (time.time() - self._last_sync_ts) < DEFAULT_TTL_SECONDS
+            )
 
-        if include_github:
+        if not tree_fresh:
             headers = {
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "CREATA-Panel-Maestro/1.0",
@@ -383,7 +460,7 @@ class GitHubPhotoIndex:
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             with self._lock:
-                if self._etag:
+                if self._etag and not force:
                     headers["If-None-Match"] = self._etag
 
             try:
@@ -420,6 +497,45 @@ class GitHubPhotoIndex:
                     self._last_error = f"Sin conexión a GitHub ({type(exc).__name__})"
                     self._last_sync_ts = time.time()
 
+        # Cargar referencias de fotos y telas/acabados en RAM desde MCP-REPOCITORIO
+        if mcp_catalog is not None:
+            self.load_mcp_photo_references(mcp_catalog)
+        else:
+            with self._lock:
+                has_mcp = bool(self._mcp_finish_drive_by_sku or self._mcp_product_drive_by_sku or self._mcp_product_url_by_sku)
+            if force or not has_mcp:
+                self.load_mcp_photo_references(None)
+
+        return not_modified
+
+    def sync_now(
+        self,
+        timeout: float = 12.0,
+        *,
+        include_local: bool = False,
+        include_drive: bool = True,
+        include_github: bool = True,
+        force: bool = False,
+        mcp_catalog: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Sincroniza en SOLO LECTURA las fuentes de fotos (0 copias en disco):
+        1. Google Drive `Cotizacipón` (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, scope `drive.readonly`).
+        2. `ikerreyna3942-debug/MCP-REPOCITORIO` (`fotos/` + swatches/acabados + Drive IDs en RAM).
+        3. Carpeta local `Cotizacipón` únicamente como fallback sin credenciales Google.
+        """
+        not_modified: Optional[bool] = None
+        if include_drive and self.is_drive_configured():
+            self.sync_drive_index(force=force)
+        elif (include_local or not self.is_drive_configured()) and _safe_dir_exists(self.local_fallback_dir):
+            self.sync_local_index(force=force)
+
+        if include_github:
+            not_modified = self.sync_github_and_mcp_index(
+                timeout=timeout,
+                force=force,
+                mcp_catalog=mcp_catalog,
+            )
+
         return self.get_status(not_modified=not_modified)
 
     def ensure_fresh(self) -> None:
@@ -428,12 +544,16 @@ class GitHubPhotoIndex:
                 stale = (time.time() - self._drive_last_scan_ts) > DRIVE_SCAN_TTL_SECONDS or not self._drive_total_files
             if stale:
                 self.sync_drive_index()
-            return
-        if _safe_dir_exists(self.local_fallback_dir):
+        elif _safe_dir_exists(self.local_fallback_dir):
             with self._lock:
                 stale = (time.time() - self._local_last_scan_ts) > LOCAL_SCAN_TTL_SECONDS or not self._local_total_files
             if stale:
                 self.sync_local_index()
+
+        with self._lock:
+            gh_stale = (time.time() - self._last_sync_ts) > DEFAULT_TTL_SECONDS or not self._total_files
+        if gh_stale:
+            self.sync_github_and_mcp_index()
 
     # ------------------------------------------------------------------
     # Prioridad 2: Carpeta local Cotizacipón (solo lectura en memoria)
@@ -1008,6 +1128,9 @@ class GitHubPhotoIndex:
         drive_folder_id = self._resolve_drive_config()["folder_id"]
         with self._lock:
             drive_finish_count = sum(1 for e in self._drive_by_file_id.values() if e.is_finish)
+            gh_tree_finish_keys = sum(1 for v in self._by_key.values() if "finish" in v)
+            mcp_finish_keys = len(set(self._mcp_finish_url_by_sku.keys()) | set(self._mcp_finish_drive_by_sku.keys()))
+            total_finish_keys = drive_finish_count + gh_tree_finish_keys + mcp_finish_keys
             drive_info = {
                 "configured": drive_cfg,
                 "folder_id": drive_folder_id,
@@ -1027,7 +1150,7 @@ class GitHubPhotoIndex:
                     else ("escaneando" if self._drive_scanning else ("listo" if drive_cfg else "sin_credenciales"))
                 ),
             }
-            primary_source = "google_drive" if drive_cfg else ("local_cotizacion" if local_avail else "none")
+            primary_source = "google_drive" if drive_cfg else ("local_cotizacion" if local_avail else "github")
             status: Dict[str, Any] = {
                 "primary_source": primary_source,
                 "drive_folder_id": drive_folder_id,
@@ -1037,13 +1160,19 @@ class GitHubPhotoIndex:
                 "mode": "solo_lectura_drive_ram" if drive_cfg else "solo_lectura_local_ram",
                 "local_fallback_mode": "solo_lectura_ram",
                 "etag": self._etag,
-                "last_sync_at": self._drive_last_scan_iso or self._local_last_scan_iso or self._last_sync_iso,
+                "last_sync_at": self._drive_last_scan_iso or self._last_sync_iso or self._local_last_scan_iso,
                 "ttl_seconds": DRIVE_SCAN_TTL_SECONDS,
                 "indexed_files": self._drive_total_files if drive_cfg else (self._local_total_files or self._total_files),
                 "indexed_keys": len(self._drive_sku_map) if drive_cfg else (len(self._local_sku_map) or len(self._by_key)),
-                "keys_with_finish": drive_finish_count if drive_cfg else sum(1 for v in self._by_key.values() if "finish" in v),
+                "keys_with_finish": total_finish_keys if drive_cfg else (gh_tree_finish_keys + mcp_finish_keys),
                 "github_indexed_files": self._total_files,
                 "github_indexed_keys": len(self._by_key),
+                "github_finish_keys": gh_tree_finish_keys + mcp_finish_keys,
+                "github_last_sync_at": self._last_sync_iso or self._mcp_refs_last_sync_iso,
+                "mcp_product_url_refs": len(self._mcp_product_url_by_sku),
+                "mcp_finish_url_refs": len(self._mcp_finish_url_by_sku),
+                "mcp_product_drive_refs": len(self._mcp_product_drive_by_sku),
+                "mcp_finish_drive_refs": len(self._mcp_finish_drive_by_sku),
                 "last_error": self._drive_last_error if drive_cfg else (self._local_last_error or self._last_error),
                 "local_fallback_available": local_avail,
                 "local_indexed_files": self._local_total_files,
@@ -1083,6 +1212,26 @@ class GitHubPhotoIndex:
                     return matched, self._by_key[matched]
         return None, None
 
+    def _lookup_mcp_ref_sku(self, *candidates: Optional[str]) -> Optional[str]:
+        with self._lock:
+            for cand in candidates:
+                if not cand:
+                    continue
+                up = str(cand).strip().upper()
+                if not up:
+                    continue
+                if (
+                    up in self._mcp_product_url_by_sku
+                    or up in self._mcp_finish_url_by_sku
+                    or up in self._mcp_product_drive_by_sku
+                    or up in self._mcp_finish_drive_by_sku
+                ):
+                    return up
+                comp = re.sub(r"[^A-Z0-9]", "", up)
+                if comp and comp in self._mcp_compact_to_sku:
+                    return self._mcp_compact_to_sku[comp]
+        return None
+
     def get_photos_for_product(
         self,
         sku: str,
@@ -1092,17 +1241,28 @@ class GitHubPhotoIndex:
         product_name: str = "",
         auto_sync: bool = True,
     ) -> Dict[str, Any]:
-        """Devuelve URLs de fotos (1: Google Drive `Cotizacipón` en RAM; 2: fallback local solo si no hay creds Google)."""
+        """Devuelve URLs de fotos de producto y 2ª foto de tela/acabado (0 copias en disco):
+        - Foto de producto: 1) Google Drive `Cotizacipón` -> 2) `MCP-REPOCITORIO` -> 3) fallback local (sin creds Google).
+        - 2ª foto (tela/acabado): 1) Google Drive `Cotizacipón` -> 2) `MCP-REPOCITORIO` (`-finish` / `creata-finishes.js`) -> 3) fallback local.
+        """
         if auto_sync:
             self.ensure_fresh()
 
         matched_key: Optional[str] = None
         product_url: Optional[str] = None
         finish_url: Optional[str] = None
+        product_source = "none"
+        finish_source = "none"
         gallery: List[Dict[str, str]] = []
+        seen_gallery_urls: Set[str] = set()
         source = "none"
+        drive_cfg = self.is_drive_configured()
 
-        # Prioridad 1 (PRINCIPAL): Google Drive `Cotizacipón` (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, drive.readonly)
+        def _append_gallery(kind: str, url: str, path: str) -> None:
+            if url and url not in seen_gallery_urls:
+                seen_gallery_urls.add(url)
+                gallery.append({"kind": kind, "url": url, "path": path})
+
         cand_skus: List[str] = []
         for raw_c in (sku, photo_key, supplier_sku):
             cs = (raw_c or "").strip()
@@ -1111,71 +1271,141 @@ class GitHubPhotoIndex:
         if not cand_skus and product_name:
             cand_skus = [""]
 
+        # ------------------------------------------------------------------
+        # Prioridad 1 (PRINCIPAL): Google Drive `Cotizacipón` (`1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`, drive.readonly)
+        # ------------------------------------------------------------------
         if self._drive_total_files > 0:
             for idx_c, cand_sku in enumerate(cand_skus):
                 drive_prod, drive_fin = self._lookup_drive_entry(
                     cand_sku, product_name=(product_name if idx_c == 0 else "")
                 )
                 if drive_prod or drive_fin:
-                    if drive_prod:
+                    if drive_prod and not product_url:
                         source = "google_drive"
+                        product_source = "google_drive"
                         matched_key = drive_prod.stem
                         product_url = self.build_drive_api_url(drive_prod.file_id)
-                        gallery.append({"kind": "drive_product", "url": product_url, "path": drive_prod.file_id})
-                    if drive_fin:
+                        _append_gallery("drive_product", product_url, drive_prod.file_id)
+                    if drive_fin and not finish_url:
                         if source == "none":
                             source = "google_drive"
                             matched_key = drive_fin.stem
+                        finish_source = "google_drive"
                         finish_url = self.build_drive_api_url(drive_fin.file_id)
-                        gallery.append({"kind": "drive_finish", "url": finish_url, "path": drive_fin.file_id})
-                    if product_url:
+                        _append_gallery("drive_finish", finish_url, drive_fin.file_id)
+                    if product_url and finish_url:
                         break
 
-        # Prioridad 2 (FALLBACK SOLO SIN CREDENCIALES GOOGLE): Carpeta local `Cotizacipón` en RAM
-        if not product_url and self._local_total_files > 0 and not self.is_drive_configured():
+        # ------------------------------------------------------------------
+        # Prioridad 2 (COMPLEMENTO POR SLOT INDEPENDIENTE): `ikerreyna3942-debug/MCP-REPOCITORIO` (0 copias)
+        #   2a) Árbol `fotos/` (`-hero`, `-ambiente`, `-view1..4`, `-finish`) -> URL directa `raw.githubusercontent.com`
+        #   2b) `admin-data` / `creata-finishes.js` / `admin-sku-db` / `inventario-data` en RAM
+        # ------------------------------------------------------------------
+        if (not product_url or not finish_url) and self._by_key:
+            gh_key, kind_map = self._lookup_github_entry(photo_key, sku, supplier_sku)
+            if kind_map:
+                if not product_url:
+                    for kind in PRODUCT_KIND_PRIORITY:
+                        if kind in kind_map:
+                            product_url = self.build_raw_url(kind_map[kind][1])
+                            product_source = "mcp_repositorio"
+                            if source == "none":
+                                source = "github"
+                                matched_key = gh_key
+                            break
+                if not finish_url:
+                    for kind in FINISH_KIND_PRIORITY:
+                        if kind in kind_map:
+                            finish_url = self.build_raw_url(kind_map[kind][1])
+                            finish_source = "mcp_repositorio"
+                            if source == "none":
+                                source = "github"
+                                matched_key = gh_key
+                            break
+                for kind in ("hero", "ambiente", "finish", "view1", "view2", "view3", "view4"):
+                    if kind in kind_map:
+                        _append_gallery(kind, self.build_raw_url(kind_map[kind][1]), kind_map[kind][1])
+
+        if (not product_url or not finish_url) and (
+            self._mcp_product_url_by_sku
+            or self._mcp_finish_url_by_sku
+            or self._mcp_product_drive_by_sku
+            or self._mcp_finish_drive_by_sku
+        ):
+            mcp_sku = self._lookup_mcp_ref_sku(sku, photo_key, supplier_sku)
+            if mcp_sku:
+                with self._lock:
+                    m_prod_url = self._mcp_product_url_by_sku.get(mcp_sku)
+                    m_fin_url = self._mcp_finish_url_by_sku.get(mcp_sku)
+                    m_prod_fid = self._mcp_product_drive_by_sku.get(mcp_sku)
+                    m_fin_fid = self._mcp_finish_drive_by_sku.get(mcp_sku)
+                    m_gallery = list(self._mcp_gallery_by_sku.get(mcp_sku, ()))
+
+                if not product_url:
+                    if m_prod_url:
+                        product_url = m_prod_url
+                        product_source = "mcp_repositorio"
+                        if source == "none":
+                            source = "github"
+                            matched_key = mcp_sku
+                        _append_gallery("mcp_product", product_url, m_prod_url)
+                    elif m_prod_fid and drive_cfg:
+                        product_url = self.build_drive_api_url(m_prod_fid)
+                        product_source = "mcp_repositorio_drive"
+                        if source == "none":
+                            source = "google_drive"
+                            matched_key = mcp_sku
+                        _append_gallery("mcp_drive_product", product_url, m_prod_fid)
+
+                if not finish_url:
+                    if m_fin_url:
+                        finish_url = m_fin_url
+                        finish_source = "mcp_repositorio"
+                        if source == "none":
+                            source = "github"
+                            matched_key = mcp_sku
+                        _append_gallery("mcp_finish", finish_url, m_fin_url)
+                    elif m_fin_fid and drive_cfg:
+                        finish_url = self.build_drive_api_url(m_fin_fid)
+                        finish_source = "mcp_repositorio_drive"
+                        if source == "none":
+                            source = "google_drive"
+                            matched_key = mcp_sku
+                        _append_gallery("mcp_drive_finish", finish_url, m_fin_fid)
+
+                for gu in m_gallery:
+                    _append_gallery("mcp_gallery", gu, gu)
+
+        # ------------------------------------------------------------------
+        # Prioridad 3 (FALLBACK SOLO SIN CREDENCIALES GOOGLE): Carpeta local `Cotizacipón` en RAM
+        # ------------------------------------------------------------------
+        if (not product_url or not finish_url) and self._local_total_files > 0 and not drive_cfg:
             for idx_c, cand_sku in enumerate(cand_skus):
                 local_prod, local_fin = self._lookup_local_entry(
                     cand_sku, product_name=(product_name if idx_c == 0 else "")
                 )
                 if local_prod or local_fin:
-                    if local_prod:
+                    if local_prod and not product_url:
                         source = "local_cotizacion"
+                        product_source = "local_cotizacion"
                         matched_key = local_prod.stem
                         product_url = self.build_local_api_url(local_prod.rel_path)
-                        gallery.append({"kind": "local_product", "url": product_url, "path": local_prod.rel_path})
-                    if not finish_url and local_fin:
+                        _append_gallery("local_product", product_url, local_prod.rel_path)
+                    if local_fin and not finish_url:
+                        if source == "none":
+                            source = "local_cotizacion"
+                            matched_key = local_fin.stem
+                        finish_source = "local_cotizacion"
                         finish_url = self.build_local_api_url(local_fin.rel_path)
-                        gallery.append({"kind": "local_finish", "url": finish_url, "path": local_fin.rel_path})
-                    if product_url:
+                        _append_gallery("local_finish", finish_url, local_fin.rel_path)
+                    if product_url and finish_url:
                         break
-
-        # Compatibilidad unitaria en memoria cuando `_index_paths()` fue poblado explícitamente en pruebas aisladas
-        if not product_url and self._by_key:
-            gh_key, kind_map = self._lookup_github_entry(photo_key, sku, supplier_sku)
-            if kind_map:
-                source = "github"
-                matched_key = gh_key
-                for kind in PRODUCT_KIND_PRIORITY:
-                    if kind in kind_map:
-                        product_url = self.build_raw_url(kind_map[kind][1])
-                        break
-                for kind in FINISH_KIND_PRIORITY:
-                    if kind in kind_map:
-                        finish_url = self.build_raw_url(kind_map[kind][1])
-                        break
-                for kind in ("hero", "ambiente", "finish", "view1", "view2", "view3", "view4"):
-                    if kind in kind_map:
-                        gallery.append(
-                            {
-                                "kind": kind,
-                                "url": self.build_raw_url(kind_map[kind][1]),
-                                "path": kind_map[kind][1],
-                            }
-                        )
 
         return {
             "matched_key": matched_key,
             "source": source,
+            "product_source": product_source,
+            "finish_source": finish_source,
             "product_photo_url": product_url,
             "finish_photo_url": finish_url,
             "has_product_photo": bool(product_url),

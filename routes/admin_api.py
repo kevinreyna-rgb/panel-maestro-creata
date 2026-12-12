@@ -1298,7 +1298,7 @@ def run_live_extract():
     data = request.get_json(silent=True) or {}
     include_drive = bool(data.get("include_drive_photos", True))
     include_local = bool(data.get("include_local_photos", True))
-    include_github = bool(data.get("include_github_photos", False))
+    include_github = bool(data.get("include_github_photos", True))
 
     db_path = current_app.config.get("DB_PATH")
     summary = sync_all_sources(

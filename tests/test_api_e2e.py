@@ -226,6 +226,56 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertIn(ph_st["mode"], ("solo_lectura_drive_ram", "solo_lectura_local_ram"))
         self.assertEqual(ph_st["drive_folder_id"], "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg")
 
+        # 4b. Verificar que connectors/mcp_repositorio_readonly.py es 100% SOLO LECTURA en RAM (0 eval/exec, 0 copias)
+        from connectors.mcp_repositorio_readonly import ALLOWED_MCP_READONLY
+
+        self.assertTrue(ALLOWED_MCP_READONLY)
+        mcp_txt = (PANEL_ROOT / "connectors" / "mcp_repositorio_readonly.py").read_text(encoding="utf-8")
+        for mcp_forb in (
+            r"\beval\s*\(",
+            r"\bexec\s*\(",
+            r"subprocess\.",
+            r"os\.system",
+            r"requests\.(post|put|patch|delete)",
+            r"session\.(post|put|patch|delete)",
+            r"\.write_bytes\b",
+            r"\.write_text\b",
+            r"\.open\([^)]*['\"][wa]",
+            r"shutil\.copy",
+        ):
+            self.assertIsNone(
+                re.search(mcp_forb, mcp_txt, re.IGNORECASE),
+                f"Patrón prohibido '{mcp_forb}' en mcp_repositorio_readonly.py",
+            )
+
+        # Cero copias descargadas de archivos JS/JSON/HTML de MCP-REPOCITORIO dentro de panel_maestro/
+        forbidden_mcp_copies = {
+            "admin-data-1.js",
+            "admin-data-2.js",
+            "admin-sku-db-1.js",
+            "admin-sku-db-2.js",
+            "admin-salas.js",
+            "creata-finishes.js",
+            "inventario-data-1.js",
+            "inventario-data-2.js",
+            "inventario-data-3.js",
+            "fotos-manifest.json",
+            "inventario.html",
+            "catalogo-cliente.html",
+            "inventario-app.js",
+            "app-creata.js",
+            "seguimiento-app.js",
+            "historial-app.js",
+            "crear-catalogo-app.js",
+            "fotos-productos-app.js",
+        }
+        copied_mcp = [
+            p.relative_to(PANEL_ROOT).as_posix()
+            for p in PANEL_ROOT.rglob("*")
+            if p.is_file() and p.name.lower() in forbidden_mcp_copies
+        ]
+        self.assertEqual(copied_mcp, [], f"Prohibido copiar archivos de MCP-REPOCITORIO en disco: {copied_mcp}")
+
         # 5. Verificar .gitignore, .gitattributes, .devcontainer/start.sh (LF sin CRLF) y render.yaml (0 secretos, 0 BDs)
         gi_txt = (PANEL_ROOT / ".gitignore").read_text(encoding="utf-8")
         for pat in (".env", "data/*.db", "__pycache__/"):
@@ -288,6 +338,11 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         for key in ("smuebleria", "lppt_sheets", "drive_photos", "cotizacion_photos", "odoo19"):
             self.assertIn(key, conns)
             self.assertEqual(conns[key].get("mode"), "solo_lectura")
+        self.assertIn("mcp_repositorio", conns)
+        self.assertEqual(conns["mcp_repositorio"].get("mode"), "solo_lectura_ram")
+        self.assertTrue(conns["mcp_repositorio"].get("readonly"))
+        self.assertTrue(conns["mcp_repositorio"].get("zero_disk_copies"))
+        self.assertTrue(conns["mcp_repositorio"].get("writes_blocked"))
         self.assertEqual(conns["drive_photos"].get("scope"), "https://www.googleapis.com/auth/drive.readonly")
         raw_st = r_st.get_data(as_text=True).lower()
         for secret_tok in ("private_key", "begin private key", "password_hash", "smuebleria_pass", "client_secret"):
@@ -604,6 +659,802 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         res = local_idx.get_photos_for_product("TESTSKU", auto_sync=False)
         self.assertTrue(res["product_photo_url"].endswith("testsku-hero-200.webp"))
         self.assertTrue(res["finish_photo_url"].endswith("testsku-finish-150.webp"))
+
+    def test_mcp_repositorio_readonly_dual_photos_and_smuebleria_outage_guard(self) -> None:
+        """Valida #127/#131: MCP-REPOCITORIO solo lectura RAM, doble foto Drive+MCP sin copias y blindaje anti-pérdida SMueblería."""
+        from unittest.mock import patch
+        import requests as _requests
+        from connectors.live_sync import bootstrap_structural_data, sync_all_sources
+        from connectors.mcp_repositorio_readonly import ALLOWED_MCP_READONLY, get_mcp_repositorio_client
+        from db import init_db, now_iso
+
+        self.assertTrue(ALLOWED_MCP_READONLY)
+
+        # 1. Doble foto independiente por slot: foto producto Drive P1 + 2ª foto tela/acabado MCP P2 (0 copias)
+        from services.github_photos import DrivePhotoEntry
+
+        dual_idx = GitHubPhotoIndex()
+        dual_idx._drive_sku_map["CVVSALAARIOF"] = [
+            DrivePhotoEntry(
+                file_id="1cjXWVFRRtz7nYjMD7XUWK42yC5C5WjCv",
+                stem="CVVSALAARIOF",
+                file_size=50000,
+                width=800,
+                height=800,
+                thumbnail_url="",
+                is_finish=False,
+            )
+        ]
+        dual_idx._drive_total_files = 1
+        dual_idx._index_paths(["fotos/cvvsalaariof-finish.webp"])
+        dual_idx._drive_configured_cached = True
+        dual_idx._drive_configured_ts = time.time()
+        dual_res = dual_idx.get_photos_for_product("CVVSALAARIOF", auto_sync=False)
+        self.assertEqual(dual_res["product_photo_url"], "/api/photos/drive/1cjXWVFRRtz7nYjMD7XUWK42yC5C5WjCv")
+        self.assertTrue(dual_res["finish_photo_url"].endswith("fotos/cvvsalaariof-finish.webp"))
+        self.assertTrue(dual_res["has_product_photo"])
+        self.assertTrue(dual_res["has_finish_photo"])
+        self.assertEqual(_find_copied_product_images(), [])
+
+        # 2. Lectura en RAM de MCP-REPOCITORIO (si hay conectividad HTTPS) sin crear archivos en disco
+        mcp_client = get_mcp_repositorio_client()
+        mcp_cat = mcp_client.fetch_mcp_catalog(force=False, timeout=15.0)
+        self.assertTrue(mcp_cat.get("readonly"))
+        self.assertTrue(mcp_cat.get("zero_disk_copies"))
+        if not mcp_cat.get("errors"):
+            mstats = mcp_cat.get("stats") or {}
+            self.assertGreater(mstats.get("total_skus", 0), 4000)
+            self.assertGreater(mstats.get("skus_with_dimensions", 0), 3000)
+            self.assertGreater(mstats.get("skus_with_characteristics", 0), 2000)
+            self.assertGreater(len(mcp_cat.get("salas") or {}), 5)
+            self.assertGreater(
+                mstats.get("skus_with_finish_photo_url", 0) + mstats.get("skus_with_finish_drive_id", 0),
+                100,
+            )
+            self.assertEqual(_find_copied_product_images(), [])
+
+        # 3. Blindaje anti-pérdida si SMueblería hace ReadTimeout (BD con >1,000 SKUs activos)
+        #    + enriquecimiento no destructivo desde MCP respetando SMueblería y audit_log de usuario
+        outage_db = os.path.join(self.tmp_dir, "outage_guard.db")
+        init_db(outage_db)
+        conn = get_connection(outage_db)
+        try:
+            loc_ids = bootstrap_structural_data(conn)
+            ts = now_iso()
+            cur_s = conn.execute(
+                "INSERT INTO suppliers (code, name, origin, currency, active, created_at) VALUES ('SUP1', 'Proveedor Real', 'nacional', 'MXN', 1, ?)",
+                (ts,),
+            )
+            sup_id = int(cur_s.lastrowid)
+            cur_tc = conn.execute(
+                "INSERT INTO top_subcategories (name, category, top_size, auto_proposed_size, updated_at) VALUES ('Sofás', 'Salas', 4, 4, ?)",
+                (ts,),
+            )
+            tc_id = int(cur_tc.lastrowid)
+
+            prod_rows = []
+            for i in range(1, 1051):
+                sku = f"SKU-REAL-{i:04d}"
+                dims = "100 x 80 x 75 cm" if i == 2 else ""
+                prod_rows.append(
+                    (
+                        sku,
+                        f"Producto Real {i}",
+                        dims,
+                        "Salas",
+                        "Sofá",
+                        tc_id,
+                        "MODELO" if i != 3 else "",
+                        sup_id,
+                        5000.0,
+                        12000.0,
+                        None,
+                        None,
+                        "Sin definir",
+                        "[]",
+                        '["Todas"]',
+                        "[]",
+                        ts,
+                        0.0,
+                        0,
+                        "{}",
+                        0,
+                    )
+                )
+            conn.executemany(
+                """
+                INSERT INTO products (
+                    sku, name, dimensions, category, catalog_subcategory, top_subcategory_id,
+                    model_name, supplier_id, cost, list_price, cbm, production_days,
+                    status, allowed_formats_json, allowed_cities_json, characteristics_json,
+                    created_at, current_discount_pct, onboarding_approved, certified_fields_json, archived
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                prod_rows,
+            )
+            p1_id = conn.execute("SELECT id FROM products WHERE sku = 'SKU-REAL-0001'").fetchone()[0]
+            p2_id = conn.execute("SELECT id FROM products WHERE sku = 'SKU-REAL-0002'").fetchone()[0]
+            p3_id = conn.execute("SELECT id FROM products WHERE sku = 'SKU-REAL-0003'").fetchone()[0]
+            cedis_loc = loc_ids["CEDIS"]
+            conn.execute(
+                "INSERT INTO inventory_balances (product_id, location_id, qty_physical, qty_reserved, updated_at) VALUES (?, ?, 12, 0, ?)",
+                (p1_id, cedis_loc, ts),
+            )
+            # Edición real de usuario en audit_log sobre `dimensions` de SKU-REAL-0001 -> NO debe sobrescribirse
+            conn.execute(
+                """
+                INSERT INTO audit_log (entity_type, entity_id, product_id, field_name, old_value, new_value, username, user_role, reason, created_at)
+                VALUES ('product', ?, ?, 'dimensions', '', '', 'compras.real@creatamuebles.com', 'compras', 'Confirmado vacío por proveedor', ?)
+                """,
+                (p1_id, p1_id, ts),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        stub_mcp = {
+            "readonly": True,
+            "zero_disk_copies": True,
+            "repo": "ikerreyna3942-debug/MCP-REPOCITORIO",
+            "branch": "main",
+            "stats": {"total_skus": 4},
+            "by_sku": {
+                "SKU-REAL-0001": {"sku": "SKU-REAL-0001", "dimensions": "999 x 999 cm", "characteristics": ["Tela: Lino"]},
+                "SKU-REAL-0002": {"sku": "SKU-REAL-0002", "dimensions": "888 x 888 cm", "cbm": 1.25},
+                "SKU-REAL-0003": {
+                    "sku": "SKU-REAL-0003",
+                    "dimensions": "210 x 95 x 82 cm",
+                    "cbm": 1.65,
+                    "model_name": "ARIA",
+                    "characteristics": ["Tela: Bouclé", "Color: Arena"],
+                    "set_number": "SALA-ARIA",
+                    "set_role": "Brazo izquierdo",
+                    "set_qty_per_set": 1,
+                    "is_modular": True,
+                    "modular_typical_config": [{"sku": "SKU-REAL-0003", "role": "Brazo izquierdo", "qty": 1, "optional": False}],
+                },
+                "ORPHAN-NOT-IN-DB": {"sku": "ORPHAN-NOT-IN-DB", "dimensions": "50 x 50 cm"},
+            },
+            "compact_index": {},
+        }
+
+        class _FailingSM:
+            def fetch_catalog_and_inventory(self):
+                raise _requests.ReadTimeout("Simulated SMueblería WCF ReadTimeout")
+
+            def fetch_price_list(self):
+                raise _requests.ReadTimeout("Simulated SMueblería WCF ReadTimeout")
+
+            def fetch_sales_history(self, **kwargs):
+                raise _requests.ReadTimeout("Simulated SMueblería WCF ReadTimeout")
+
+        class _StubLPPT:
+            def fetch_all(self):
+                return {"purchase_orders": {"orders": [], "rows_count": 0}, "price_list": {}, "csv_metadata": {}, "price_list_count": 0, "csv_metadata_count": 0, "elapsed_sec": 0.01}
+
+        class _StubMCP:
+            def fetch_mcp_catalog(self, **kwargs):
+                return stub_mcp
+
+        with (
+            patch("connectors.live_sync.get_smuebleria_client", return_value=_FailingSM()),
+            patch("connectors.live_sync.get_lppt_client", return_value=_StubLPPT()),
+            patch("connectors.live_sync.get_mcp_repositorio_client", return_value=_StubMCP()),
+        ):
+            out_summary = sync_all_sources(
+                db_path=outage_db,
+                triggered_by="test_outage",
+                include_drive_photos=False,
+                include_local_photos=False,
+                include_github_photos=False,
+                include_mcp_catalog=True,
+                include_sales_history=True,
+            )
+
+        self.assertEqual(out_summary["status"], "partial")
+        self.assertTrue(out_summary.get("preserved_existing_smuebleria_snapshot"))
+        self.assertEqual(out_summary.get("active_products_in_db"), 1050)
+
+        c_chk = get_connection(outage_db)
+        try:
+            self.assertEqual(c_chk.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0], 1050)
+            self.assertEqual(c_chk.execute("SELECT COUNT(*) FROM products WHERE archived = 1").fetchone()[0], 0)
+            self.assertIsNone(c_chk.execute("SELECT id FROM products WHERE sku = 'ORPHAN-NOT-IN-DB'").fetchone())
+            self.assertEqual(c_chk.execute("SELECT qty_physical FROM inventory_balances WHERE product_id = ?", (p1_id,)).fetchone()[0], 12.0)
+
+            r1 = c_chk.execute("SELECT dimensions, characteristics_json FROM products WHERE id = ?", (p1_id,)).fetchone()
+            self.assertEqual(r1["dimensions"], "")  # Protegido por edición real en audit_log
+            self.assertIn("Tela: Lino", r1["characteristics_json"])
+
+            r2 = c_chk.execute("SELECT dimensions, cbm FROM products WHERE id = ?", (p2_id,)).fetchone()
+            self.assertEqual(r2["dimensions"], "100 x 80 x 75 cm")  # No sobrescribe dato real SMueblería
+            self.assertAlmostEqual(r2["cbm"], 1.25)
+
+            r3 = c_chk.execute(
+                "SELECT dimensions, cbm, model_name, characteristics_json, set_number, is_modular FROM products WHERE id = ?",
+                (p3_id,),
+            ).fetchone()
+            self.assertEqual(r3["dimensions"], "210 x 95 x 82 cm")
+            self.assertAlmostEqual(r3["cbm"], 1.65)
+            self.assertEqual(r3["model_name"], "ARIA")
+            self.assertIn("Tela: Bouclé", r3["characteristics_json"])
+            self.assertEqual(r3["set_number"], "SALA-ARIA")
+            self.assertEqual(r3["is_modular"], 1)
+            self.assertEqual(
+                c_chk.execute("SELECT COUNT(*) FROM product_set_memberships WHERE set_number = 'SALA-ARIA' AND product_id = ?", (p3_id,)).fetchone()[0],
+                1,
+            )
+        finally:
+            c_chk.close()
+
+    def test_mcp_repositorio_parser_ast_readonly_allowed_fields_and_b2b_exclusion(self) -> None:
+        """Audita MCP-REPOCITORIO a nivel AST (0 eval/exec/escrituras), 0 copias en PROMOCION, parsing permitido y exclusión B2B."""
+        import ast
+        import base64
+        import gzip
+        import json
+        from unittest.mock import patch
+        import connectors.mcp_repositorio_readonly as mcp_mod
+        from connectors.mcp_repositorio_readonly import (
+            ALLOWED_MCP_READONLY,
+            MCP_EXCLUDED_OUT_OF_SCOPE,
+            MCP_INCLUDED_FILES,
+            MCPRepositorioReadOnlyClient,
+        )
+
+        # 1. Verificación AST estricta: cero eval/exec/open/writes/subprocess/shutil/pathlib/HTTP mutaciones
+        self.assertTrue(ALLOWED_MCP_READONLY)
+        mcp_path = PANEL_ROOT / "connectors" / "mcp_repositorio_readonly.py"
+        tree = ast.parse(mcp_path.read_text(encoding="utf-8"), filename=str(mcp_path))
+
+        forbidden_imports = {"subprocess", "shutil", "pathlib", "tempfile"}
+        forbidden_builtin_calls = {"eval", "exec", "compile", "__import__", "open"}
+        forbidden_attr_calls = {
+            "eval",
+            "exec",
+            "open",
+            "post",
+            "put",
+            "patch",
+            "delete",
+            "write_text",
+            "write_bytes",
+            "copy",
+            "copy2",
+            "copyfile",
+            "mkdir",
+            "makedirs",
+            "unlink",
+            "remove",
+            "rmtree",
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], forbidden_imports)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split(".")[0], forbidden_imports)
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    self.assertNotIn(node.func.id, forbidden_builtin_calls, f"Llamada prohibida en MCP: {node.func.id}")
+                elif isinstance(node.func, ast.Attribute):
+                    self.assertNotIn(node.func.attr, forbidden_attr_calls, f"Método prohibido en MCP: .{node.func.attr}")
+
+        # 2. Lista blanca de archivos y exclusión explícita B2B + cero copias en toda la raíz PROMOCION
+        self.assertEqual(len(MCP_INCLUDED_FILES), 9)
+        for fname in MCP_INCLUDED_FILES:
+            self.assertTrue(fname.endswith(".js"), f"Archivo inesperado en MCP_INCLUDED_FILES: {fname}")
+            self.assertFalse(fname.endswith(("-app.js", "-sw.js")), f"App/SW fuera de alcance: {fname}")
+        excl_joined = " ".join(MCP_EXCLUDED_OUT_OF_SCOPE).lower()
+        for expected_excl in ("cotizador b2b", "seguimiento", "apps script", "col[15]", "col[14]"):
+            self.assertIn(expected_excl, excl_joined)
+
+        forbidden_names = {
+            "admin-data-1.js",
+            "admin-data-2.js",
+            "admin-sku-db-1.js",
+            "admin-sku-db-2.js",
+            "admin-salas.js",
+            "creata-finishes.js",
+            "inventario-data-1.js",
+            "inventario-data-2.js",
+            "inventario-data-3.js",
+            "fotos-manifest.json",
+            "inventario.html",
+            "catalogo-cliente.html",
+            "inventario-app.js",
+            "app-creata.js",
+            "seguimiento-app.js",
+            "historial-app.js",
+            "crear-catalogo-app.js",
+            "fotos-productos-app.js",
+        }
+        leaked_anywhere = [
+            p.relative_to(PROJECT_ROOT).as_posix()
+            for p in PROJECT_ROOT.rglob("*")
+            if p.is_file()
+            and ".git" not in p.parts
+            and "__pycache__" not in p.parts
+            and p.name.lower() in forbidden_names
+        ]
+        self.assertEqual(leaked_anywhere, [], f"Archivos MCP-REPOCITORIO copiados en PROMOCION: {leaked_anywhere}")
+
+        # 3. Guard ALLOWED_MCP_READONLY bloquea lectura si se intenta alterar
+        client = MCPRepositorioReadOnlyClient()
+        with patch.object(mcp_mod, "ALLOWED_MCP_READONLY", False):
+            with self.assertRaises(PermissionError):
+                client._fetch_raw_text("admin-data-1.js")
+
+        # 4. Parsing determinista offline en RAM (ETag 304, campos permitidos, anti-ambigüedad precio/costo y exclusión B2B)
+        inv_cols = [[] for _ in range(21)]
+        inv_cols[0].append("SKU-INV-06")
+        inv_cols[1].append("Cat")
+        inv_cols[2].append("MONACO")
+        inv_cols[3].append("Sub")
+        inv_cols[4].append("Prov")
+        inv_cols[5].append("https://drive.google.com/file/d/1ProdDriveId123456789/view")
+        inv_cols[6].append("Tipo")
+        inv_cols[7].append("LINO")
+        inv_cols[8].append("BEIGE")
+        inv_cols[9].append("PAROTA")
+        inv_cols[10].append("MATE")
+        inv_cols[11].append("DESC_GENERICA_EXCLUIDA_SENTINEL")
+        inv_cols[12].append("180 x 90 x 78 cm")
+        inv_cols[13].append("MXN")
+        inv_cols[14].append("BUFFER_ENTREGA_37D_EXCLUIDO")
+        inv_cols[15].append("STOCK_ESTATICO_9999")
+        inv_cols[16].append("$17,400.00")
+        inv_cols[17].append("FOLIO_COTIZACION_B2B_001")
+        inv_cols[18].append("FECHA_COTIZACION_B2B")
+        inv_cols[19].append("CLIENTE_COTIZACION_B2B")
+        inv_cols[20].append("TIEMPO_BUFFER_B2B_7D")
+        inv_b64 = base64.b64encode(gzip.compress(json.dumps(inv_cols).encode("utf-8"))).decode("ascii")
+        c1, c2 = len(inv_b64) // 3, (2 * len(inv_b64)) // 3
+
+        mock_files = {
+            "admin-data-1.js": "window.ADMIN_RAW_P1 = " + json.dumps([
+                {
+                    "sku": "SKU-VALID-01",
+                    "model_name": "ARIA",
+                    "width": "210",
+                    "depth": "95",
+                    "height": "82",
+                    "volume": "1.65",
+                    "cost": "5000",
+                    "price": "11600",
+                    "variants": [
+                        {
+                            "sku": "SKU-VALID-01",
+                            "color_label": "Bouclé Arena",
+                            "hero_b64": "fotos/sku-valid-01-hero.webp",
+                            "swatch_img": "fotos/sku-valid-01-finish.webp",
+                            "gallery": {
+                                "ambiente": "fotos/sku-valid-01-ambiente.webp",
+                                "view1": "https://evil.example.com/inject.jpg",
+                                "view2": "fotos/../secret.js",
+                            },
+                        }
+                    ],
+                },
+                {
+                    "sku": "SKU-ARCHIVED-99",
+                    "archived": True,
+                    "model_name": "NO_DEBE_ENTRAR",
+                    "width": "100",
+                    "depth": "100",
+                    "height": "100",
+                },
+                {
+                    "sku": "SKU-AMBIG-02",
+                    "model_name": "DESC-OBSOLETO",
+                    "cost": "4000",
+                    "price": "4000",
+                    "volume": "99.5",
+                },
+            ]) + ";",
+            "admin-data-2.js": "window.ADMIN_RAW_P2 = [];",
+            "admin-sku-db-1.js": "window.ADMIN_SKU_DB_P1 = " + json.dumps({
+                "SKU-COSTONLY-03": {
+                    "sku": "SKU-COSTONLY-03",
+                    "price": "3500",
+                    "finish_name": "Nogal",
+                    "swatch_img": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view",
+                }
+            }) + ";",
+            "admin-sku-db-2.js": "window.ADMIN_SKU_DB_P2 = {};",
+            "creata-finishes.js": "window.CREATA_FINISH_BY_KEY = " + json.dumps({
+                "SKU-FIN-04": {
+                    "label": "Terciopelo Gris",
+                    "img": "https://drive.google.com/uc?id=1ZyXwVuTsRqPoNmLkJiHg",
+                }
+            }) + ";",
+            "admin-salas.js": "const KNOWN_SALA_MODULES = " + json.dumps({
+                "SALA-ARIA": [
+                    {"sku": "SKU-VALID-01", "name": "Brazo izquierdo", "qty": 1, "optional": False, "width": 100, "depth": 95, "height": 82},
+                    {"sku": "SKU-MOD-05", "name": "Esquinero", "qty": 2, "optional": True, "width": 95, "depth": 95, "height": 82},
+                ]
+            }) + ";",
+            "inventario-data-1.js": f'window.CREATA_INV_GZ = ["{inv_b64[:c1]}"];',
+            "inventario-data-2.js": f'window.CREATA_INV_GZ.push("{inv_b64[c1:c2]}");',
+            "inventario-data-3.js": f'window.CREATA_INV_GZ.push("{inv_b64[c2:]}");',
+        }
+
+        calls_seen: list[tuple[str, dict]] = []
+
+        class _MockResp:
+            def __init__(self, status_code: int, text: str = "", etag: str = ""):
+                self.status_code = status_code
+                self.text = text
+                self.headers = {"ETag": etag} if etag else {}
+
+        def _fake_get(url: str, headers: dict | None = None, timeout: float = 20.0):
+            rel = url.split(f"/{client.branch}/", 1)[1]
+            hdrs = dict(headers or {})
+            calls_seen.append((rel, hdrs))
+            etag = f'"etag-{rel}"'
+            if hdrs.get("If-None-Match") == etag:
+                return _MockResp(304, "", etag)
+            return _MockResp(200, mock_files[rel], etag)
+
+        with patch.object(client._session, "get", side_effect=_fake_get):
+            cat = client.fetch_mcp_catalog(force=True)
+            self.assertEqual(cat["errors"], [])
+            by_sku = cat["by_sku"]
+
+            # Archivado excluido
+            self.assertNotIn("SKU-ARCHIVED-99", by_sku)
+
+            # SKU válido: medidas, CBM, modelo, precio/costo válidos, modular y URLs solo de allowlist
+            e1 = by_sku["SKU-VALID-01"]
+            self.assertEqual(e1["dimensions"], "210 x 95 x 82 cm")
+            self.assertAlmostEqual(e1["cbm"], 1.65)
+            self.assertEqual(e1["model_name"], "ARIA")
+            self.assertAlmostEqual(e1["cost_with_iva"], 5000.0)
+            self.assertAlmostEqual(e1["list_price_with_iva"], 11600.0)
+            self.assertEqual(e1["set_number"], "SALA-ARIA")
+            self.assertEqual(e1["set_role"], "Brazo izquierdo")
+            self.assertTrue(e1["is_modular"])
+            self.assertEqual(len(e1["modular_typical_config"]), 2)
+            self.assertTrue(e1["product_photo_url"].endswith("/fotos/sku-valid-01-hero.webp"))
+            self.assertTrue(e1["finish_photo_url"].endswith("/fotos/sku-valid-01-finish.webp"))
+            for gurl in e1["gallery_urls"]:
+                self.assertTrue(gurl.startswith(client.allowed_photos_prefix))
+                self.assertNotIn("evil.example.com", gurl)
+                self.assertNotIn("..", gurl)
+
+            # SKU ambiguo: DESC-* rechazado, price == cost no se guarda como list_price, CBM > 30 rechazado
+            e2 = by_sku["SKU-AMBIG-02"]
+            self.assertEqual(e2["model_name"], "")
+            self.assertAlmostEqual(e2["cost_with_iva"], 4000.0)
+            self.assertIsNone(e2["list_price_with_iva"])
+            self.assertIsNone(e2["cbm"])
+
+            # SKU solo con `price` (sin `cost` explícito) en admin-sku-db: no confunde costo con precio de lista
+            e3 = by_sku["SKU-COSTONLY-03"]
+            self.assertIsNone(e3["cost_with_iva"])
+            self.assertIsNone(e3["list_price_with_iva"])
+            self.assertEqual(e3["finish_drive_file_id"], "1AbCdEfGhIjKlMnOpQrSt")
+            self.assertIn("Acabado: Nogal", e3["characteristics"])
+
+            # creata-finishes.js: swatch Drive + característica limpia
+            e4 = by_sku["SKU-FIN-04"]
+            self.assertEqual(e4["finish_drive_file_id"], "1ZyXwVuTsRqPoNmLkJiHg")
+            self.assertIn("Acabado: Terciopelo Gris", e4["characteristics"])
+
+            # inventario-data-1..3.js: campos permitidos presentes y columnas B2B/snapshot 100% excluidas
+            e6 = by_sku["SKU-INV-06"]
+            self.assertEqual(e6["model_name"], "MONACO")
+            self.assertEqual(e6["dimensions"], "180 x 90 x 78 cm")
+            self.assertEqual(e6["product_drive_file_id"], "1ProdDriveId123456789")
+            self.assertAlmostEqual(e6["list_price_with_iva"], 17400.0)
+            self.assertEqual(
+                e6["characteristics"],
+                ["Tela: Lino", "Color: Beige", "Madera: Parota", "Acabado: Mate"],
+            )
+            e6_blob = json.dumps(e6, ensure_ascii=False)
+            for excluded_sentinel in (
+                "DESC_GENERICA_EXCLUIDA_SENTINEL",
+                "BUFFER_ENTREGA_37D_EXCLUIDO",
+                "STOCK_ESTATICO_9999",
+                "FOLIO_COTIZACION_B2B_001",
+                "FECHA_COTIZACION_B2B",
+                "CLIENTE_COTIZACION_B2B",
+                "TIEMPO_BUFFER_B2B_7D",
+            ):
+                self.assertNotIn(excluded_sentinel, e6_blob)
+
+            # Segunda lectura con force=True reutiliza ETag HTTP 304 estrictamente en RAM
+            cat_304 = client.fetch_mcp_catalog(force=True)
+            self.assertEqual(cat_304["errors"], [])
+            self.assertEqual(cat_304["stats"]["total_skus"], cat["stats"]["total_skus"])
+            second_round_headers = [hdr for _, hdr in calls_seen[9:]]
+            self.assertEqual(len(second_round_headers), 9)
+            self.assertTrue(all("If-None-Match" in h for h in second_round_headers))
+            self.assertEqual(_find_copied_product_images(), [])
+
+    def test_dual_photo_independent_slots_priority_drive_mcp_and_zero_copies(self) -> None:
+        """Verifica prioridad Drive Cotizacipón -> MCP-REPOCITORIO independiente por slot (producto y acabado) sin copias."""
+        from unittest.mock import patch
+        from services.github_photos import DrivePhotoEntry
+
+        idx = GitHubPhotoIndex()
+        idx._drive_sku_map = {
+            "SKU-BOTH-DRIVE": [
+                DrivePhotoEntry("1DriveProdBoth12345", "SKU-BOTH-DRIVE", 40000, 800, 800, "", False),
+                DrivePhotoEntry("1DriveFinBoth123456", "SKU-BOTH-DRIVE - tela", 20000, 400, 400, "", True),
+            ],
+            "SKU-MIX-GH": [
+                DrivePhotoEntry("1DriveProdMixGh1234", "SKU-MIX-GH", 45000, 800, 800, "", False),
+            ],
+            "SKU-MIX-SWATCH": [
+                DrivePhotoEntry("1DriveProdMixSw1234", "SKU-MIX-SWATCH", 45000, 800, 800, "", False),
+            ],
+        }
+        idx._drive_total_files = 4
+        idx._index_paths([
+            "fotos/sku-both-drive-hero.webp",
+            "fotos/sku-both-drive-finish.webp",
+            "fotos/sku-mix-gh-finish.webp",
+            "fotos/sku-mcp-only-finish.webp",
+        ])
+        idx.load_mcp_photo_references({
+            "by_sku": {
+                "SKU-MIX-SWATCH": {
+                    "finish_drive_file_id": "1McpSwatchDrive12345",
+                },
+                "SKU-MCP-ONLY": {
+                    "product_drive_file_id": "1McpProdDrive1234567",
+                },
+            }
+        })
+
+        with patch.object(idx, "is_drive_configured", return_value=True):
+            # Caso 1: Drive tiene ambos slots -> Drive gana ambos (MCP no sobrescribe)
+            r_both = idx.get_photos_for_product("SKU-BOTH-DRIVE", auto_sync=False)
+            self.assertEqual(r_both["product_photo_url"], "/api/photos/drive/1DriveProdBoth12345")
+            self.assertEqual(r_both["finish_photo_url"], "/api/photos/drive/1DriveFinBoth123456")
+            self.assertEqual(r_both["product_source"], "google_drive")
+            self.assertEqual(r_both["finish_source"], "google_drive")
+
+            # Caso 2: Drive producto + MCP fotos/*-finish.webp independiente
+            r_gh = idx.get_photos_for_product("SKU-MIX-GH", auto_sync=False)
+            self.assertEqual(r_gh["product_photo_url"], "/api/photos/drive/1DriveProdMixGh1234")
+            self.assertTrue(r_gh["finish_photo_url"].endswith("fotos/sku-mix-gh-finish.webp"))
+            self.assertEqual(r_gh["product_source"], "google_drive")
+            self.assertEqual(r_gh["finish_source"], "mcp_repositorio")
+
+            # Caso 3: Drive producto + MCP creata-finishes.js Drive swatch independiente
+            r_sw = idx.get_photos_for_product("SKU-MIX-SWATCH", auto_sync=False)
+            self.assertEqual(r_sw["product_photo_url"], "/api/photos/drive/1DriveProdMixSw1234")
+            self.assertEqual(r_sw["finish_photo_url"], "/api/photos/drive/1McpSwatchDrive12345")
+            self.assertEqual(r_sw["product_source"], "google_drive")
+            self.assertEqual(r_sw["finish_source"], "mcp_repositorio_drive")
+
+            # Caso 4: Sin foto en Drive Cotizacipón -> producto Drive ID de MCP + finish de MCP fotos/
+            r_mcp = idx.get_photos_for_product("SKU-MCP-ONLY", auto_sync=False)
+            self.assertEqual(r_mcp["product_photo_url"], "/api/photos/drive/1McpProdDrive1234567")
+            self.assertTrue(r_mcp["finish_photo_url"].endswith("fotos/sku-mcp-only-finish.webp"))
+            self.assertEqual(r_mcp["product_source"], "mcp_repositorio_drive")
+            self.assertEqual(r_mcp["finish_source"], "mcp_repositorio")
+
+        # Caso 5: Sin credenciales Drive configuradas, no emite rutas /api/photos/drive/* desde MCP
+        with patch.object(idx, "is_drive_configured", return_value=False):
+            r_nodrive = idx.get_photos_for_product("SKU-MCP-ONLY", auto_sync=False)
+            self.assertIsNone(r_nodrive["product_photo_url"])
+            self.assertTrue(r_nodrive["finish_photo_url"].endswith("fotos/sku-mcp-only-finish.webp"))
+
+        self.assertEqual(_find_copied_product_images(), [])
+
+    def test_cloud_codespace_auto_enrichment_nondestructive_and_kevin_only_mcp_status(self) -> None:
+        """Verifica auto-enriquecimiento no destructivo de Codespaces en app.py y exclusividad Kevin para mcp_repositorio."""
+        import json
+        from unittest.mock import patch
+        import app as app_mod
+        from connectors.live_sync import bootstrap_structural_data
+        from db import init_db, now_iso
+
+        # 1. Simular BD de Codespace existente (sin sync_runs mcp_repositorio, sin características/medidas en 2 SKUs)
+        cs_db = os.path.join(self.tmp_dir, "codespace_existing.db")
+        init_db(cs_db)
+        conn = get_connection(cs_db)
+        try:
+            bootstrap_structural_data(conn)
+            ts = now_iso()
+            sup_id = int(
+                conn.execute(
+                    "INSERT INTO suppliers (code, name, origin, currency, active, created_at) VALUES ('SUPCS', 'Prov CS', 'nacional', 'MXN', 1, ?)",
+                    (ts,),
+                ).lastrowid
+            )
+            tc_id = int(
+                conn.execute(
+                    "INSERT INTO top_subcategories (name, category, top_size, auto_proposed_size, updated_at) VALUES ('Sofás', 'Salas', 4, 4, ?)",
+                    (ts,),
+                ).lastrowid
+            )
+            for sku, dims, cost, lprice in (
+                ("CS-SKU-1", "", 0.0, 0.0),
+                ("CS-SKU-2", "150 x 80 x 75 cm", 4000.0, 9000.0),
+                ("CS-SKU-3", "", 3000.0, 7000.0),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO products (
+                        sku, name, dimensions, category, catalog_subcategory, top_subcategory_id,
+                        model_name, supplier_id, cost, list_price, cbm, production_days,
+                        status, allowed_formats_json, allowed_cities_json, characteristics_json,
+                        created_at, current_discount_pct, onboarding_approved, certified_fields_json, archived
+                    ) VALUES (?, ?, ?, 'Salas', 'Sofá', ?, '', ?, ?, ?, NULL, NULL, 'Maestra', '["Creata"]', '["Todas"]', '[]', ?, 0.0, 1, '{}', 0)
+                    """,
+                    (sku, f"Sofá {sku}", dims, tc_id, sup_id, cost, lprice, ts),
+                )
+            p1_id = conn.execute("SELECT id FROM products WHERE sku = 'CS-SKU-1'").fetchone()[0]
+            p2_id = conn.execute("SELECT id FROM products WHERE sku = 'CS-SKU-2'").fetchone()[0]
+            p3_id = conn.execute("SELECT id FROM products WHERE sku = 'CS-SKU-3'").fetchone()[0]
+            # Edición real en audit_log sobre `dimensions` de CS-SKU-3 -> protegida
+            conn.execute(
+                """
+                INSERT INTO audit_log (entity_type, entity_id, product_id, field_name, old_value, new_value, username, user_role, reason, created_at)
+                VALUES ('product', ?, ?, 'dimensions', '', '', 'compras@creatamuebles.com', 'compras', 'Medida pendiente de fábrica', ?)
+                """,
+                (p3_id, p3_id, ts),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        stub_mcp_data = {
+            "readonly": True,
+            "zero_disk_copies": True,
+            "repo": "ikerreyna3942-debug/MCP-REPOCITORIO",
+            "branch": "main",
+            "stats": {"total_skus": 3},
+            "by_sku": {
+                "CS-SKU-1": {
+                    "sku": "CS-SKU-1",
+                    "dimensions": "220 x 95 x 80 cm",
+                    "cbm": 1.75,
+                    "model_name": "SOLARIS",
+                    "characteristics": ["Tela: Lino", "Color: Arena"],
+                    "set_number": "SALA-SOLARIS",
+                    "set_role": "Módulo izquierdo",
+                    "set_qty_per_set": 1,
+                    "is_modular": True,
+                    "modular_typical_config": [{"sku": "CS-SKU-1", "role": "Módulo izquierdo", "qty": 1, "optional": False}],
+                    "cost_with_iva": 5800.0,
+                    "list_price_with_iva": 11600.0,
+                },
+                "CS-SKU-2": {
+                    "sku": "CS-SKU-2",
+                    "dimensions": "999 x 999 cm",
+                    "cbm": 1.1,
+                },
+                "CS-SKU-3": {
+                    "sku": "CS-SKU-3",
+                    "dimensions": "777 x 777 cm",
+                    "characteristics": ["Madera: Parota"],
+                },
+            },
+            "compact_index": {},
+        }
+
+        class _StubMcpClient:
+            def fetch_mcp_catalog(self, force: bool = False):
+                return stub_mcp_data
+
+        class _StubPhotoIdx:
+            def is_drive_configured(self) -> bool:
+                return False
+
+            def sync_drive_index(self, force: bool = False):
+                return {}
+
+            def sync_local_index(self, force: bool = False):
+                return {}
+
+            def sync_github_and_mcp_index(self, force: bool = False, mcp_catalog=None):
+                return None
+
+            def get_photos_for_product(self, *args, **kwargs):
+                return {
+                    "matched_key": None,
+                    "source": "none",
+                    "product_photo_url": None,
+                    "finish_photo_url": None,
+                    "has_product_photo": False,
+                    "has_finish_photo": False,
+                    "gallery": [],
+                }
+
+        def _forbid_smuebleria():
+            raise AssertionError("El auto-enriquecimiento de Codespace NUNCA debe llamar a SMueblería")
+
+        stub_idx = _StubPhotoIdx()
+        with (
+            patch.object(app_mod, "get_photo_index", return_value=stub_idx),
+            patch("services.github_photos.get_photo_index", return_value=stub_idx),
+            patch("connectors.mcp_repositorio_readonly.get_mcp_repositorio_client", return_value=_StubMcpClient()),
+            patch("connectors.smuebleria_readonly.get_smuebleria_client", side_effect=_forbid_smuebleria),
+            patch.object(app_mod, "warm_caches", return_value=None),
+        ):
+            t1 = app_mod._start_cloud_drive_photo_refresh_or_warmup(cs_db, cache_exists=True, warm_when_clean=False)
+            t1.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+
+        chk = get_connection(cs_db)
+        try:
+            self.assertEqual(chk.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0], 3)
+            self.assertEqual(chk.execute("SELECT COUNT(*) FROM products WHERE archived = 1").fetchone()[0], 0)
+            r1 = chk.execute(
+                "SELECT dimensions, cbm, model_name, cost, list_price, characteristics_json, set_number, is_modular FROM products WHERE id = ?",
+                (p1_id,),
+            ).fetchone()
+            self.assertEqual(r1["dimensions"], "220 x 95 x 80 cm")
+            self.assertAlmostEqual(r1["cbm"], 1.75)
+            self.assertEqual(r1["model_name"], "SOLARIS")
+            self.assertAlmostEqual(r1["cost"], 5000.0)
+            self.assertAlmostEqual(r1["list_price"], 10000.0)
+            self.assertIn("Tela: Lino", r1["characteristics_json"])
+            self.assertEqual(r1["set_number"], "SALA-SOLARIS")
+            self.assertEqual(r1["is_modular"], 1)
+
+            r2 = chk.execute("SELECT dimensions, cbm FROM products WHERE id = ?", (p2_id,)).fetchone()
+            self.assertEqual(r2["dimensions"], "150 x 80 x 75 cm")
+            self.assertAlmostEqual(r2["cbm"], 1.1)
+
+            r3 = chk.execute("SELECT dimensions, characteristics_json FROM products WHERE id = ?", (p3_id,)).fetchone()
+            self.assertEqual(r3["dimensions"], "")
+            self.assertIn("Madera: Parota", r3["characteristics_json"])
+
+            sr = chk.execute(
+                "SELECT triggered_by, summary_json FROM sync_runs WHERE triggered_by = 'cloud_mcp_enrichment' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(sr)
+            sr_summary = json.loads(sr["summary_json"])
+            self.assertTrue(sr_summary.get("preserved_existing_smuebleria_snapshot"))
+            self.assertTrue(sr_summary["sources"]["mcp_repositorio"]["readonly"])
+            self.assertTrue(sr_summary["sources"]["mcp_repositorio"]["zero_disk_copies"])
+            self.assertEqual(chk.execute("SELECT COUNT(*) FROM panel_cache").fetchone()[0], 3)
+        finally:
+            chk.close()
+
+        # 2. Segundo reinicio: idempotente (no vuelve a invocar enrich_existing_products_from_mcp)
+        with (
+            patch.object(app_mod, "get_photo_index", return_value=stub_idx),
+            patch("services.github_photos.get_photo_index", return_value=stub_idx),
+            patch(
+                "connectors.live_sync.enrich_existing_products_from_mcp",
+                side_effect=AssertionError("Segundo reinicio no debe recalcular enriquecimiento MCP"),
+            ),
+            patch.object(app_mod, "warm_caches", return_value=None),
+        ):
+            t2 = app_mod._start_cloud_drive_photo_refresh_or_warmup(cs_db, cache_exists=True, warm_when_clean=False)
+            t2.join(timeout=10)
+            self.assertFalse(t2.is_alive())
+
+        # 3. Exclusividad Kevin: todos los roles no-propietario reciben 403 y cero fugas de `mcp_repositorio`
+        kevin_pwd = "KevinOwner#2026"
+        self._ensure_kevin_owner(kevin_pwd)
+        for non_owner in ("direccion", "admin", "compras", "comercial", "almacen", "tienda_pc"):
+            self._login(non_owner)
+            self.assertEqual(self.client.get("/api/sync/status").status_code, 403)
+            self.assertEqual(self.client.get("/api/sandbox/odoo-log").status_code, 403)
+            self.assertEqual(self.client.post("/api/sync/extract", json={}).status_code, 403)
+            self.assertEqual(self.client.post("/api/photos/sync", json={}).status_code, 403)
+            me_txt = self.client.get("/api/me").get_data(as_text=True).lower()
+            self.assertNotIn("mcp_repositorio", me_txt)
+            self.assertNotIn("mcp-repocitorio", me_txt)
+
+        self._login("kevin.reyna@creatamuebles.com", kevin_pwd)
+        r_kev_st = self.client.get("/api/sync/status")
+        self.assertEqual(r_kev_st.status_code, 200)
+        mcp_st = r_kev_st.get_json()["connections"]["mcp_repositorio"]
+        self.assertEqual(mcp_st["mode"], "solo_lectura_ram")
+        self.assertTrue(mcp_st["readonly"])
+        self.assertTrue(mcp_st["zero_disk_copies"])
+        self.assertTrue(mcp_st["writes_blocked"])
+        self.assertEqual(len(mcp_st["included_files"]), 9)
+        self.assertGreaterEqual(len(mcp_st["excluded_out_of_scope"]), 5)
 
     def test_all_seven_spaces_and_e2e_workflows(self) -> None:
         """Flujos E2E completos de los 7 espacios en modo sandbox."""

@@ -308,7 +308,7 @@ class SMuebleriaReadOnlyClient:
 
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "CREATA-Panel-Maestro-RO/1.0"})
-        resp_get = self._session.get(url, timeout=(10, 25))
+        resp_get = self._session.get(url, timeout=(15, 60))
         resp_get.raise_for_status()
 
         fields: Dict[str, str] = {}
@@ -345,7 +345,7 @@ class SMuebleriaReadOnlyClient:
         fields["BotonValidar.x"] = "15"
         fields["BotonValidar.y"] = "15"
 
-        resp_post = self._session.post(url, data=fields, timeout=(10, 25), allow_redirects=True)
+        resp_post = self._session.post(url, data=fields, timeout=(15, 60), allow_redirects=True)
         resp_post.raise_for_status()
 
         match = re.search(r'name=["\']InitParams["\']\s+value=["\']([^"\']+)["\']', resp_post.text, re.I)

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from connectors.lppt_readonly import get_lppt_client
+from connectors.mcp_repositorio_readonly import get_mcp_repositorio_client
 from connectors.odoo_adapter import get_odoo_adapter
 from connectors.odoo_readonly import get_odoo_readonly_client
 from connectors.smuebleria_readonly import (
@@ -617,13 +618,172 @@ def _ensure_top_subcategory(
     return tid
 
 
+def enrich_existing_products_from_mcp(
+    conn: sqlite3.Connection,
+    mcp_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, int]:
+    """Enriquece de forma 100% no destructiva ÚNICAMENTE campos faltantes de los productos reales
+    activos existentes en `conn` desde `MCP-REPOCITORIO` (sin archivar ni sobrescribir datos de
+    SMueblería/LPPT ni ediciones reales en `audit_log`)."""
+    data = mcp_data if mcp_data is not None else get_mcp_repositorio_client().fetch_mcp_catalog(force=False)
+    mcp_by_sku: Dict[str, Dict[str, Any]] = (data or {}).get("by_sku", {})
+    mcp_compact_index: Dict[str, str] = (data or {}).get("compact_index", {})
+
+    counts = {
+        "mcp_matched_skus": 0,
+        "mcp_enriched_dimensions": 0,
+        "mcp_enriched_cbm": 0,
+        "mcp_enriched_model_name": 0,
+        "mcp_enriched_collection_name": 0,
+        "mcp_enriched_characteristics": 0,
+        "mcp_enriched_modular_sets": 0,
+        "mcp_enriched_cost": 0,
+        "mcp_enriched_list_price": 0,
+    }
+    if not mcp_by_sku:
+        return counts
+
+    params_map = load_parameters_map(conn)
+    iva_rate = float(get_param(params_map, "iva_rate", default=0.16) or 0.16)
+    iva_divisor = 1.0 + iva_rate  # 1.16 por defecto (PM Sec. 16 p. 24 y Sec. 21.5)
+    now = now_iso()
+
+    user_edited_fields: Dict[int, set[str]] = defaultdict(set)
+    for erow in conn.execute(
+        """
+        SELECT DISTINCT product_id, field_name
+        FROM audit_log
+        WHERE product_id IS NOT NULL
+          AND entity_type = 'product'
+          AND LOWER(username) NOT IN ('sistema', 'seed_inicial', 'live_sync', 'cloud_startup')
+        """
+    ).fetchall():
+        user_edited_fields[int(erow["product_id"])].add(str(erow["field_name"] or ""))
+
+    rows = conn.execute(
+        """
+        SELECT id, sku, dimensions, cbm, model_name, collection_name,
+               cost, list_price, characteristics_json, set_number, certified_fields_json
+        FROM products
+        WHERE archived = 0
+        """
+    ).fetchall()
+    new_char_catalog_names: set[str] = set()
+
+    for r in rows:
+        pid = int(r["id"])
+        sku_up = str(r["sku"] or "").strip().upper()
+        mcp = mcp_by_sku.get(sku_up)
+        if mcp is None and mcp_compact_index:
+            comp_k = re.sub(r"[^A-Z0-9]", "", sku_up)
+            mapped_sk = mcp_compact_index.get(comp_k)
+            if mapped_sk:
+                mcp = mcp_by_sku.get(mapped_sk)
+        if mcp is None:
+            continue
+        counts["mcp_matched_skus"] += 1
+        edited_f = user_edited_fields.get(pid, set())
+
+        updates: Dict[str, Any] = {}
+        try:
+            cert = json.loads(r["certified_fields_json"] or "{}")
+            if not isinstance(cert, dict):
+                cert = {}
+        except Exception:
+            cert = {}
+        cert_changed = False
+
+        if not (r["dimensions"] or "").strip() and mcp.get("dimensions") and "dimensions" not in edited_f:
+            updates["dimensions"] = str(mcp["dimensions"])
+            counts["mcp_enriched_dimensions"] += 1
+        if r["cbm"] is None and mcp.get("cbm") is not None and "cbm" not in edited_f:
+            updates["cbm"] = float(mcp["cbm"])
+            cert["cbm"] = True
+            cert_changed = True
+            counts["mcp_enriched_cbm"] += 1
+        if not (r["model_name"] or "").strip() and mcp.get("model_name") and "model_name" not in edited_f:
+            updates["model_name"] = str(mcp["model_name"])
+            counts["mcp_enriched_model_name"] += 1
+        if not (r["collection_name"] or "").strip() and mcp.get("collection_name") and "collection_name" not in edited_f:
+            updates["collection_name"] = str(mcp["collection_name"])
+            counts["mcp_enriched_collection_name"] += 1
+        if float(r["cost"] or 0.0) <= 0 and mcp.get("cost_with_iva") and float(mcp["cost_with_iva"]) > 0 and "cost" not in edited_f:
+            updates["cost"] = round(float(mcp["cost_with_iva"]) / iva_divisor, 2)
+            cert["cost"] = True
+            cert_changed = True
+            counts["mcp_enriched_cost"] += 1
+        if float(r["list_price"] or 0.0) <= 0 and mcp.get("list_price_with_iva") and float(mcp["list_price_with_iva"]) > 0 and "list_price" not in edited_f:
+            updates["list_price"] = round(float(mcp["list_price_with_iva"]) / iva_divisor, 2)
+            cert["list_price"] = True
+            cert_changed = True
+            counts["mcp_enriched_list_price"] += 1
+
+        mcp_chars = mcp.get("characteristics") or []
+        if mcp_chars and (r["characteristics_json"] or "[]").strip() in ("", "[]") and "characteristics_json" not in edited_f:
+            updates["characteristics_json"] = json.dumps(mcp_chars, ensure_ascii=False)
+            counts["mcp_enriched_characteristics"] += 1
+            for tag in mcp_chars:
+                new_char_catalog_names.add(str(tag))
+
+        if cert_changed:
+            updates["certified_fields_json"] = json.dumps(cert, ensure_ascii=False)
+
+        if updates:
+            set_clause = ", ".join(f"{col} = ?" for col in updates)
+            conn.execute(f"UPDATE products SET {set_clause} WHERE id = ?", tuple(updates.values()) + (pid,))
+
+        mcp_set = mcp.get("set_number")
+        if mcp_set and not (r["set_number"] or "").strip() and "set_number" not in edited_f and "set_role" not in edited_f:
+            set_role = (mcp.get("set_role") or "")[:120]
+            set_qty = max(1, int(mcp.get("set_qty_per_set") or 1))
+            is_mod = 1 if mcp.get("is_modular") else 0
+            mod_cfg_json = (
+                json.dumps(mcp["modular_typical_config"], ensure_ascii=False)
+                if mcp.get("modular_typical_config")
+                else None
+            )
+            conn.execute(
+                """
+                UPDATE products
+                SET set_number = ?, set_role = ?, set_qty_per_set = ?,
+                    is_modular = ?, modular_typical_config_json = ?
+                WHERE id = ?
+                """,
+                (mcp_set, set_role, set_qty, is_mod, mod_cfg_json, pid),
+            )
+            conn.execute(
+                """
+                INSERT INTO product_set_memberships (set_number, product_id, role, qty_per_set)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(set_number, product_id) DO UPDATE SET
+                    role = excluded.role,
+                    qty_per_set = excluded.qty_per_set
+                """,
+                (mcp_set, pid, set_role, set_qty),
+            )
+            counts["mcp_enriched_modular_sets"] += 1
+
+    if new_char_catalog_names:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO characteristics_catalog (
+                name, description, active, created_by, created_at
+            ) VALUES (?, 'Enriquecida en solo lectura desde MCP-REPOCITORIO', 1, 'mcp_repositorio', ?)
+            """,
+            [(cname, now) for cname in sorted(new_char_catalog_names)],
+        )
+
+    return counts
+
+
 def sync_all_sources(
     db_path: Optional[str | Path] = None,
     *,
     triggered_by: str = "sistema",
     include_local_photos: bool = True,
-    include_github_photos: bool = False,
+    include_github_photos: bool = True,
     include_drive_photos: bool = True,
+    include_mcp_catalog: bool = True,
     include_sales_history: bool = True,
     sales_months: int = 24,
 ) -> Dict[str, Any]:
@@ -687,8 +847,21 @@ def sync_all_sources(
             errors.append({"source": "lppt", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
         # ------------------------------------------------------------------
-        # 3. Fotos (Fuente principal: Google Drive Cotizacipón `1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`,
-        #    fallback local únicamente si no hay credenciales Google)
+        # 2b. MCP-REPOCITORIO (100% SOLO LECTURA en RAM, 0 copias: solo campos
+        #     faltantes del PM Sec. 6/16 + fotos/acabados de respaldo)
+        # ------------------------------------------------------------------
+        mcp_data: Optional[Dict[str, Any]] = None
+        if include_mcp_catalog:
+            try:
+                mcp_client = get_mcp_repositorio_client()
+                mcp_data = mcp_client.fetch_mcp_catalog(force=False)
+            except Exception as exc:
+                errors.append({"source": "mcp_repositorio", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+        # ------------------------------------------------------------------
+        # 3. Fotos (1: Google Drive Cotizacipón `1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`,
+        #    2: MCP-REPOCITORIO `fotos/` + swatches/acabados en RAM,
+        #    3: fallback local únicamente si no hay credenciales Google)
         # ------------------------------------------------------------------
         photo_idx = get_photo_index()
         photo_status: Dict[str, Any] = photo_idx.get_status()
@@ -697,8 +870,9 @@ def sync_all_sources(
                 photo_status = photo_idx.sync_drive_index(force=True)
             elif include_local_photos and photo_status.get("local_fallback_available"):
                 photo_status = photo_idx.sync_local_index(force=True)
-            elif include_github_photos:
-                photo_status = photo_idx.sync_now(include_local=include_local_photos, include_github=True)
+            if include_github_photos or include_mcp_catalog:
+                photo_idx.sync_github_and_mcp_index(force=False, mcp_catalog=mcp_data)
+                photo_status = photo_idx.get_status()
         except Exception as exc:
             errors.append({"source": "photos", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
@@ -721,6 +895,73 @@ def sync_all_sources(
                 "INSERT INTO sync_runs (started_at, finished_at, status, triggered_by, summary_json) VALUES (?, ?, 'error', ?, ?)",
                 (started_at, finished_at, triggered_by, json.dumps(summary, ensure_ascii=False)),
             )
+            conn.commit()
+            return summary
+
+        existing_active_count = int(
+            conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0]
+        )
+        # Protección anti-pérdida: si SMueblería falló temporalmente (p. ej. timeout de red) y la BD
+        # ya contiene un catálogo real poblado, NUNCA archivar/borrar el catálogo ni existencias vigentes;
+        # aplicar únicamente enriquecimiento no destructivo de MCP-REPOCITORIO y refresco de fotos.
+        if sm_data is None and existing_active_count > 1000:
+            mcp_partial_counts = (
+                enrich_existing_products_from_mcp(conn, mcp_data)
+                if (include_mcp_catalog and mcp_data is not None)
+                else {}
+            )
+            finished_at = now_iso()
+            summary = {
+                "status": "partial",
+                "mode": "solo_lectura",
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "elapsed_sec": round(time.monotonic() - t0, 2),
+                "triggered_by": triggered_by,
+                "active_products_in_db": existing_active_count,
+                "preserved_existing_smuebleria_snapshot": True,
+                "stats": mcp_partial_counts,
+                "sources": {
+                    "smuebleria": {"connected": False},
+                    "lppt": {"connected": lppt_data is not None},
+                    "mcp_repositorio": {
+                        "connected": mcp_data is not None,
+                        "readonly": True,
+                        "zero_disk_copies": True,
+                        "repo": (mcp_data or {}).get("repo", "ikerreyna3942-debug/MCP-REPOCITORIO"),
+                        "branch": (mcp_data or {}).get("branch", "main"),
+                        "catalog_skus": ((mcp_data or {}).get("stats") or {}).get("total_skus", 0),
+                        "matched_active_skus": mcp_partial_counts.get("mcp_matched_skus", 0),
+                        "enriched_dimensions": mcp_partial_counts.get("mcp_enriched_dimensions", 0),
+                        "enriched_cbm": mcp_partial_counts.get("mcp_enriched_cbm", 0),
+                        "enriched_model_name": mcp_partial_counts.get("mcp_enriched_model_name", 0),
+                        "enriched_characteristics": mcp_partial_counts.get("mcp_enriched_characteristics", 0),
+                        "enriched_modular_sets": mcp_partial_counts.get("mcp_enriched_modular_sets", 0),
+                        "enriched_cost": mcp_partial_counts.get("mcp_enriched_cost", 0),
+                        "enriched_list_price": mcp_partial_counts.get("mcp_enriched_list_price", 0),
+                    },
+                    "photos": {
+                        "primary_source": photo_status.get("primary_source", "google_drive"),
+                        "drive_folder_id": photo_status.get("drive_folder_id", "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"),
+                        "drive_files": photo_status.get("drive_indexed_files", 0),
+                        "drive_skus": photo_status.get("drive_indexed_skus", 0),
+                        "drive_finish_files": photo_status.get("drive_finish_files", 0),
+                        "github_files": photo_status.get("github_indexed_files", 0),
+                        "github_keys": photo_status.get("github_indexed_keys", 0),
+                        "github_finish_keys": photo_status.get("github_finish_keys", 0),
+                    },
+                    "odoo19": {
+                        "status": odoo_snapshot.get("status", "sin_credenciales"),
+                        "connected": bool(odoo_snapshot.get("connected")),
+                    },
+                },
+                "errors": errors,
+            }
+            sr_cur = conn.execute(
+                "INSERT INTO sync_runs (started_at, finished_at, status, triggered_by, summary_json) VALUES (?, ?, 'partial', ?, ?)",
+                (started_at, finished_at, triggered_by, json.dumps(summary, ensure_ascii=False)),
+            )
+            summary["sync_run_id"] = int(sr_cur.lastrowid)
             conn.commit()
             return summary
 
@@ -834,13 +1075,40 @@ def sync_all_sources(
             "photos_matched_local_cotizacion": 0,
             "photos_matched_github": 0,
             "photos_matched_github_with_finish": 0,
+            "photos_matched_finish_total": 0,
             "photos_without_match": 0,
+            "mcp_matched_skus": 0,
+            "mcp_enriched_dimensions": 0,
+            "mcp_enriched_cbm": 0,
+            "mcp_enriched_model_name": 0,
+            "mcp_enriched_collection_name": 0,
+            "mcp_enriched_characteristics": 0,
+            "mcp_enriched_modular_sets": 0,
+            "mcp_enriched_cost": 0,
+            "mcp_enriched_list_price": 0,
         }
+
+        mcp_by_sku: Dict[str, Dict[str, Any]] = (mcp_data or {}).get("by_sku", {})
+        mcp_compact_index: Dict[str, str] = (mcp_data or {}).get("compact_index", {})
+
+        # Respetar siempre campos editados manualmente por usuarios reales en `audit_log`
+        user_edited_fields: Dict[int, set[str]] = defaultdict(set)
+        for erow in conn.execute(
+            """
+            SELECT DISTINCT product_id, field_name
+            FROM audit_log
+            WHERE product_id IS NOT NULL
+              AND entity_type = 'product'
+              AND LOWER(username) NOT IN ('sistema', 'seed_inicial', 'live_sync', 'cloud_startup')
+            """
+        ).fetchall():
+            user_edited_fields[int(erow["product_id"])].add(str(erow["field_name"] or ""))
 
         existing_prods = {
             r["sku"]: int(r["id"])
             for r in conn.execute("SELECT id, sku FROM products").fetchall()
         }
+        mcp_pending_enrichment: Dict[int, Dict[str, Any]] = {}
 
         balance_batch: List[Tuple[int, int, float, float, str]] = []
         today_snapshot_batch: List[Tuple[str, int, int, float, float, float]] = []
@@ -852,6 +1120,15 @@ def sync_all_sources(
             cm = lppt_csv.get(sku)
             po_sample = lppt_po_by_sku.get(sku)
             s_sample = sales_sample_by_sku.get(sku)
+            sku_up = sku.strip().upper()
+            mcp = mcp_by_sku.get(sku_up)
+            if mcp is None and mcp_compact_index:
+                comp_k = re.sub(r"[^A-Z0-9]", "", sku_up)
+                mapped_sk = mcp_compact_index.get(comp_k)
+                if mapped_sk:
+                    mcp = mcp_by_sku.get(mapped_sk)
+            if mcp is not None:
+                stats["mcp_matched_skus"] += 1
 
             if sm is None:
                 if po_sample is not None:
@@ -907,6 +1184,11 @@ def sync_all_sources(
                 formats = parsed_fb["formats"]
                 is_top_manual = parsed_fb["is_top_manual"]
 
+            # Enriquecimiento de `model_name` solo si faltó en SMueblería/LPPT
+            if not model_name and mcp and mcp.get("model_name"):
+                model_name = str(mcp["model_name"])
+                stats["mcp_enriched_model_name"] += 1
+
             # Proveedor
             sup_raw = (
                 (sm["supplier_name"] if sm and sm.get("supplier_name") else "")
@@ -919,7 +1201,7 @@ def sync_all_sources(
             )
             supplier_id = _ensure_supplier(conn, sup_raw, now, sup_cache)
 
-            # Costo SIN IVA (÷ 1.16 per PM Sec. 16 p. 24); si no existe en ninguna fuente -> 0.0
+            # Costo SIN IVA (÷ 1.16 per PM Sec. 16 p. 24); si no existe en SMueblería/LPPT -> respaldo MCP si tiene `cost` explícito
             raw_cost_iva = 0.0
             if sm and sm.get("cost") and sm["cost"] > 0:
                 raw_cost_iva = float(sm["cost"])
@@ -929,9 +1211,12 @@ def sync_all_sources(
                 raw_cost_iva = float(pl["cost"])
             elif cm and cm.get("cost") and cm["cost"] > 0:
                 raw_cost_iva = float(cm["cost"])
+            elif mcp and mcp.get("cost_with_iva") and float(mcp["cost_with_iva"]) > 0:
+                raw_cost_iva = float(mcp["cost_with_iva"])
+                stats["mcp_enriched_cost"] += 1
             cost_val = round(raw_cost_iva / iva_divisor, 2) if raw_cost_iva > 0 else 0.0
 
-            # Precio de lista SIN IVA (SMueblería ListaPrecios > LPPT Lista de precio > CSV); si falta -> 0.0
+            # Precio de lista SIN IVA (SMueblería > LPPT > respaldo MCP solo si faltó); si falta -> 0.0
             raw_price_iva = 0.0
             if smp and smp.get("list_price_with_iva") and smp["list_price_with_iva"] > 0:
                 raw_price_iva = float(smp["list_price_with_iva"])
@@ -939,6 +1224,9 @@ def sync_all_sources(
                 raw_price_iva = float(pl["list_price"])
             elif cm and cm.get("list_price") and cm["list_price"] > 0:
                 raw_price_iva = float(cm["list_price"])
+            elif mcp and mcp.get("list_price_with_iva") and float(mcp["list_price_with_iva"]) > 0:
+                raw_price_iva = float(mcp["list_price_with_iva"])
+                stats["mcp_enriched_list_price"] += 1
             list_price = round(raw_price_iva / iva_divisor, 2) if raw_price_iva > 0 else 0.0
 
             # Descuento vigente real de SMueblería (si no viene -> 0.0, sin inventar 20%)
@@ -946,12 +1234,15 @@ def sync_all_sources(
             if smp and smp.get("discount_pct") and smp["discount_pct"] > 0:
                 curr_disc = round(float(smp["discount_pct"]), 2)
 
-            # CBM y días de producción reales (si no existen -> None, sin inventar)
+            # CBM y días de producción reales (si no existen en LPPT -> respaldo CBM de MCP; nunca inventar días de producción)
             cbm_val = cm.get("cbm") if cm else None
             if cbm_val is None and po_sample and po_sample.get("cbm_total") and po_sample.get("qty_ordered"):
                 unit_cbm = po_sample["cbm_total"] / po_sample["qty_ordered"]
                 if 0.001 <= unit_cbm <= 30.0:
                     cbm_val = round(unit_cbm, 4)
+            if cbm_val is None and mcp and mcp.get("cbm") is not None:
+                cbm_val = float(mcp["cbm"])
+                stats["mcp_enriched_cbm"] += 1
 
             prod_days = cm.get("production_days") if cm else None
             dimensions = (
@@ -959,6 +1250,9 @@ def sync_all_sources(
                 or (cm["dimensions"] if cm and cm.get("dimensions") else "")
                 or (s_sample["dimensions"] if s_sample and s_sample.get("dimensions") else "")
             )
+            if not dimensions and mcp and mcp.get("dimensions"):
+                dimensions = str(mcp["dimensions"])
+                stats["mcp_enriched_dimensions"] += 1
 
             certified = {
                 "cost": cost_val > 0,
@@ -970,8 +1264,10 @@ def sync_all_sources(
             }
             onboarding_ok = 1 if (cost_val > 0 and list_price > 0 and status != "Sin definir") else 0
 
-            # Conteo de fotos (Fuente principal: Google Drive Cotizacipón -> fallback local sin creds Google)
+            # Conteo de fotos (1: Google Drive Cotizacipón -> 2: MCP-REPOCITORIO -> 3: fallback local sin creds)
             ph = photo_idx.get_photos_for_product(sku, product_name=name, auto_sync=False)
+            if ph["has_finish_photo"]:
+                stats["photos_matched_finish_total"] += 1
             if ph["source"] == "google_drive":
                 stats["photos_matched_drive"] += 1
                 if ph["has_finish_photo"]:
@@ -1042,6 +1338,8 @@ def sync_all_sources(
                 existing_prods[sku] = pid
 
             sku_to_pid[sku] = pid
+            if mcp is not None:
+                mcp_pending_enrichment[pid] = mcp
             sku_to_meta[sku] = {
                 "id": pid,
                 "cost": cost_val,
@@ -1339,6 +1637,102 @@ def sync_all_sources(
         # ------------------------------------------------------------------
         purged_synthetic = purge_synthetic_demo_data(conn, odoo_connected=False)
 
+        # ------------------------------------------------------------------
+        # 6b. Aplicar enriquecimiento de campos faltantes desde `MCP-REPOCITORIO`
+        #     (características reales, colección y sets/modulares de `admin-salas.js`)
+        #     DESPUÉS de purgar seed y respetando siempre ediciones reales de usuario.
+        # ------------------------------------------------------------------
+        if mcp_pending_enrichment:
+            prod_state_rows = conn.execute(
+                """
+                SELECT id, collection_name, characteristics_json, set_number
+                FROM products
+                WHERE archived = 0
+                """
+            ).fetchall()
+            prod_state = {int(r["id"]): dict(r) for r in prod_state_rows}
+            new_char_catalog_names: set[str] = set()
+
+            for pid, mcp_rec in mcp_pending_enrichment.items():
+                pstate = prod_state.get(pid)
+                if not pstate:
+                    continue
+                edited_f = user_edited_fields.get(pid, set())
+
+                # Colección (solo si falta y no fue editada manualmente)
+                mcp_coll = (mcp_rec.get("collection_name") or "").strip()
+                if (
+                    mcp_coll
+                    and not (pstate.get("collection_name") or "").strip()
+                    and "collection_name" not in edited_f
+                ):
+                    conn.execute("UPDATE products SET collection_name = ? WHERE id = ?", (mcp_coll, pid))
+                    stats["mcp_enriched_collection_name"] += 1
+
+                # Características reales (Tela, Color, Madera, Acabado — solo si faltan y no fueron editadas por usuario)
+                mcp_chars = mcp_rec.get("characteristics") or []
+                cur_chars_raw = (pstate.get("characteristics_json") or "[]").strip()
+                if (
+                    mcp_chars
+                    and cur_chars_raw in ("", "[]")
+                    and "characteristics_json" not in edited_f
+                ):
+                    conn.execute(
+                        "UPDATE products SET characteristics_json = ? WHERE id = ?",
+                        (json.dumps(mcp_chars, ensure_ascii=False), pid),
+                    )
+                    stats["mcp_enriched_characteristics"] += 1
+                    for tag in mcp_chars:
+                        new_char_catalog_names.add(str(tag))
+
+                # Sets y salas modulares reales (`admin-salas.js`, solo si falta y no fue editado por usuario)
+                mcp_set = mcp_rec.get("set_number")
+                if (
+                    mcp_set
+                    and not (pstate.get("set_number") or "").strip()
+                    and "set_number" not in edited_f
+                    and "set_role" not in edited_f
+                ):
+                    set_role = (mcp_rec.get("set_role") or "")[:120]
+                    set_qty = max(1, int(mcp_rec.get("set_qty_per_set") or 1))
+                    is_mod = 1 if mcp_rec.get("is_modular") else 0
+                    mod_cfg_json = (
+                        json.dumps(mcp_rec["modular_typical_config"], ensure_ascii=False)
+                        if mcp_rec.get("modular_typical_config")
+                        else None
+                    )
+                    conn.execute(
+                        """
+                        UPDATE products
+                        SET set_number = ?, set_role = ?, set_qty_per_set = ?,
+                            is_modular = ?, modular_typical_config_json = ?
+                        WHERE id = ?
+                        """,
+                        (mcp_set, set_role, set_qty, is_mod, mod_cfg_json, pid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO product_set_memberships (set_number, product_id, role, qty_per_set)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(set_number, product_id) DO UPDATE SET
+                            role = excluded.role,
+                            qty_per_set = excluded.qty_per_set
+                        """,
+                        (mcp_set, pid, set_role, set_qty),
+                    )
+                    stats["mcp_enriched_modular_sets"] += 1
+
+            # Registrar características reales enriquecidas en el catálogo controlado (idempotente)
+            if new_char_catalog_names:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO characteristics_catalog (
+                        name, description, active, created_by, created_at
+                    ) VALUES (?, 'Enriquecida en solo lectura desde MCP-REPOCITORIO', 1, 'mcp_repositorio', ?)
+                    """,
+                    [(cname, now) for cname in sorted(new_char_catalog_names)],
+                )
+
         stats["total_units_cedis"] = round(stats["total_units_cedis"], 2)
         stats["total_units_floor"] = round(stats["total_units_floor"], 2)
         stats["total_units_store_warehouse"] = round(stats["total_units_store_warehouse"], 2)
@@ -1386,6 +1780,25 @@ def sync_all_sources(
                     "local_cotizacion_skus": photo_status.get("local_indexed_skus", 0),
                     "github_files": photo_status.get("github_indexed_files", 0),
                     "github_keys": photo_status.get("github_indexed_keys", 0),
+                    "github_finish_keys": photo_status.get("github_finish_keys", 0),
+                    "mcp_product_drive_refs": photo_status.get("mcp_product_drive_refs", 0),
+                    "mcp_finish_drive_refs": photo_status.get("mcp_finish_drive_refs", 0),
+                },
+                "mcp_repositorio": {
+                    "connected": mcp_data is not None,
+                    "readonly": True,
+                    "zero_disk_copies": True,
+                    "repo": (mcp_data or {}).get("repo", "ikerreyna3942-debug/MCP-REPOCITORIO"),
+                    "branch": (mcp_data or {}).get("branch", "main"),
+                    "catalog_skus": ((mcp_data or {}).get("stats") or {}).get("total_skus", 0),
+                    "matched_active_skus": stats["mcp_matched_skus"],
+                    "enriched_dimensions": stats["mcp_enriched_dimensions"],
+                    "enriched_cbm": stats["mcp_enriched_cbm"],
+                    "enriched_model_name": stats["mcp_enriched_model_name"],
+                    "enriched_characteristics": stats["mcp_enriched_characteristics"],
+                    "enriched_modular_sets": stats["mcp_enriched_modular_sets"],
+                    "enriched_cost": stats["mcp_enriched_cost"],
+                    "enriched_list_price": stats["mcp_enriched_list_price"],
                 },
                 "odoo19": {
                     "status": odoo_snapshot.get("status", "sin_credenciales"),
@@ -1525,15 +1938,21 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
                 "writes_blocked": True,
             },
             "github_photos": {
-                "name": "GitHub MCP-REPOCITORIO (legado, inactivo como fuente primaria)",
-                "mode": "solo_lectura",
+                "name": "GitHub MCP-REPOCITORIO (fotos y acabados de respaldo en RAM, 0 copias)",
+                "mode": "solo_lectura_ram",
                 "repo": photos["repo"],
                 "indexed_files": photos.get("github_indexed_files", 0),
                 "indexed_keys": photos.get("github_indexed_keys", 0),
-                "keys_with_finish": 0,
-                "last_sync_at": None,
-                "status": "inactivo",
+                "keys_with_finish": photos.get("github_finish_keys", 0),
+                "mcp_product_drive_refs": photos.get("mcp_product_drive_refs", 0),
+                "mcp_finish_drive_refs": photos.get("mcp_finish_drive_refs", 0),
+                "last_sync_at": photos.get("github_last_sync_at"),
+                "status": "conectado" if (photos.get("github_indexed_files", 0) > 0 or photos.get("mcp_finish_drive_refs", 0) > 0) else "listo",
                 "writes_blocked": True,
+            },
+            "mcp_repositorio": {
+                **get_mcp_repositorio_client().get_mcp_status(),
+                "last_extract": last_sources.get("mcp_repositorio") or {},
             },
             "odoo19": odoo_ro.get_status(),
         },

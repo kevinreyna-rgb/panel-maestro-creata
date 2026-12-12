@@ -224,6 +224,9 @@
       const isStore = window.App.isStoreManager();
       const canFeedback = window.App.hasRole(['gerente_comercial', 'direccion']);
       const canManageOrders = window.App.hasRole(['compras', 'direccion']);
+      const canEditSet = window.App.isSystemOwner() || window.App.hasRole(['compras', 'direccion']);
+      const setNumber = p.set_number ?? p.set_code ?? null;
+      const setSiblings = Array.isArray(data.set_siblings) ? data.set_siblings : [];
 
       const idx = this.drawerIdList.indexOf(p.id);
       const prevId = idx > 0 ? this.drawerIdList[idx - 1] : data.prev_id;
@@ -280,7 +283,10 @@
           <div class="drawer-section">
             <div class="row-between" style="margin-bottom:10px;">
               <h4 style="margin:0;">Datos del producto</h4>
-              <button type="button" class="btn btn-xs" id="btn-drawer-how">Cómo se calculó</button>
+              <div class="row-gap">
+                ${canEditSet ? '<button type="button" class="btn btn-xs" id="btn-drawer-set">Editar set modular</button>' : ''}
+                <button type="button" class="btn btn-xs" id="btn-drawer-how">Cómo se calculó</button>
+              </div>
             </div>
             <div class="kv-grid">
               <div class="kv-item"><div class="kv-label">Categoría</div><div class="kv-value">${window.UI.esc(p.category || '—')}</div></div>
@@ -291,7 +297,17 @@
               <div class="kv-item"><div class="kv-label">Ciudad</div><div class="kv-value">${window.UI.esc(p.city || 'Todas')}</div></div>
               <div class="kv-item"><div class="kv-label">Medidas</div><div class="kv-value">${window.UI.esc(p.dimensions || p.measures || '—')}</div></div>
               <div class="kv-item"><div class="kv-label">CBM</div><div class="kv-value num">${window.UI.num(p.cbm, 2)}</div></div>
-              <div class="kv-item"><div class="kv-label">Set</div><div class="kv-value">${window.UI.esc(p.set_code || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Número de set</div><div class="kv-value">${window.UI.esc(setNumber || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Pieza</div><div class="kv-value">${window.UI.esc(p.set_role || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Cantidad por set</div><div class="kv-value num">${p.set_qty_per_set !== null && p.set_qty_per_set !== undefined ? window.UI.num(p.set_qty_per_set, 0) : '—'}</div></div>
+              <div class="kv-item"><div class="kv-label">Modular</div><div class="kv-value">${p.is_modular === null || p.is_modular === undefined ? '—' : (p.is_modular ? 'Sí' : 'No')}</div></div>
+              ${
+                setSiblings.length
+                  ? `<div class="kv-item"><div class="kv-label">Piezas del set</div><div class="kv-value">${setSiblings
+                      .map((s) => `${window.UI.esc(s.sku || '')}${s.set_role ? ` · ${window.UI.esc(s.set_role)}` : ''}${s.set_qty_per_set ? ` × ${window.UI.num(s.set_qty_per_set, 0)}` : ''}`)
+                      .join('<br>')}</div></div>`
+                  : ''
+              }
               <div class="kv-item"><div class="kv-label">Etiqueta de desempeño</div><div class="kv-value">${window.UI.esc(p.performance_label || 'Sin clasificar')}</div></div>
               <div class="kv-item"><div class="kv-label">Etiqueta de rotación</div><div class="kv-value">${window.UI.esc(p.rotation_label || '—')}</div></div>
               <div class="kv-item"><div class="kv-label">Sensibilidad al precio</div><div class="kv-value">${window.UI.esc(p.price_sensitivity || 'Sin datos')}${p.price_sensitivity_is_estimate ? ' <span class="pill">estimación</span>' : ''}</div></div>
@@ -595,6 +611,11 @@
       if (prevId) drawer.querySelector('#drawer-prev').addEventListener('click', () => this.openDrawer(prevId, this.drawerIdList));
       if (nextId) drawer.querySelector('#drawer-next').addEventListener('click', () => this.openDrawer(nextId, this.drawerIdList));
 
+      const setBtn = drawer.querySelector('#btn-drawer-set');
+      if (setBtn) {
+        setBtn.addEventListener('click', () => this.openSetModal(p, setNumber));
+      }
+
       const howBtn = drawer.querySelector('#btn-drawer-how');
       if (howBtn) {
         howBtn.addEventListener('click', () => {
@@ -664,6 +685,51 @@
           const iv = await window.App.ensureSpaceLoaded('inicio');
           if (iv) iv.openRequestDateModal(oid, po, () => this.openDrawer(p.id, this.drawerIdList));
         });
+      });
+    },
+
+    openSetModal(p, setNumber) {
+      const esc = window.UI.esc;
+      window.App.openModal({
+        title: `Editar set modular · ${p.name || p.sku || ''}`,
+        bodyHtml: `
+          <div class="field-group"><label for="set-number">Número de set</label><input type="text" id="set-number" maxlength="40" value="${esc(setNumber || '')}"></div>
+          <div class="field-group"><label for="set-role">Pieza</label><input type="text" id="set-role" value="${esc(p.set_role || '')}"></div>
+          <div class="field-group"><label for="set-qty">Cantidad por set</label><input type="number" id="set-qty" min="1" step="1" value="${esc(p.set_qty_per_set ?? 1)}"></div>
+          <div class="field-group"><label for="set-modular">Modular</label><select id="set-modular"><option value="1" ${p.is_modular ? 'selected' : ''}>Sí</option><option value="0" ${p.is_modular ? '' : 'selected'}>No</option></select></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="set-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="set-save">Guardar</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#set-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#set-save').addEventListener('click', async () => {
+            const qty = Number(d.querySelector('#set-qty').value);
+            if (!Number.isInteger(qty) || qty < 1) {
+              d.querySelector('#set-qty').focus();
+              return;
+            }
+            const payload = {
+              set_number: d.querySelector('#set-number').value.trim() || null,
+              set_role: d.querySelector('#set-role').value.trim() || null,
+              set_qty_per_set: qty,
+              is_modular: Number(d.querySelector('#set-modular').value),
+            };
+            const auth = await window.App.promptProtectedAction({
+              title: `Editar set modular · ${p.name || p.sku || ''}`,
+              confirmLabel: 'Guardar',
+            });
+            if (!auth) return;
+            try {
+              await window.API.saveProductSet(p.id, Object.assign(payload, { password: auth.password, reason: auth.reason }));
+              window.App.toast('Set modular actualizado.', 'success');
+              this.openDrawer(p.id, this.drawerIdList);
+            } catch (err) {
+              window.App.toast(err.message, 'error');
+            }
+          });
+        },
       });
     },
 

@@ -839,7 +839,9 @@
               : '<div class="muted">Tu rol no tiene permiso para carga masiva.</div>'
           }
         </div>
+        <div id="so-card"></div>
       `;
+      this.renderImportStockOrder(el.querySelector('#so-card'));
 
       const btn = el.querySelector('#imp-submit');
       if (btn) {
@@ -861,6 +863,137 @@
           }
         });
       }
+    },
+
+    /* ---- 4b. Importar PEDIDO DE STOCK (vista previa dry_run=1 y aplicar dry_run=0) ---- */
+    renderImportStockOrder(box) {
+      if (!box) return;
+      const canImport = window.App.isSystemOwner() || window.App.hasRole(['direccion', 'compras']);
+      if (!canImport) return;
+      const esc = window.UI.esc;
+      let file = null;
+
+      box.innerHTML = `
+        <div class="card" style="margin-top:16px;">
+          <div class="row-gap">
+            <input type="file" id="so-file" accept=".xlsx,.csv" class="hidden">
+            <button type="button" class="btn btn-primary btn-sm" id="so-pick">Importar PEDIDO DE STOCK</button>
+          </div>
+          <div id="so-preview" class="stack-md"></div>
+        </div>
+      `;
+
+      const fileInput = box.querySelector('#so-file');
+      const preview = box.querySelector('#so-preview');
+      box.querySelector('#so-pick').addEventListener('click', () => fileInput.click());
+
+      const buildForm = (dry, auth) => {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('dry_run', dry ? '1' : '0');
+        if (auth) {
+          fd.append('password', auth.password);
+          fd.append('reason', auth.reason);
+        }
+        return fd;
+      };
+
+      const renderPreview = (res) => {
+        const byStatus = res.by_status && typeof res.by_status === 'object' ? Object.entries(res.by_status) : [];
+        const unmatched = Array.isArray(res.unmatched_skus) ? res.unmatched_skus : [];
+        const sample = Array.isArray(res.sample) ? res.sample : [];
+        const sampleName = (r) => r.name || r.product_name || '';
+        const sampleStatus = (r) => r.status ?? r.to_status ?? r.new_status ?? '';
+        const sampleFormats = (r) => {
+          const f = r.allowed_formats ?? r.formats ?? '';
+          return Array.isArray(f) ? f.join(', ') : f;
+        };
+        const hasTop = sample.some((r) => r.is_top_manual !== undefined && r.is_top_manual !== null);
+        const hasName = sample.some((r) => sampleName(r));
+        const hasStatus = sample.some((r) => sampleStatus(r));
+        const hasFormats = sample.some((r) => sampleFormats(r));
+        const wouldUpdate = Number(res.would_update) || 0;
+        preview.innerHTML = `
+          <div class="row-gap">
+            <span class="pill">Coincidencias: ${window.UI.num(res.matched || 0, 0)}</span>
+            <span class="pill pill-accent">Cambiarían: ${window.UI.num(wouldUpdate, 0)}</span>
+            ${unmatched.length ? `<span class="pill">No encontrados: ${window.UI.num(unmatched.length, 0)}</span>` : ''}
+          </div>
+          ${
+            byStatus.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>Estatus</th><th class="num">Cantidad</th></tr></thead>
+                  <tbody>${byStatus.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${window.UI.num(v, 0)}</td></tr>`).join('')}</tbody>
+                </table></div>`
+              : ''
+          }
+          ${
+            unmatched.length
+              ? `<div class="row-gap">${unmatched.map((s) => `<span class="pill">${esc(s)}</span>`).join(' ')}</div>`
+              : ''
+          }
+          ${
+            sample.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr>
+                    <th>SKU</th>
+                    ${hasName ? '<th>Producto</th>' : ''}
+                    ${hasStatus ? '<th>Estatus</th>' : ''}
+                    ${hasFormats ? '<th>Formato</th>' : ''}
+                    ${hasTop ? '<th>Top</th>' : ''}
+                  </tr></thead>
+                  <tbody>${sample
+                    .map(
+                      (r) => `<tr>
+                        <td><span class="prod-sku">${esc(r.sku || '')}</span></td>
+                        ${hasName ? `<td>${esc(sampleName(r))}</td>` : ''}
+                        ${hasStatus ? `<td>${esc(sampleStatus(r))}</td>` : ''}
+                        ${hasFormats ? `<td>${esc(sampleFormats(r))}</td>` : ''}
+                        ${hasTop ? `<td>${r.is_top_manual ? 'Sí' : 'No'}</td>` : ''}
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>`
+              : ''
+          }
+          ${wouldUpdate > 0 ? '<div><button type="button" class="btn btn-primary btn-sm" id="so-apply">Aplicar</button></div>' : ''}
+        `;
+
+        const applyBtn = preview.querySelector('#so-apply');
+        if (applyBtn) {
+          applyBtn.addEventListener('click', async () => {
+            const auth = await window.App.promptProtectedAction({
+              title: 'Importar PEDIDO DE STOCK',
+              summaryHtml: `Coincidencias: <strong>${window.UI.num(res.matched || 0, 0)}</strong> · Cambiarían: <strong>${window.UI.num(wouldUpdate, 0)}</strong>`,
+              confirmLabel: 'Aplicar',
+            });
+            if (!auth) return;
+            applyBtn.disabled = true;
+            try {
+              await window.API.importStockOrder(buildForm(false, auth));
+              window.App.toast('Carga masiva aplicada.', 'success');
+              preview.innerHTML = '';
+              fileInput.value = '';
+              file = null;
+            } catch (err) {
+              applyBtn.disabled = false;
+              window.App.toast(err.message, 'error');
+            }
+          });
+        }
+      };
+
+      fileInput.addEventListener('change', async () => {
+        file = fileInput.files[0] || null;
+        preview.innerHTML = '';
+        if (!file) return;
+        try {
+          const res = await window.API.importStockOrder(buildForm(true, null));
+          renderPreview(res || {});
+        } catch (err) {
+          preview.innerHTML = `<div class="form-error">${esc(err.message)}</div>`;
+        }
+      });
     },
 
     /* ---- 5. Bandeja de Datos pendientes / Sin certificar ---- */
@@ -933,7 +1066,34 @@
     /* ---- 5a. Proveedores y condiciones comerciales (Paso 2 — 69 proveedores reales) ---- */
     async renderProveedores(el) {
       const res = await window.API.getSuppliers('cfg_sup');
-      const suppliers = Array.isArray(res) ? res : (res && res.suppliers) || [];
+      this.paintProveedores(el, res);
+    },
+
+    paintProveedores(el, res) {
+      const allSuppliers = Array.isArray(res) ? res : (res && res.suppliers) || [];
+      const flagPending = (s) => (s.is_pending !== undefined ? Boolean(s.is_pending) : String(s.conditions_status || '').toUpperCase() !== 'OK');
+      const flagNoCurrency = (s) => Boolean(s.is_imported_without_currency);
+      const flagNoFreight = (s) => Boolean(s.freight_not_certified);
+      const cnt = (res && !Array.isArray(res) && res.counts) || {};
+      const counts = {
+        todos: allSuppliers.length,
+        pendientes: cnt.pending ?? allSuppliers.filter(flagPending).length,
+        sin_moneda: cnt.imported_without_currency ?? allSuppliers.filter(flagNoCurrency).length,
+        sin_flete: cnt.freight_not_certified ?? allSuppliers.filter(flagNoFreight).length,
+      };
+      const filterKey = this.state.supFilter || 'todos';
+      const suppliers = allSuppliers.filter((s) => {
+        if (filterKey === 'pendientes') return flagPending(s);
+        if (filterKey === 'sin_moneda') return flagNoCurrency(s);
+        if (filterKey === 'sin_flete') return flagNoFreight(s);
+        return true;
+      });
+      const chips = [
+        ['todos', 'Todos'],
+        ['pendientes', 'Pendientes'],
+        ['sin_moneda', 'Importados sin moneda'],
+        ['sin_flete', 'Sin flete certificado'],
+      ];
       const canEdit = Boolean((res && res.can_edit) || window.App.isSystemOwner() || window.App.hasRole(['compras', 'direccion']));
       const dash = (v) => (v === null || v === undefined || v === '' ? '<span class="muted">—</span>' : window.UI.esc(v));
       const pctOrDash = (v) => (v === null || v === undefined || v === '' ? '<span class="muted">—</span>' : window.UI.pct(v, 0));
@@ -945,6 +1105,9 @@
           <div class="card-header">
             <h3 class="card-title">Proveedores y condiciones comerciales</h3>
             <span class="pill">${window.UI.num(suppliers.length, 0)} proveedores</span>
+          </div>
+          <div class="row-gap" id="sup-filters" style="margin-bottom:10px;">
+            ${chips.map(([k, label]) => `<button type="button" class="block-chip ${filterKey === k ? 'open' : ''}" data-sup-filter="${k}">${label} (${window.UI.num(counts[k], 0)})</button>`).join('')}
           </div>
           <div class="data-table-wrap">
             <table class="data-table">
@@ -1002,6 +1165,13 @@
           </div>
         </div>
       `;
+
+      el.querySelectorAll('#sup-filters .block-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          this.state.supFilter = chip.getAttribute('data-sup-filter');
+          this.paintProveedores(el, res);
+        });
+      });
 
       el.querySelectorAll('.js-edit-sup').forEach((btn) => {
         btn.addEventListener('click', () => {

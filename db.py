@@ -231,6 +231,8 @@ CREATE TABLE IF NOT EXISTS store_capacities (
     capacity_pieces INTEGER NOT NULL DEFAULT 0,
     updated_by TEXT,
     updated_at TEXT NOT NULL,
+    validated_by TEXT,
+    validated_at TEXT,
     UNIQUE(store_id, category)
 );
 
@@ -1426,6 +1428,16 @@ def _migrate_products_paso2_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE products ADD COLUMN {cname} {cdef};")
 
 
+def _migrate_store_capacities_validation(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente `validated_by` / `validated_at` a `store_capacities` (sin perder filas)."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(store_capacities);").fetchall()}
+    if not cols:
+        return
+    for cname in ("validated_by", "validated_at"):
+        if cname not in cols:
+            conn.execute(f"ALTER TABLE store_capacities ADD COLUMN {cname} TEXT;")
+
+
 def ensure_paso2_defaults(conn: sqlite3.Connection) -> None:
     """Precarga de forma idempotente parámetros y vista guardada de Complemento 11 dic (Sec. 2)."""
     now = now_iso()
@@ -1516,6 +1528,7 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         _migrate_suppliers_table(conn)
         _migrate_sales_history_table(conn)
         _migrate_products_paso2_columns(conn)
+        _migrate_store_capacities_validation(conn)
         ensure_default_role_permissions(conn)
         ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)

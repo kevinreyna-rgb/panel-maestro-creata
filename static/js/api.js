@@ -326,6 +326,11 @@
       fd.append('reason', reason || '');
       return this.request('/api/config/import-excel', { method: 'POST', body: fd });
     },
+    importStockOrder(formData) {
+      return this.request('/api/config/import-stock-order', { method: 'POST', body: formData });
+    },
+    validateStoreCapacity(payload) { return this.post('/api/stores/capacity/validate', payload); },
+    saveProductSet(id, payload) { return this.post(`/api/products/${encodeURIComponent(id)}/set`, payload); },
     getCertifications(key) { return key ? this.getCancellable(key, '/api/config/certifications') : this.get('/api/config/certifications'); },
     certifyProduct(payload) { return this.post('/api/config/certifications/certify', payload); },
     getCharacteristics(key) { return key ? this.getCancellable(key, '/api/config/characteristics') : this.get('/api/config/characteristics'); },

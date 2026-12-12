@@ -1875,6 +1875,12 @@ def _serialize_supplier_row(r: sqlite3.Row) -> Dict[str, Any]:
         "freight_pct": d.get("freight_pct"),
         "freight_days": d.get("freight_days"),
         "freight_certified": bool(d.get("freight_certified", 0)),
+        "is_pending": (d.get("conditions_status") or "OK") == "Pendiente",
+        "is_imported_without_currency": (
+            str(d.get("origin") or "").strip().lower() == "importado"
+            and not str(d.get("currency") or "").strip()
+        ),
+        "freight_not_certified": not bool(d.get("freight_certified", 0)),
         "measured_lead_time_days": d.get("measured_lead_time_days"),
         "container_cbm_capacity": d.get("container_cbm_capacity"),
         "conditions_status": d.get("conditions_status") or "OK",
@@ -1907,9 +1913,16 @@ def list_suppliers():
             """
         ).fetchall()
         suppliers_out = [_serialize_supplier_row(r) for r in rows]
+        counts = {
+            "pending": sum(1 for s in suppliers_out if s["is_pending"]),
+            "imported_without_currency": sum(1 for s in suppliers_out if s["is_imported_without_currency"]),
+            "freight_not_certified": sum(1 for s in suppliers_out if s["freight_not_certified"]),
+            "total": len(suppliers_out),
+        }
         return {
             "suppliers": suppliers_out,
             "total": len(suppliers_out),
+            "counts": counts,
             "can_edit": can_edit,
             "credit_event_options": list(CREDIT_EVENT_LABEL_TO_TRIGGER.keys()),
         }

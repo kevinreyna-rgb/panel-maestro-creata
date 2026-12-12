@@ -1378,6 +1378,36 @@ def get_stores_view():
             visible_stores = all_stores
 
         selected_store = next((s for s in visible_stores if s["id"] == target_sid), visible_stores[0] if visible_stores else None)
+
+        # Capacidades de exhibición validadas (lectura fresca de `store_capacities`)
+        cap_by_store: Dict[int, List[Dict[str, Any]]] = {}
+        for cr in conn.execute(
+            """
+            SELECT store_id, category, capacity_pieces, validated_by, validated_at
+            FROM store_capacities
+            ORDER BY store_id, category
+            """
+        ).fetchall():
+            cap_by_store.setdefault(int(cr["store_id"]), []).append(
+                {
+                    "category": cr["category"],
+                    "capacity_pieces": int(cr["capacity_pieces"] or 0),
+                    "validated_by": cr["validated_by"],
+                    "validated_at": cr["validated_at"],
+                    "validated": bool(cr["validated_at"]),
+                }
+            )
+
+        def _with_caps(st: Dict[str, Any]) -> Dict[str, Any]:
+            caps = cap_by_store.get(int(st["id"]), [])
+            return {
+                **st,
+                "capacities": [dict(c) for c in caps],
+                "capacities_pending": sum(1 for c in caps if not c["validated"]),
+            }
+
+        visible_stores = [_with_caps(s) for s in visible_stores]
+        selected_store = _with_caps(selected_store) if selected_store else None
         if not selected_store:
             return {
                 "stores": [],
@@ -1406,6 +1436,7 @@ def get_stores_view():
             cap = int(info.get("capacity") or 0)
             used = int(info.get("occupied", info.get("on_floor", 0)) or 0)
             pct = round((used / cap * 100.0), 1) if cap > 0 else 0.0
+            cap_meta = next((c for c in cap_by_store.get(int(sid), []) if c["category"] == cat), {})
             occupation.append(
                 {
                     "category": cat,
@@ -1413,6 +1444,8 @@ def get_stores_view():
                     "on_floor": used,
                     "capacity": cap,
                     "pct": pct,
+                    "validated_by": cap_meta.get("validated_by"),
+                    "validated_at": cap_meta.get("validated_at"),
                     "semaphore": "rojo" if used > cap else ("ámbar" if pct >= 85 else "verde"),
                 }
             )

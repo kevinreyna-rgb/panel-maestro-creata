@@ -71,6 +71,12 @@
       const exchanges = Array.isArray(d.exchange_requests) ? d.exchange_requests : [];
       const cedisAvail = Array.isArray(d.cedis_available) ? d.cedis_available : [];
 
+      const capRows = this.capacityRows(selStore, occ);
+      const canValidateCap = Boolean(
+        selStore.id !== undefined && (window.App.isStoreManager() || window.App.isSystemOwner() || window.App.hasRole(['gerente_comercial', 'direccion']))
+      );
+      const capPending = capRows.filter((r) => !r.validated_by).length;
+
       window.App.setTopbarActions(
         !isStore && stores.length
           ? `<select id="store-selector" aria-label="Seleccionar tienda">
@@ -93,7 +99,11 @@
         <section class="card" style="margin-bottom:16px;">
           <div class="card-header">
             <h3 class="card-title">Ocupación del piso · ${window.UI.esc(selStore.name || '')}</h3>
-            ${selStore.floor_sale_pct !== undefined ? `<span class="pill">Venta surtida desde piso: ${window.UI.pct(selStore.floor_sale_pct, 1)}</span>` : ''}
+            <div class="row-gap">
+              ${selStore.floor_sale_pct !== undefined ? `<span class="pill">Venta surtida desde piso: ${window.UI.pct(selStore.floor_sale_pct, 1)}</span>` : ''}
+              ${capPending > 0 && canValidateCap ? window.UI.semBadge('ambar', String(capPending)) : ''}
+              ${canValidateCap ? '<button type="button" class="btn btn-xs" id="btn-validate-capacity">Validar capacidad de exhibición</button>' : ''}
+            </div>
           </div>
           ${
             occ.length
@@ -128,6 +138,9 @@
         <div id="st-body"></div>
       `;
 
+      const capBtn = c.querySelector('#btn-validate-capacity');
+      if (capBtn) capBtn.addEventListener('click', () => this.openCapacityModal(selStore));
+
       c.querySelectorAll('#st-tabs .tab-btn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           this.state.tab = btn.getAttribute('data-tab');
@@ -145,6 +158,87 @@
       else if (this.state.tab === 'sugeridos') this.renderSugeridos(body, sugOut, sugIn, topMissing, selStore);
       else if (this.state.tab === 'intercambios') this.renderIntercambios(body, exchanges, myFloor, cedisAvail, selStore, d.unattended_red_unexhibited_count);
       else if (this.state.tab === 'comparar') this.renderComparar(body);
+    },
+
+    capacityRows(selStore, occ) {
+      const own = selStore && Array.isArray(selStore.capacities) ? selStore.capacities : [];
+      const byCat = new Map();
+      (Array.isArray(occ) ? occ : []).forEach((o) => byCat.set(String(o.category), Object.assign({}, o)));
+      own.forEach((o) => byCat.set(String(o.category), Object.assign(byCat.get(String(o.category)) || {}, o)));
+      return Array.from(byCat.values()).map((o) => ({
+        category: o.category,
+        capacity_pieces: o.capacity_pieces !== undefined && o.capacity_pieces !== null ? o.capacity_pieces : o.capacity,
+        validated_by: o.validated_by || null,
+        validated_at: o.validated_at || null,
+      }));
+    },
+
+    openCapacityModal(selStore) {
+      const d = this.state.data || {};
+      const store = d.selected_store || selStore || {};
+      const rows = this.capacityRows(store, Array.isArray(d.occupation) ? d.occupation : []);
+      const esc = window.UI.esc;
+      const when = (v) => String(v || '').replace('T', ' ').slice(0, 16);
+      window.App.openModal({
+        title: `Validar capacidad de exhibición · ${store.name || ''}`,
+        wide: true,
+        bodyHtml: `
+          <div class="data-table-wrap"><table class="data-table">
+            <thead><tr><th>Categoría</th><th class="num">Capacidad (piezas)</th><th>Estado</th><th></th></tr></thead>
+            <tbody>
+              ${rows
+                .map(
+                  (r, i) => `<tr>
+                    <td><strong>${esc(r.category)}</strong></td>
+                    <td class="num"><input type="number" min="0" step="1" data-cap-input="${i}" value="${esc(r.capacity_pieces ?? '')}" style="max-width:110px;"></td>
+                    <td>${
+                      r.validated_by
+                        ? `${window.UI.semBadge('verde', 'Validada')} <span class="muted">${esc(r.validated_by)} · ${esc(when(r.validated_at))}</span>`
+                        : window.UI.semBadge('ambar', 'Sin validar')
+                    }</td>
+                    <td><button type="button" class="btn btn-xs btn-primary" data-cap-validate="${i}">Validar</button></td>
+                  </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table></div>
+        `,
+        footerHtml: '',
+        onBind: (dialog) => {
+          dialog.querySelectorAll('[data-cap-validate]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const i = Number(btn.getAttribute('data-cap-validate'));
+              const row = rows[i];
+              const raw = dialog.querySelector(`[data-cap-input="${i}"]`).value.trim();
+              const newCap = raw === '' ? null : Number(raw);
+              const changed = newCap !== null && Number(newCap) !== Number(row.capacity_pieces);
+              const payload = { store_id: store.id, category: row.category };
+              if (newCap !== null) payload.capacity_pieces = newCap;
+              if (changed) {
+                const auth = await window.App.promptProtectedAction({
+                  title: `Capacidad · ${row.category}`,
+                  summaryHtml: `${esc(row.category)}: <strong>${esc(row.capacity_pieces ?? '—')}</strong> → <strong>${esc(newCap)}</strong>`,
+                  confirmLabel: 'Validar',
+                });
+                if (!auth) {
+                  this.openCapacityModal(store);
+                  return;
+                }
+                payload.password = auth.password;
+                payload.reason = auth.reason;
+              }
+              try {
+                await window.API.validateStoreCapacity(payload);
+                window.App.toast('Capacidad validada.', 'success');
+                await this.loadStoreData();
+              } catch (err) {
+                window.App.toast(err.message, 'error');
+              }
+              this.openCapacityModal(store);
+            });
+          });
+        },
+      });
     },
 
     renderMiPiso(el, myFloor, cedisAvail, selStore, bodegaUnex) {

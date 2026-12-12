@@ -358,6 +358,7 @@ def trigger_recompute(conn: sqlite3.Connection) -> Dict[str, Any]:
 def register_blueprints(app: Flask) -> None:
     from .admin_api import admin_bp
     from .auth_api import auth_bp
+    from .capture_api import capture_bp
     from .panel_api import panel_bp
     from .workflows_api import workflows_bp
 
@@ -375,3 +376,4 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(panel_bp)
     app.register_blueprint(workflows_bp)
     app.register_blueprint(admin_bp)
+    app.register_blueprint(capture_bp)

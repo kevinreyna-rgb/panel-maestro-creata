@@ -2031,8 +2031,8 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             self.assertIn(var_name, css_txt)
         self.assertIn("clamp(", css_txt)
         self.assertEqual(re.findall(r"font-size\s*:\s*[^;]*px", css_txt, re.I), [])
-        self.assertIn("overflow-wrap: anywhere", css_txt)
-        self.assertIn("word-break: break-word", css_txt)
+        self.assertIn("overflow-wrap: break-word", css_txt)
+        self.assertIn("word-break: normal", css_txt)
         self.assertIn(".password-field", css_txt)
         self.assertIn(".password-toggle-btn", css_txt)
 
@@ -2784,6 +2784,462 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             self.assertEqual(excl_nocl, 4)
             self.assertEqual(raw_cnt - excl_adm - excl_nocl, 33659)
             self.assertAlmostEqual(loaded_sum, 391118682.01, delta=1.0)
+
+
+class TestCaptureFunctionsApi(unittest.TestCase):
+    """Etapa 5: importar PEDIDO DE STOCK, validar capacidad, set modular y conteos de proveedores (BD temporal)."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp(prefix="creata_capture_test_")
+        self.db_path = os.path.join(self.tmp_dir, "test_capture.db")
+        self.app = create_app(
+            db_path=self.db_path,
+            seed=True,
+            run_initial_pipeline=True,
+            sync_photos_async=False,
+            testing=True,
+        )
+        self.client = self.app.test_client()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _login(self, username: str) -> None:
+        self.client.post("/api/auth/logout")
+        resp = self.client.post("/api/auth/login", json={"username": username, "password": CREDS[username]})
+        self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+
+    def _db(self):
+        return get_connection(self.db_path)
+
+    def _insert_product(self, sku: str, status: str = "Sin definir") -> int:
+        from db import now_iso
+
+        conn = self._db()
+        try:
+            sup_id = conn.execute("SELECT id FROM suppliers ORDER BY id LIMIT 1").fetchone()[0]
+            cur = conn.execute(
+                """
+                INSERT INTO products (sku, name, category, model_name, supplier_id, status, created_at)
+                VALUES (?, ?, 'Salas', ?, ?, ?, ?)
+                """,
+                (sku, f"Producto {sku}", f"Modelo {sku}", sup_id, status, now_iso()),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _xlsx_bytes(rows: list[list]) -> bytes:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        for r in rows:
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def _post_import(self, content: bytes, filename: str, **fields):
+        data = {"file": (io.BytesIO(content), filename)}
+        data.update({k: v for k, v in fields.items() if v is not None})
+        return self.client.post("/api/config/import-stock-order", data=data, content_type="multipart/form-data")
+
+    # ------------------------------------------------------------------
+    def test_import_stock_order_dry_run_apply_rbac_and_protections(self) -> None:
+        from security import record_audit
+
+        pid_emc = self._insert_product("ZZ-EMC")
+        pid_t1 = self._insert_product("ZZ-T1")
+        pid_nosigla = self._insert_product("ZZ-XXX")
+        pid_edited = self._insert_product("ZZ-EDIT")
+        pid_done = self._insert_product("ZZ-DONE", status="Maestra")
+        conn = self._db()
+        try:
+            record_audit(
+                conn,
+                user={"id": None, "username": "maria.real", "role": "compras"},
+                entity_type="product",
+                entity_id=pid_edited,
+                product_id=pid_edited,
+                field_name="status",
+                old_value="Sin definir",
+                new_value="Sin definir",
+                reason="Edición real previa",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        content = self._xlsx_bytes(
+            [
+                ["PEDIDO DE STOCK"],
+                ["Clave", "Descripción", "Modelo"],
+                ["ZZ-EMC", "x", "EMC Alba"],
+                ["zz-t1", "x", "T1 BUC Alba"],
+                ["ZZ-XXX", "x", "Alba sin sigla"],
+                ["ZZ-EDIT", "x", "EMA Beta"],
+                ["ZZ-DONE", "x", "EMC Gamma"],
+                ["ZZ-NOPE", "x", "EMC Nada"],
+            ]
+        )
+
+        # 403 por rol (gerente comercial, almacén, gerente de tienda)
+        for blocked in ("comercial", "almacen", "tienda_pc"):
+            self._login(blocked)
+            r = self._post_import(content, "pedido.xlsx", dry_run="1")
+            self.assertEqual(r.status_code, 403, f"{blocked}: {r.get_data(as_text=True)}")
+
+        # dry_run: compras puede, no escribe
+        self._login("compras")
+        r = self._post_import(content, "pedido.xlsx", dry_run="1")
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        body = r.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["matched"], 5)
+        self.assertEqual(body["would_update"], 2)
+        self.assertEqual(body["unmatched_skus"], ["ZZ-NOPE"])
+        self.assertEqual(body["by_status"], {"Maestra": 1, "Complemento": 1})
+        self.assertEqual(body["unrecognized_count"], 1)
+        self.assertEqual(body["unrecognized"][0]["sku"], "ZZ-XXX")
+        self.assertEqual(body["skipped_user_edited"], 1)
+        self.assertEqual(body["skipped_not_sin_definir"], 1)
+        self.assertEqual({s["sku"] for s in body["sample"]}, {"ZZ-EMC", "ZZ-T1"})
+        conn = self._db()
+        try:
+            n_audit_before = conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+            st = {r["sku"]: r["status"] for r in conn.execute("SELECT sku, status FROM products WHERE sku LIKE 'ZZ-%'")}
+        finally:
+            conn.close()
+        self.assertEqual(st["ZZ-EMC"], "Sin definir")
+        self.assertEqual(st["ZZ-T1"], "Sin definir")
+
+        # apply sin contraseña correcta / sin motivo: no escribe
+        r = self._post_import(content, "pedido.xlsx", dry_run="0", password="incorrecta", reason="Carga inicial")
+        self.assertEqual(r.status_code, 401)
+        r = self._post_import(content, "pedido.xlsx", dry_run="0", password=CREDS["compras"], reason="")
+        self.assertEqual(r.status_code, 400)
+        conn = self._db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0], n_audit_before)
+        finally:
+            conn.close()
+
+        # apply real
+        r = self._post_import(content, "pedido.xlsx", dry_run="0", password=CREDS["compras"], reason="Carga inicial")
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        body = r.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["updated"], 2)
+        conn = self._db()
+        try:
+            rows = {r["sku"]: dict(r) for r in conn.execute("SELECT * FROM products WHERE sku LIKE 'ZZ-%'")}
+            self.assertEqual(rows["ZZ-EMC"]["status"], "Maestra")
+            self.assertEqual(rows["ZZ-EMC"]["allowed_formats_json"], '["Creata"]')
+            self.assertEqual(rows["ZZ-T1"]["status"], "Complemento")
+            self.assertEqual(rows["ZZ-T1"]["is_top_manual"], 1)
+            self.assertEqual(rows["ZZ-XXX"]["status"], "Sin definir")
+            self.assertEqual(rows["ZZ-EDIT"]["status"], "Sin definir")
+            self.assertEqual(rows["ZZ-DONE"]["status"], "Maestra")
+            audit = conn.execute(
+                "SELECT field_name, username, reason, batch_group_id FROM audit_log WHERE product_id = ? ORDER BY id",
+                (pid_emc,),
+            ).fetchall()
+            self.assertTrue(any(a["field_name"] == "status" and a["username"] == "compras" for a in audit))
+            self.assertTrue(all("Carga inicial" in a["reason"] and a["batch_group_id"] for a in audit))
+            in_cache = conn.execute("SELECT COUNT(*) FROM panel_cache WHERE product_id = ?", (pid_emc,)).fetchone()[0]
+            self.assertEqual(in_cache, 1)
+        finally:
+            conn.close()
+
+        # CSV con ; : ya no hay nada que cambiar
+        csv_bytes = "Clave;Modelo\nZZ-EMC;EMC Alba\nZZ-T1;T1 BUC Alba\n".encode("utf-8")
+        self._login("direccion")
+        r = self._post_import(csv_bytes, "pedido.csv", dry_run="1")
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertEqual(r.get_json()["would_update"], 0)
+        self.assertEqual(r.get_json()["matched"], 2)
+
+        # extensión inválida / sin columnas
+        r = self._post_import(b"abc", "pedido.txt", dry_run="1")
+        self.assertEqual(r.status_code, 400)
+        r = self._post_import(self._xlsx_bytes([["A", "B"], [1, 2]]), "pedido.xlsx", dry_run="1")
+        self.assertEqual(r.status_code, 400)
+        _ = (pid_t1, pid_nosigla, pid_done)
+
+    # ------------------------------------------------------------------
+    def test_store_capacity_validation_rbac_audit_and_migration(self) -> None:
+        conn = self._db()
+        try:
+            store_ids = {r["code"]: int(r["id"]) for r in conn.execute("SELECT id, code FROM stores")}
+            cap = conn.execute(
+                "SELECT category, capacity_pieces FROM store_capacities WHERE store_id = ? ORDER BY category LIMIT 1",
+                (store_ids["PC"],),
+            ).fetchone()
+            cap_col = conn.execute(
+                "SELECT category FROM store_capacities WHERE store_id = ? ORDER BY category LIMIT 1",
+                (store_ids["COL"],),
+            ).fetchone()
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(store_capacities)").fetchall()}
+        finally:
+            conn.close()
+        self.assertTrue({"validated_by", "validated_at"} <= cols)
+        category, old_cap = cap["category"], int(cap["capacity_pieces"])
+
+        # GET /api/stores incluye capacidades con validated_by / validated_at (sin validar al inicio)
+        self._login("direccion")
+        stores = self.client.get(f"/api/stores?store_id={store_ids['PC']}").get_json()
+        sel = next(s for s in stores["stores"] if s["id"] == store_ids["PC"])
+        item = next(c for c in sel["capacities"] if c["category"] == category)
+        self.assertIsNone(item["validated_by"])
+        self.assertIsNone(item["validated_at"])
+        self.assertGreaterEqual(sel["capacities_pending"], 1)
+
+        # gerente_tienda de OTRA tienda -> 403; roles sin permiso -> 403
+        self._login("tienda_col")
+        r = self.client.post(
+            "/api/stores/capacity/validate", json={"store_id": store_ids["PC"], "category": category}
+        )
+        self.assertEqual(r.status_code, 403, r.get_data(as_text=True))
+        for blocked in ("compras", "almacen"):
+            self._login(blocked)
+            r = self.client.post(
+                "/api/stores/capacity/validate", json={"store_id": store_ids["PC"], "category": category}
+            )
+            self.assertEqual(r.status_code, 403, f"{blocked}: {r.get_data(as_text=True)}")
+
+        # gerente_tienda en su tienda, sin cambiar el número: valida sin contraseña
+        self._login("tienda_pc")
+        r = self.client.post(
+            "/api/stores/capacity/validate", json={"store_id": store_ids["PC"], "category": category}
+        )
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertFalse(r.get_json()["changed"])
+        self.assertEqual(r.get_json()["validated_by"], "tienda_pc")
+        # cambiar el número sin contraseña/motivo -> rechazado
+        r = self.client.post(
+            "/api/stores/capacity/validate",
+            json={"store_id": store_ids["PC"], "category": category, "capacity_pieces": old_cap + 5},
+        )
+        self.assertEqual(r.status_code, 401)
+        r = self.client.post(
+            "/api/stores/capacity/validate",
+            json={
+                "store_id": store_ids["PC"],
+                "category": category,
+                "capacity_pieces": old_cap + 5,
+                "password": CREDS["tienda_pc"],
+                "reason": "",
+            },
+        )
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post(
+            "/api/stores/capacity/validate",
+            json={
+                "store_id": store_ids["PC"],
+                "category": category,
+                "capacity_pieces": old_cap + 5,
+                "password": CREDS["tienda_pc"],
+                "reason": "Medición en piso",
+            },
+        )
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertTrue(r.get_json()["changed"])
+        self.assertEqual(r.get_json()["capacity_pieces"], old_cap + 5)
+        conn = self._db()
+        try:
+            audit = conn.execute(
+                "SELECT field_name, old_value, new_value, reason, username FROM audit_log "
+                "WHERE entity_type = 'store_capacity' AND field_name = 'capacity_pieces'"
+            ).fetchall()
+            row = conn.execute(
+                "SELECT capacity_pieces, validated_by, validated_at FROM store_capacities WHERE store_id = ? AND category = ?",
+                (store_ids["PC"], category),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(len(audit), 1)
+        self.assertEqual((audit[0]["old_value"], audit[0]["new_value"]), (str(old_cap), str(old_cap + 5)))
+        self.assertIn("Medición en piso", audit[0]["reason"])
+        self.assertEqual(row["capacity_pieces"], old_cap + 5)
+        self.assertEqual(row["validated_by"], "tienda_pc")
+        self.assertTrue(row["validated_at"])
+
+        # gerente_tienda ve la capacidad validada en /api/stores (solo su tienda)
+        stores = self.client.get("/api/stores").get_json()
+        self.assertEqual([s["id"] for s in stores["stores"]], [store_ids["PC"]])
+        item = next(c for c in stores["stores"][0]["capacities"] if c["category"] == category)
+        self.assertEqual(item["validated_by"], "tienda_pc")
+        self.assertEqual(item["capacity_pieces"], old_cap + 5)
+
+        # gerente_comercial y direccion pueden en cualquier tienda
+        for uname in ("comercial", "direccion"):
+            self._login(uname)
+            r = self.client.post(
+                "/api/stores/capacity/validate", json={"store_id": store_ids["COL"], "category": cap_col["category"]}
+            )
+            self.assertEqual(r.status_code, 200, f"{uname}: {r.get_data(as_text=True)}")
+
+        # categoría inexistente -> 404
+        r = self.client.post("/api/stores/capacity/validate", json={"store_id": store_ids["COL"], "category": "No existe"})
+        self.assertEqual(r.status_code, 404)
+
+    def test_store_capacities_migration_is_idempotent_and_keeps_rows(self) -> None:
+        from db import _migrate_store_capacities_validation
+
+        old_db = os.path.join(self.tmp_dir, "old_caps.db")
+        raw = sqlite3.connect(old_db)
+        raw.execute(
+            "CREATE TABLE store_capacities (id INTEGER PRIMARY KEY AUTOINCREMENT, store_id INTEGER NOT NULL, "
+            "category TEXT NOT NULL, capacity_pieces INTEGER NOT NULL DEFAULT 0, updated_by TEXT, "
+            "updated_at TEXT NOT NULL, UNIQUE(store_id, category))"
+        )
+        raw.execute("INSERT INTO store_capacities (store_id, category, capacity_pieces, updated_at) VALUES (1, 'Salas', 12, 'x')")
+        raw.commit()
+        for _ in range(2):
+            _migrate_store_capacities_validation(raw)
+        cols = [r[1] for r in raw.execute("PRAGMA table_info(store_capacities)").fetchall()]
+        self.assertEqual(cols.count("validated_by"), 1)
+        self.assertEqual(cols.count("validated_at"), 1)
+        row = raw.execute("SELECT capacity_pieces, validated_by, validated_at FROM store_capacities").fetchone()
+        self.assertEqual(tuple(row), (12, None, None))
+        raw.close()
+
+    # ------------------------------------------------------------------
+    def test_modular_set_rbac_validation_audit_and_detail(self) -> None:
+        conn = self._db()
+        try:
+            pids = [int(r[0]) for r in conn.execute("SELECT id FROM products WHERE archived = 0 ORDER BY id LIMIT 2")]
+            conn.execute("UPDATE products SET is_modular = 0, set_number = NULL, set_role = NULL, set_qty_per_set = 1 WHERE id = ?", (pids[0],))
+            conn.commit()
+        finally:
+            conn.close()
+        pid, pid2 = pids
+        payload = {
+            "set_number": "SET-TEST-01",
+            "set_role": "Sofá 3 plazas",
+            "set_qty_per_set": 2,
+            "is_modular": True,
+            "password": CREDS["compras"],
+            "reason": "Alta de set",
+        }
+
+        for blocked in ("comercial", "almacen", "tienda_pc"):
+            self._login(blocked)
+            r = self.client.post(f"/api/products/{pid}/set", json=payload)
+            self.assertEqual(r.status_code, 403, f"{blocked}: {r.get_data(as_text=True)}")
+
+        self._login("compras")
+        bad = dict(payload, password="incorrecta")
+        self.assertEqual(self.client.post(f"/api/products/{pid}/set", json=bad).status_code, 401)
+        self.assertEqual(self.client.post(f"/api/products/{pid}/set", json=dict(payload, reason="")).status_code, 400)
+        for bad_qty in (0, -1, 1.5, "abc", True):
+            r = self.client.post(f"/api/products/{pid}/set", json=dict(payload, set_qty_per_set=bad_qty))
+            self.assertEqual(r.status_code, 400, f"qty={bad_qty!r}")
+        r = self.client.post(f"/api/products/{pid}/set", json=dict(payload, set_number="S" * 41))
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post(f"/api/products/{pid}/set", json=dict(payload, set_number="SET\nX"))
+        self.assertEqual(r.status_code, 400)
+
+        r = self.client.post(f"/api/products/{pid}/set", json=payload)
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        body = r.get_json()
+        self.assertEqual(
+            sorted(body["changed"]), ["is_modular", "set_number", "set_qty_per_set", "set_role"]
+        )
+        self.assertEqual(body["set_number"], "SET-TEST-01")
+        self.assertEqual(body["set_qty_per_set"], 2)
+        self.assertTrue(body["is_modular"])
+
+        conn = self._db()
+        try:
+            audit = {
+                a["field_name"]: dict(a)
+                for a in conn.execute(
+                    "SELECT field_name, old_value, new_value, reason, username FROM audit_log "
+                    "WHERE product_id = ? AND field_name IN ('set_number','set_role','set_qty_per_set','is_modular')",
+                    (pid,),
+                )
+            }
+            mem = conn.execute(
+                "SELECT role, qty_per_set FROM product_set_memberships WHERE set_number = 'SET-TEST-01' AND product_id = ?",
+                (pid,),
+            ).fetchone()
+            conn.execute("UPDATE products SET set_number = 'SET-TEST-01', set_role = 'Sillón' WHERE id = ?", (pid2,))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(set(audit), {"set_number", "set_role", "set_qty_per_set", "is_modular"})
+        self.assertEqual(audit["set_qty_per_set"]["new_value"], "2")
+        self.assertEqual(audit["set_number"]["username"], "compras")
+        self.assertEqual(audit["set_number"]["reason"], "Alta de set")
+        self.assertEqual((mem["role"], mem["qty_per_set"]), ("Sofá 3 plazas", 2))
+
+        # GET /api/products/<id> expone los campos y las piezas hermanas
+        self._login("direccion")
+        det = self.client.get(f"/api/products/{pid}").get_json()
+        prod = det["product"]
+        self.assertEqual(prod["set_number"], "SET-TEST-01")
+        self.assertEqual(prod["set_role"], "Sofá 3 plazas")
+        self.assertEqual(prod["set_qty_per_set"], 2)
+        self.assertTrue(prod["is_modular"])
+        self.assertEqual([s["id"] for s in det["set_siblings"]], [pid2])
+
+        # sin cambios: 200 y sin nuevos renglones de bitácora
+        self._login("compras")
+        r = self.client.post(f"/api/products/{pid}/set", json=payload)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["changed"], [])
+
+        # direccion también puede; gerente_tienda recibe la ficha sin costos
+        self._login("direccion")
+        r = self.client.post(
+            f"/api/products/{pid}/set",
+            json={"set_qty_per_set": 3, "password": CREDS["direccion"], "reason": "Ajuste"},
+        )
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        self.assertEqual(r.get_json()["set_qty_per_set"], 3)
+        self._login("tienda_pc")
+        r = self.client.get(f"/api/products/{pid}")
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("\"cost\"", r.get_data(as_text=True).replace("unit_cost", ""))
+
+    # ------------------------------------------------------------------
+    def test_suppliers_counts_and_boolean_flags(self) -> None:
+        conn = self._db()
+        try:
+            ids = [int(r[0]) for r in conn.execute("SELECT id FROM suppliers WHERE active = 1 ORDER BY id")]
+            self.assertGreaterEqual(len(ids), 3)
+            conn.execute("UPDATE suppliers SET conditions_status = 'OK', origin = 'nacional', currency = 'MXN', freight_certified = 1")
+            conn.execute("UPDATE suppliers SET conditions_status = 'Pendiente' WHERE id = ?", (ids[0],))
+            conn.execute("UPDATE suppliers SET origin = 'importado', currency = NULL WHERE id IN (?, ?)", (ids[1], ids[2]))
+            conn.execute("UPDATE suppliers SET freight_certified = 0 WHERE id = ?", (ids[2],))
+            conn.commit()
+            before = [tuple(r) for r in conn.execute("SELECT * FROM suppliers ORDER BY id").fetchall()]
+        finally:
+            conn.close()
+
+        self._login("compras")
+        body = self.client.get("/api/config/suppliers").get_json()
+        total = len(body["suppliers"])
+        self.assertEqual(
+            body["counts"],
+            {"pending": 1, "imported_without_currency": 2, "freight_not_certified": 1, "total": total},
+        )
+        by_id = {s["id"]: s for s in body["suppliers"]}
+        self.assertTrue(by_id[ids[0]]["is_pending"])
+        self.assertFalse(by_id[ids[1]]["is_pending"])
+        self.assertTrue(by_id[ids[1]]["is_imported_without_currency"])
+        self.assertFalse(by_id[ids[0]]["is_imported_without_currency"])
+        self.assertTrue(by_id[ids[2]]["freight_not_certified"])
+        self.assertFalse(by_id[ids[1]]["freight_not_certified"])
+
+        conn = self._db()
+        try:
+            after = [tuple(r) for r in conn.execute("SELECT * FROM suppliers ORDER BY id").fetchall()]
+        finally:
+            conn.close()
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

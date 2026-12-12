@@ -970,6 +970,38 @@ def get_product_detail(product_id: int):
 
     prod = _enrich_row_for_ui(raw_prod, sku_by_id, overlay_photos=True, slim_for_table=False)
 
+    # Set modular (lectura directa de `products`, siempre fresca tras edición)
+    set_row = conn.execute(
+        "SELECT set_number, set_role, set_qty_per_set, is_modular FROM products WHERE id = ?",
+        (product_id,),
+    ).fetchone()
+    set_siblings: List[Dict[str, Any]] = []
+    if set_row:
+        prod["set_number"] = set_row["set_number"]
+        prod["set_role"] = set_row["set_role"]
+        prod["set_qty_per_set"] = int(set_row["set_qty_per_set"] or 1)
+        prod["is_modular"] = bool(set_row["is_modular"])
+        if (set_row["set_number"] or "").strip():
+            sib_rows = conn.execute(
+                """
+                SELECT id, sku, name, set_role, set_qty_per_set
+                FROM products
+                WHERE set_number = ? AND id <> ? AND archived = 0
+                ORDER BY sku
+                """,
+                (set_row["set_number"], product_id),
+            ).fetchall()
+            set_siblings = [
+                {
+                    "id": s["id"],
+                    "sku": s["sku"],
+                    "name": s["name"],
+                    "set_role": s["set_role"],
+                    "set_qty_per_set": int(s["set_qty_per_set"] or 1),
+                }
+                for s in sib_rows
+            ]
+
     prev_row = conn.execute(
         "SELECT MAX(product_id) FROM panel_cache WHERE product_id < ?", (product_id,)
     ).fetchone()
@@ -1081,6 +1113,7 @@ def get_product_detail(product_id: int):
             "eligible_display_stores": prod.get("eligible_display_stores") or [],
             "historical_list_prices": prod.get("historical_list_prices"),
             "history": history,
+            "set_siblings": set_siblings,
             "comments": comments,
             "prev_id": prev_id,
             "next_id": next_id,

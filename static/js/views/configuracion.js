@@ -1402,9 +1402,24 @@
       const canExtract = window.App.isSystemOwner();
 
       const dp = conns.drive_photos || ps.drive_photos || {};
+      const mcp = conns.mcp_repositorio || {};
+      const mcpLast = mcp.last_extract || {};
+      const mcpSkus = Number(mcp.total_skus || mcpLast.catalog_skus || 0);
+      const mcpMatched = Number(mcpLast.matched_active_skus || 0);
+      const mcpDims = Number(mcpLast.enriched_dimensions || mcp.skus_with_dimensions || 0);
+      const mcpFinish = Number(mcp.skus_with_finish_photos || 0);
+      const mcpStatus = mcp.status === 'error'
+        ? 'error'
+        : (mcpSkus > 0 || mcpMatched > 0 || mcpLast.connected ? 'conectado' : (mcp.status || 'listo'));
+      const mcpDetailParts = [mcp.repo || 'ikerreyna3942-debug/MCP-REPOCITORIO'];
+      if (mcpSkus > 0) mcpDetailParts.push(`${window.UI.num(mcpSkus, 0)} claves`);
+      if (mcpMatched > 0) mcpDetailParts.push(`${window.UI.num(mcpMatched, 0)} empatadas`);
+      if (mcpDims > 0) mcpDetailParts.push(`${window.UI.num(mcpDims, 0)} con medidas cm`);
+      if (mcpFinish > 0) mcpDetailParts.push(`${window.UI.num(mcpFinish, 0)} fotos tela`);
+
       const connRows = [
         {
-          name: dp.name || 'Google Drive Cotizacipón (fuente principal de fotos)',
+          name: 'Fotos (Google Drive Cotizacipón)',
           status: dp.status || (ps.drive_configured ? 'conectado' : 'pendiente'),
           detail: `Carpeta ${dp.folder_id || ps.drive_folder_id || '1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg'} · ${window.UI.num(dp.indexed_files ?? ps.drive_indexed_files ?? 0, 0)} archivos · ${window.UI.num(dp.indexed_skus ?? ps.drive_indexed_skus ?? 0, 0)} claves`,
         },
@@ -1423,9 +1438,9 @@
             : '—',
         },
         {
-          name: (conns.cotizacion_photos && conns.cotizacion_photos.name) || 'Carpeta local Cotizacipón (respaldo RAM)',
-          status: (conns.cotizacion_photos && conns.cotizacion_photos.status) || 'listo',
-          detail: `${window.UI.num((conns.cotizacion_photos && conns.cotizacion_photos.indexed_files) || ps.local_indexed_files || 0, 0)} archivos en RAM`,
+          name: 'App de cotización (MCP-REPOCITORIO)',
+          status: mcpStatus,
+          detail: mcpDetailParts.join(' · '),
         },
         {
           name: 'Odoo 19',

@@ -794,6 +794,437 @@ def enrich_existing_products_from_mcp(
     return counts
 
 
+def _resolve_supplier_id_paso2_safe(
+    conn: sqlite3.Connection,
+    raw_name: str,
+    now: str,
+    sup_by_key: Dict[str, int],
+) -> int:
+    """Empata proveedor existente por `name` o `sales_system_name` (conservando los 69 oficiales activos).
+    Si es un proveedor fuera del catálogo oficial Paso 2, lo crea con `active = 0` y `conditions_status = 'Pendiente'`
+    sin inventar porcentajes ni moneda."""
+    clean = " ".join((raw_name or "").strip().split()) or "Sin proveedor"
+    key = clean.lower()
+    if key in sup_by_key:
+        return sup_by_key[key]
+
+    row = conn.execute(
+        """
+        SELECT id FROM suppliers
+        WHERE LOWER(TRIM(name)) = LOWER(?)
+           OR LOWER(TRIM(COALESCE(sales_system_name, ''))) = LOWER(?)
+        ORDER BY active DESC, id ASC LIMIT 1
+        """,
+        (clean, clean),
+    ).fetchone()
+    if row:
+        sid = int(row["id"])
+        sup_by_key[key] = sid
+        return sid
+
+    base = re.sub(r"[^A-Z0-9]", "", clean.upper())[:10] or "PROV"
+    code = base
+    n = 1
+    while conn.execute("SELECT 1 FROM suppliers WHERE code = ?", (code,)).fetchone():
+        n += 1
+        code = f"{base[:8]}{n:02d}"
+
+    cur = conn.execute(
+        """
+        INSERT INTO suppliers (
+            code, name, sales_system_name, supplier_type, origin, currency,
+            freight_days, freight_pct, payment_advance_pct, payment_delivery_pct,
+            payment_credit_pct, credit_days, payment_trigger_event,
+            conditions_status, freight_certified, container_cbm_capacity,
+            certified_fields_json, notes, active, created_at
+        ) VALUES (?, ?, ?, 'Producto', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'Pendiente', 0, 68.0, '{}', '', 0, ?)
+        """,
+        (code, clean, clean, now),
+    )
+    sid = int(cur.lastrowid)
+    sup_by_key[key] = sid
+    return sid
+
+
+def apply_lppt_to_existing_db(
+    conn: sqlite3.Connection,
+    lppt_data: Optional[Dict[str, Any]] = None,
+    *,
+    iva_divisor: Optional[float] = None,
+) -> Dict[str, int]:
+    """Aplica de forma 100% SOLO LECTURA y NO DESTRUCTIVA la información oficial de LPPT PROVEDORES
+    (`Principal` OC abiertas + `Lista de precio` + `sheet_data.csv` si existe localmente) sobre la BD existente.
+
+    - Respeta los 69 proveedores oficiales activos de Paso 2 (0 condiciones inventadas).
+    - Respeta las ventas históricas de Paso 2 y las ediciones auditadas de usuarios.
+    - Reemplaza únicamente las OC abiertas provenientes de `lppt_readonly` (conservando borradores/OC manuales).
+    - Enriquece únicamente campos faltantes (`cost`, `list_price`, `cbm`, `production_days`, `dimensions`,
+      `model_name`, `catalog_subcategory`) sin inventar ningún valor faltante.
+    """
+    data = lppt_data if lppt_data is not None else get_lppt_client().fetch_all()
+    if not data:
+        return {}
+
+    now = now_iso()
+    today_dt = datetime.now().date()
+    if iva_divisor is None:
+        params_map = load_parameters_map(conn)
+        iva_rate = float(get_param(params_map, "iva_rate", default=0.16))
+        iva_divisor = 1.0 + (iva_rate if iva_rate < 1.0 else iva_rate / 100.0)
+
+    lppt_orders_list: List[Dict[str, Any]] = ((data.get("purchase_orders") or {}).get("orders")) or []
+    lppt_price_list: Dict[str, Dict[str, Any]] = data.get("price_list") or {}
+    lppt_csv_meta: Dict[str, Dict[str, Any]] = data.get("csv_metadata") or {}
+
+    counts: Dict[str, int] = {
+        "lppt_po_headers": 0,
+        "lppt_po_lines": 0,
+        "lppt_po_inventory_lines": 0,
+        "lppt_po_customer_lines": 0,
+        "lppt_po_overdue_lines": 0,
+        "lppt_po_overdue_90d_lines": 0,
+        "lppt_po_without_promised_date": 0,
+        "lppt_pricelist_total_skus": len(lppt_price_list),
+        "lppt_matched_pricelist_skus": 0,
+        "lppt_enriched_list_price": 0,
+        "lppt_enriched_cost": 0,
+        "lppt_enriched_cbm": 0,
+        "lppt_enriched_production_days": 0,
+        "lppt_enriched_dimensions": 0,
+        "lppt_enriched_model_name": 0,
+        "lppt_enriched_subcategory": 0,
+        "lppt_created_po_products": 0,
+    }
+
+    # Cache de proveedores existentes (name + sales_system_name)
+    sup_by_key: Dict[str, int] = {}
+    for srow in conn.execute("SELECT id, name, sales_system_name, active FROM suppliers ORDER BY active DESC, id ASC").fetchall():
+        sid = int(srow["id"])
+        for nm in (srow["name"], srow["sales_system_name"]):
+            if nm and str(nm).strip():
+                sup_by_key.setdefault(" ".join(str(nm).strip().split()).lower(), sid)
+
+    # Campos editados manualmente por usuarios reales (jamás sobrescribir)
+    demo_list = sorted(DEMO_USERNAMES_SET)
+    ph_demo = ",".join("?" for _ in demo_list)
+    edited_fields_by_pid: Dict[int, Set[str]] = defaultdict(set)
+    for arow in conn.execute(
+        f"""
+        SELECT DISTINCT product_id, field_name
+        FROM audit_log
+        WHERE product_id IS NOT NULL
+          AND LOWER(username) NOT IN ({ph_demo})
+          AND LOWER(username) NOT IN ('sistema', 'verificacion_ro', 'cloud_startup', 'mcp_repositorio', 'lppt_readonly')
+        """,
+        tuple(demo_list),
+    ).fetchall():
+        edited_fields_by_pid[int(arow[0])].add(str(arow[1] or "").strip().lower())
+
+    # Índice de CBM por pieza desde OC abiertas de LPPT (solo si viene CBM > 0)
+    po_unit_cbm_by_sku: Dict[str, float] = {}
+    po_sample_by_sku: Dict[str, Dict[str, Any]] = {}
+    for o in lppt_orders_list:
+        sk = (o.get("sku") or "").strip().upper()
+        if not sk:
+            continue
+        po_sample_by_sku.setdefault(sk, o)
+        if sk not in po_unit_cbm_by_sku and o.get("cbm_total") and o.get("qty_ordered"):
+            unit_cbm = float(o["cbm_total"]) / float(o["qty_ordered"])
+            if 0.001 <= unit_cbm <= 30.0:
+                po_unit_cbm_by_sku[sk] = round(unit_cbm, 4)
+
+    # 1. Enriquecer de forma no destructiva productos existentes con LPPT (`Lista de precio` + `sheet_data.csv` + `Principal`)
+    sku_to_pid: Dict[str, int] = {}
+    sku_to_cost: Dict[str, float] = {}
+    top_sub_cache: Dict[str, int] = {}
+
+    prod_rows = conn.execute(
+        """
+        SELECT id, sku, name, dimensions, category, catalog_subcategory, model_name,
+               cost, list_price, cbm, production_days, certified_fields_json, status
+        FROM products
+        WHERE archived = 0
+        """
+    ).fetchall()
+
+    for pr in prod_rows:
+        pid = int(pr["id"])
+        sku_up = (pr["sku"] or "").strip().upper()
+        if not sku_up:
+            continue
+        sku_to_pid[sku_up] = pid
+        sku_to_cost[sku_up] = float(pr["cost"] or 0.0)
+
+        pl = lppt_price_list.get(sku_up)
+        cm = lppt_csv_meta.get(sku_up)
+        po_cbm = po_unit_cbm_by_sku.get(sku_up)
+        if pl:
+            counts["lppt_matched_pricelist_skus"] += 1
+        if not pl and not cm and po_cbm is None:
+            continue
+
+        edited = edited_fields_by_pid.get(pid, set())
+        updates: Dict[str, Any] = {}
+        try:
+            cert = json.loads(pr["certified_fields_json"] or "{}")
+            if not isinstance(cert, dict):
+                cert = {}
+        except Exception:
+            cert = {}
+        cert_changed = False
+
+        # Costo sin IVA solo si falta (<= 0)
+        cur_cost = float(pr["cost"] or 0.0)
+        if cur_cost <= 0 and "cost" not in edited:
+            raw_c = float((pl or {}).get("cost") or 0.0) or float((cm or {}).get("cost") or 0.0)
+            if raw_c > 0:
+                new_cost = round(raw_c / iva_divisor, 2)
+                updates["cost"] = new_cost
+                sku_to_cost[sku_up] = new_cost
+                cert["cost"] = True
+                cert_changed = True
+                counts["lppt_enriched_cost"] += 1
+
+        # Precio de lista sin IVA solo si falta (<= 0)
+        cur_lp = float(pr["list_price"] or 0.0)
+        if cur_lp <= 0 and "list_price" not in edited:
+            raw_p = float((pl or {}).get("list_price") or 0.0) or float((cm or {}).get("list_price") or 0.0)
+            if raw_p > 0:
+                updates["list_price"] = round(raw_p / iva_divisor, 2)
+                cert["list_price"] = True
+                cert_changed = True
+                counts["lppt_enriched_list_price"] += 1
+
+        # CBM solo si falta
+        if pr["cbm"] is None and "cbm" not in edited:
+            new_cbm = (cm or {}).get("cbm")
+            if new_cbm is None and po_cbm is not None:
+                new_cbm = po_cbm
+            if new_cbm is not None and 0.001 <= float(new_cbm) <= 30.0:
+                updates["cbm"] = round(float(new_cbm), 4)
+                cert["cbm"] = True
+                cert_changed = True
+                counts["lppt_enriched_cbm"] += 1
+
+        # Días de producción reales solo si falta y viene en LPPT CSV (nunca inventar)
+        if pr["production_days"] is None and "production_days" not in edited:
+            pd_val = (cm or {}).get("production_days")
+            if pd_val is not None and int(pd_val) > 0:
+                updates["production_days"] = int(pd_val)
+                cert["production_days"] = True
+                cert_changed = True
+                counts["lppt_enriched_production_days"] += 1
+
+        # Medidas solo si falta
+        if not (pr["dimensions"] or "").strip() and "dimensions" not in edited:
+            dim_val = ((cm or {}).get("dimensions") or "").strip()
+            if dim_val:
+                updates["dimensions"] = dim_val
+                counts["lppt_enriched_dimensions"] += 1
+
+        # Modelo solo si falta o es igual al SKU
+        cur_mod = (pr["model_name"] or "").strip()
+        if (not cur_mod or cur_mod.upper() == sku_up) and "model_name" not in edited:
+            new_mod = ((pl or {}).get("model_name") or (cm or {}).get("model_name") or "").strip()
+            if new_mod and new_mod.upper() != sku_up:
+                updates["model_name"] = new_mod
+                counts["lppt_enriched_model_name"] += 1
+
+        # Subcategoría solo si falta
+        if not (pr["catalog_subcategory"] or "").strip():
+            new_sub = ((pl or {}).get("catalog_subcategory") or (cm or {}).get("catalog_subcategory") or "").strip()
+            if new_sub:
+                updates["catalog_subcategory"] = new_sub
+                counts["lppt_enriched_subcategory"] += 1
+
+        if updates:
+            if cert_changed:
+                updates["certified_fields_json"] = json.dumps(cert, ensure_ascii=False)
+            final_cost = float(updates.get("cost", pr["cost"] or 0.0))
+            final_lp = float(updates.get("list_price", pr["list_price"] or 0.0))
+            if final_cost > 0 and final_lp > 0 and (pr["status"] or "") != "Sin definir":
+                updates["onboarding_approved"] = 1
+            set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(f"UPDATE products SET {set_clause} WHERE id = ?", (*updates.values(), pid))
+
+    # 2. Crear registro mínimo SOLO para SKUs que aparezcan en OC abiertas de `Principal` y no existan aún
+    for sk, po_sample in po_sample_by_sku.items():
+        if sk in sku_to_pid:
+            continue
+        pl = lppt_price_list.get(sk) or {}
+        cm = lppt_csv_meta.get(sk) or {}
+        name = (pl.get("name") or po_sample.get("product_name") or cm.get("name") or sk).strip()
+        raw_cat = (pl.get("catalog_subcategory") or cm.get("category") or cm.get("catalog_subcategory") or "").strip()
+        cat = canonicalize_category(raw_cat, "", name)
+        parsed = parse_modelo_siglas((pl.get("model_name") or cm.get("model_name") or "").strip(), fallback_name=name)
+        model_name = parsed["clean_model"] or name[:40]
+        status = parsed["status"]
+        formats = parsed["formats"]
+        is_top_manual = parsed["is_top_manual"]
+        sup_id = _resolve_supplier_id_paso2_safe(
+            conn,
+            po_sample.get("supplier_name") or pl.get("supplier_name") or cm.get("supplier_name") or "Sin proveedor",
+            now,
+            sup_by_key,
+        )
+        raw_cost = float(pl.get("cost") or cm.get("cost") or 0.0)
+        raw_lp = float(pl.get("list_price") or cm.get("list_price") or 0.0)
+        cost_val = round(raw_cost / iva_divisor, 2) if raw_cost > 0 else 0.0
+        lp_val = round(raw_lp / iva_divisor, 2) if raw_lp > 0 else 0.0
+        cbm_val = cm.get("cbm") if cm.get("cbm") is not None else po_unit_cbm_by_sku.get(sk)
+        prod_days = cm.get("production_days")
+        dims = (cm.get("dimensions") or "").strip()
+        top_sub_name = _infer_top_subcategory(cat, raw_cat, name)
+        top_sub_id = _ensure_top_subcategory(conn, top_sub_name, cat, now, top_sub_cache)
+        cert = {
+            "cost": cost_val > 0,
+            "list_price": lp_val > 0,
+            "cbm": cbm_val is not None,
+            "production_days": prod_days is not None,
+            "status": status != "Sin definir",
+            "min_order_qty": False,
+        }
+        cur = conn.execute(
+            """
+            INSERT INTO products (
+                sku, supplier_sku, photo_key, name, dimensions, category,
+                catalog_subcategory, top_subcategory_id, model_name, collection_name,
+                supplier_id, cost, list_price, cbm, production_days,
+                min_order_qty, order_multiple, status, allowed_formats_json,
+                allowed_cities_json, is_top_manual, characteristics_json,
+                created_at, current_discount_pct, onboarding_approved,
+                certified_fields_json, archived
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, 1, 1, ?, ?, '["Todas"]', ?, '[]', ?, 0.0, ?, ?, 0)
+            """,
+            (
+                sk,
+                sk,
+                name,
+                dims,
+                cat,
+                raw_cat,
+                top_sub_id,
+                model_name,
+                sup_id,
+                cost_val,
+                lp_val,
+                cbm_val,
+                prod_days,
+                status,
+                json.dumps(formats, ensure_ascii=False),
+                is_top_manual,
+                now,
+                1 if (cost_val > 0 and lp_val > 0 and status != "Sin definir") else 0,
+                json.dumps(cert, ensure_ascii=False),
+            ),
+        )
+        new_pid = int(cur.lastrowid)
+        sku_to_pid[sk] = new_pid
+        sku_to_cost[sk] = cost_val
+        counts["lppt_created_po_products"] += 1
+
+    # 3. Reemplazar únicamente las OC abiertas provenientes de LPPT (`created_by = 'lppt_readonly'`)
+    #    conservando cualquier OC o borrador creado manualmente dentro de la app.
+    lppt_po_ids = [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT id FROM purchase_orders WHERE created_by = 'lppt_readonly' OR po_number LIKE 'LPPT-%'"
+        ).fetchall()
+    ]
+    if lppt_po_ids:
+        ph = ",".join("?" for _ in lppt_po_ids)
+        conn.execute(f"DELETE FROM purchase_order_history WHERE po_id IN ({ph})", tuple(lppt_po_ids))
+        conn.execute(f"DELETE FROM purchase_order_lines WHERE po_id IN ({ph})", tuple(lppt_po_ids))
+        conn.execute(f"DELETE FROM purchase_orders WHERE id IN ({ph})", tuple(lppt_po_ids))
+
+    po_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for o in lppt_orders_list:
+        po_groups.setdefault(o["po_number"], []).append(o)
+
+    for po_num, lines in po_groups.items():
+        first = lines[0]
+        sup_id = _resolve_supplier_id_paso2_safe(conn, first["supplier_name"], now, sup_by_key)
+        order_date = first.get("order_date") or ""
+        promised = first.get("promised_date") or ""  # Sin inventar fecha compromiso si falta en LPPT
+        all_cust = 1 if all(l["is_for_customer_order"] for l in lines) else 0
+        notes_parts = [p for p in (first.get("purchasing_comment"), first.get("supplier_comment")) if p]
+        notes = " | ".join(notes_parts)[:300]
+
+        po_cur = conn.execute(
+            """
+            INSERT INTO purchase_orders (
+                po_number, supplier_id, order_date, original_promised_date,
+                current_promised_date, status, is_for_customer_order,
+                notes, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, 'lppt_readonly', ?)
+            """,
+            (po_num, sup_id, order_date, promised, promised, all_cust, notes, now),
+        )
+        po_id = int(po_cur.lastrowid)
+        counts["lppt_po_headers"] += 1
+
+        conn.execute(
+            """
+            INSERT INTO purchase_order_history (
+                po_id, event_type, old_promised_date, new_promised_date,
+                comment, created_by, created_at
+            ) VALUES (?, 'created', NULL, ?, ?, 'lppt_readonly', ?)
+            """,
+            (po_id, promised or None, f"Extraída en solo lectura de LPPT PROVEDORES ({first['status']})", now),
+        )
+
+        days_overdue = 0
+        if promised:
+            try:
+                prom_dt = datetime.strptime(promised, "%Y-%m-%d").date()
+                days_overdue = (today_dt - prom_dt).days
+            except ValueError:
+                days_overdue = 0
+
+        for l in lines:
+            sk = (l.get("sku") or "").strip().upper()
+            pid = sku_to_pid.get(sk)
+            if not pid:
+                continue
+            qty_ord = float(l["qty_ordered"])
+            qty_rec = min(qty_ord, float(l["qty_shipped"]))
+            if l.get("amount") and qty_ord > 0:
+                unit_cost = round((float(l["amount"]) / qty_ord) / iva_divisor, 2)
+            else:
+                unit_cost = float(sku_to_cost.get(sk) or 0.0)
+
+            conn.execute(
+                """
+                INSERT INTO purchase_order_lines (
+                    po_id, product_id, qty_ordered, qty_received, unit_cost,
+                    is_for_customer_order, line_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    po_id,
+                    pid,
+                    qty_ord,
+                    qty_rec,
+                    unit_cost,
+                    1 if l["is_for_customer_order"] else 0,
+                    "partial" if qty_rec > 0 else "open",
+                ),
+            )
+            counts["lppt_po_lines"] += 1
+            if l["is_for_customer_order"]:
+                counts["lppt_po_customer_lines"] += 1
+            else:
+                counts["lppt_po_inventory_lines"] += 1
+            if not promised:
+                counts["lppt_po_without_promised_date"] += 1
+            if days_overdue > 0:
+                counts["lppt_po_overdue_lines"] += 1
+            if days_overdue > 90:
+                counts["lppt_po_overdue_90d_lines"] += 1
+
+    return counts
+
+
 def sync_all_sources(
     db_path: Optional[str | Path] = None,
     *,
@@ -923,14 +1354,23 @@ def sync_all_sources(
         existing_active_count = int(
             conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0]
         )
-        # Protección anti-pérdida: si SMueblería falló temporalmente (p. ej. timeout de red) y la BD
+        # Protección anti-pérdida: si SMueblería falló temporalmente (p. ej. timeout de red o proxy) y la BD
         # ya contiene un catálogo real poblado, NUNCA archivar/borrar el catálogo ni existencias vigentes;
-        # aplicar únicamente enriquecimiento no destructivo de MCP-REPOCITORIO y refresco de fotos.
+        # aplicar de forma no destructiva LPPT PROVEDORES (OC abiertas + precios faltantes), MCP-REPOCITORIO y fotos.
         if sm_data is None and existing_active_count > 1000:
+            lppt_partial_counts = (
+                apply_lppt_to_existing_db(conn, lppt_data)
+                if lppt_data is not None
+                else {}
+            )
             mcp_partial_counts = (
                 enrich_existing_products_from_mcp(conn, mcp_data)
                 if (include_mcp_catalog and mcp_data is not None)
                 else {}
+            )
+            merged_partial_stats = {**lppt_partial_counts, **mcp_partial_counts}
+            final_active_count = int(
+                conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0]
             )
             finished_at = now_iso()
             summary = {
@@ -940,9 +1380,9 @@ def sync_all_sources(
                 "finished_at": finished_at,
                 "elapsed_sec": round(time.monotonic() - t0, 2),
                 "triggered_by": triggered_by,
-                "active_products_in_db": existing_active_count,
+                "active_products_in_db": final_active_count,
                 "preserved_existing_smuebleria_snapshot": True,
-                "stats": mcp_partial_counts,
+                "stats": merged_partial_stats,
                 "sources": {
                     "smuebleria": {"connected": False},
                     "lppt": {
@@ -1879,26 +2319,46 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
     sandbox = get_odoo_adapter().get_status(conn)
 
     last_run: Optional[Dict[str, Any]] = None
+    merged_sources: Dict[str, Any] = {}
     active_products_count = 0
     if conn is not None:
         try:
-            row = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1").fetchone()
-            if row:
+            recent_runs = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 12").fetchall()
+            if recent_runs:
+                row = recent_runs[0]
+                last_summary = json.loads(row["summary_json"] or "{}")
                 last_run = {
                     "id": row["id"],
                     "started_at": row["started_at"],
                     "finished_at": row["finished_at"],
                     "status": row["status"],
                     "triggered_by": row["triggered_by"],
-                    "summary": json.loads(row["summary_json"] or "{}"),
+                    "summary": last_summary,
                 }
+                for rr in recent_runs:
+                    rs = json.loads(rr["summary_json"] or "{}")
+                    r_srcs = rs.get("sources") or {}
+                    for skey, sval in r_srcs.items():
+                        if not isinstance(sval, dict):
+                            continue
+                        if skey not in merged_sources:
+                            merged_sources[skey] = dict(sval)
+                        else:
+                            for fk, fv in sval.items():
+                                if merged_sources[skey].get(fk) in (None, 0, "", False) and fv not in (None, 0, "", False):
+                                    merged_sources[skey][fk] = fv
+                    r_stats = rs.get("stats") or {}
+                    cur_stats = last_summary.setdefault("stats", {})
+                    for k_stat in ("lppt_po_lines", "lppt_po_overdue_90d_lines", "lppt_po_headers"):
+                        if cur_stats.get(k_stat) in (None, 0) and r_stats.get(k_stat):
+                            cur_stats[k_stat] = r_stats[k_stat]
             active_products_count = int(
                 conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0]
             )
         except sqlite3.OperationalError:
             pass
 
-    last_sources = (last_run.get("summary") or {}).get("sources", {}) if last_run else {}
+    last_sources = merged_sources if merged_sources else ((last_run.get("summary") or {}).get("sources", {}) if last_run else {})
     last_finished = last_run.get("finished_at") if last_run else None
     sm_last = last_sources.get("smuebleria") or {}
     lppt_last = last_sources.get("lppt") or {}

@@ -136,6 +136,53 @@ def _step_sources(db_path: Path) -> Dict[str, Any]:
     }
 
 
+def _step_lppt_only(db_path: Path) -> Dict[str, Any]:
+    from connectors.live_sync import apply_lppt_to_existing_db
+    from connectors.lppt_readonly import get_lppt_client
+
+    t0 = time.monotonic()
+    started = now_iso()
+    _ensure_structural_bootstrap(db_path)
+
+    lppt_data = get_lppt_client().fetch_all()
+    conn = get_connection(db_path, reuse=False)
+    try:
+        lppt_counts = apply_lppt_to_existing_db(conn, lppt_data)
+        active_prods = int(conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0])
+        finished = now_iso()
+        run_summary = {
+            "status": "ok",
+            "mode": "solo_lectura_lppt",
+            "triggered_by": "sync_cli_lppt",
+            "preserved_existing_smuebleria_snapshot": True,
+            "active_products_in_db": active_prods,
+            "stats": lppt_counts,
+            "sources": {
+                "lppt": {
+                    "connected": True,
+                    "principal_rows": ((lppt_data or {}).get("purchase_orders") or {}).get("rows_count", 0),
+                    "price_list_skus": (lppt_data or {}).get("price_list_count", 0),
+                    "csv_metadata_skus": (lppt_data or {}).get("csv_metadata_count", 0),
+                    "elapsed_sec": (lppt_data or {}).get("elapsed_sec", 0),
+                },
+            },
+        }
+        conn.execute(
+            "INSERT INTO sync_runs (started_at, finished_at, status, triggered_by, summary_json) VALUES (?, ?, 'ok', 'sync_cli_lppt', ?)",
+            (started, finished, json.dumps(run_summary, ensure_ascii=False)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "status": "ok",
+        "active_products_in_db": active_prods,
+        "lppt_stats": lppt_counts,
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+    }
+
+
 def _step_mcp_only(db_path: Path) -> Dict[str, Any]:
     from connectors.live_sync import enrich_existing_products_from_mcp
     from connectors.mcp_repositorio_readonly import get_mcp_repositorio_client
@@ -304,6 +351,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enriquece campos faltantes desde MCP-REPOCITORIO y fotos Drive sin llamar a SMueblería.",
     )
     parser.add_argument(
+        "--lppt-only",
+        action="store_true",
+        help="Extrae en solo lectura OC abiertas y lista de precios de LPPT PROVEDORES sin llamar a SMueblería.",
+    )
+    parser.add_argument(
         "--paso2",
         action="store_true",
         help="Carga 100%% solo lectura de Paso 2 (69 proveedores reales + historia de ventas con descuento).",
@@ -353,12 +405,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     run_users = bool(args.users or args.all)
     run_sources = bool(args.sources or args.all)
+    run_lppt_only = bool(args.lppt_only and not run_sources)
     run_mcp_only = bool(args.mcp_only and not run_sources)
     run_paso2 = bool(args.paso2 or args.paso2_sales_file or args.paso2_suppliers_file)
     run_photos = bool(args.photos)
     run_recompute = bool(args.recompute or args.all)
 
-    if not any((run_users, run_sources, run_mcp_only, run_paso2, run_photos, run_recompute)):
+    if not any((run_users, run_sources, run_lppt_only, run_mcp_only, run_paso2, run_photos, run_recompute)):
         parser.print_help()
         return 2
 
@@ -437,6 +490,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 _log(f"  AVISO: {warn}")
             has_fatal_error = True
             _log(f"  ERROR en --sources: {err_msg}")
+
+    if run_lppt_only:
+        _log("[sync_cli] 2/4 Extrayendo OC abiertas y precios de LPPT PROVEDORES (solo lectura, sin SMueblería)...")
+        try:
+            l_res = _step_lppt_only(db_path)
+            report["steps"]["lppt_only"] = l_res
+            ls_st = l_res.get("lppt_stats") or {}
+            _log(
+                f"  OK: {ls_st.get('lppt_po_headers', 0)} OC / {ls_st.get('lppt_po_lines', 0)} líneas "
+                f"(inventario={ls_st.get('lppt_po_inventory_lines', 0)}, cliente={ls_st.get('lppt_po_customer_lines', 0)}, "
+                f"vencidas>90d={ls_st.get('lppt_po_overdue_90d_lines', 0)}), "
+                f"lista precios empatada={ls_st.get('lppt_matched_pricelist_skus', 0)} "
+                f"(+precio={ls_st.get('lppt_enriched_list_price', 0)}, +costo={ls_st.get('lppt_enriched_cost', 0)}, "
+                f"+cbm={ls_st.get('lppt_enriched_cbm', 0)}, +días prod={ls_st.get('lppt_enriched_production_days', 0)}, "
+                f"+medidas={ls_st.get('lppt_enriched_dimensions', 0)}) ({l_res['elapsed_sec']}s)"
+            )
+        except Exception as exc:
+            err_msg = f"lppt_only: {type(exc).__name__}: {str(exc)[:220]}"
+            report["errors"].append(err_msg)
+            report["steps"]["lppt_only"] = {"status": "error", "error": err_msg}
+            has_fatal_error = True
+            _log(f"  ERROR en --lppt-only: {err_msg}")
 
     if run_mcp_only:
         _log("[sync_cli] 2/4 Enriqueciendo campos faltantes desde MCP-REPOCITORIO y fotos Drive (sin SMueblería)...")

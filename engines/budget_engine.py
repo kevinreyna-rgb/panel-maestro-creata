@@ -606,6 +606,8 @@ def compute_payment_calendar(
 
         entry["items"].append({**detail, "pay_date": pay_date.isoformat(), "amount": round(amount, 2), "bucket": kind})
 
+    pending_terms_suppliers: Dict[str, float] = defaultdict(float)
+
     def _schedule_line(
         sup: Dict[str, Any],
         merch_total: float,
@@ -617,58 +619,72 @@ def compute_payment_calendar(
         label: str,
         category: str,
     ) -> None:
-        adv_pct = float(sup.get("payment_advance_pct") or 0.0) / 100.0
-        deliv_pct = float(sup.get("payment_delivery_pct") or 0.0) / 100.0
-        cred_pct = float(sup.get("payment_credit_pct") or 0.0) / 100.0
-        cred_days = int(sup.get("credit_days") or 0)
-        trigger = sup.get("payment_trigger_event") or "recepcion"
+        adv_raw = sup.get("payment_advance_pct")
+        deliv_raw = sup.get("payment_delivery_pct")
+        cred_raw = sup.get("payment_credit_pct")
+        cond_status = sup.get("conditions_status") or "OK"
         origin = sup.get("origin") or "nacional"
 
         merch_bucket = "proposed_merchandise" if is_proposed else "committed_merchandise"
         freight_bucket = "proposed_freight" if is_proposed else "committed_freight"
 
-        # 1. Anticipo (al ordenar; para OC comprometidas ya ordenadas en pasado, solo si vence >= as_of)
-        if adv_pct > 0:
-            adv_dt = order_dt if order_dt >= as_of else as_of
-            if is_proposed or order_dt >= as_of:
+        # Si el proveedor tiene condición comercial Pendiente (NULL), no inventar fechas de pago de mercancía
+        if cond_status == "Pendiente" or (adv_raw is None and deliv_raw is None and cred_raw is None):
+            if merch_total > 0:
+                pending_terms_suppliers[sup.get("name") or "Proveedor"] += merch_total
+        else:
+            adv_pct = float(adv_raw or 0.0) / 100.0
+            deliv_pct = float(deliv_raw or 0.0) / 100.0
+            cred_pct = float(cred_raw or 0.0) / 100.0
+            cred_days = int(sup.get("credit_days") or 0)
+            trigger = sup.get("payment_trigger_event") or "recepcion"
+            event_lbl = (sup.get("credit_event_label") or "").strip().lower()
+
+            # 1. Anticipo
+            if adv_pct > 0:
+                adv_dt = order_dt if order_dt >= as_of else as_of
+                if is_proposed or order_dt >= as_of:
+                    _add_payment(
+                        adv_dt,
+                        merch_bucket,
+                        merch_total * adv_pct,
+                        {"supplier": sup["name"], "category": category, "concept": f"Anticipo {int(round(adv_pct * 100))}% — {label}"},
+                    )
+
+            # 2. Liquidación contra entrega / embarque / producción terminada
+            if deliv_pct > 0:
+                if origin == "importado" or trigger == "produccion_terminada" or "producción terminada" in event_lbl:
+                    base_dt = order_dt + timedelta(days=prod_days)
+                    deliv_dt = max(as_of, base_dt + timedelta(days=60 if (origin == "importado" and cred_days == 0) else cred_days))
+                elif trigger == "embarque" or "fletera" in event_lbl:
+                    deliv_dt = max(as_of, order_dt + timedelta(days=prod_days))
+                else:
+                    deliv_dt = max(as_of, arrival_dt)
                 _add_payment(
-                    adv_dt,
+                    deliv_dt,
                     merch_bucket,
-                    merch_total * adv_pct,
-                    {"supplier": sup["name"], "category": category, "concept": f"Anticipo {int(adv_pct * 100)}% — {label}"},
+                    merch_total * deliv_pct,
+                    {"supplier": sup["name"], "category": category, "concept": f"Liquidación {int(round(deliv_pct * 100))}% — {label}"},
                 )
 
-        # 2. Liquidación contra entrega / embarque (en importados: 70% a los 60 días de terminada producción o embarque)
-        if deliv_pct > 0:
-            if origin == "importado":
-                base_dt = order_dt + timedelta(days=prod_days)
-                deliv_dt = max(as_of, base_dt + timedelta(days=60 if cred_days == 0 else cred_days))
-            elif trigger == "embarque":
-                deliv_dt = max(as_of, order_dt + timedelta(days=prod_days))
-            else:
-                deliv_dt = max(as_of, arrival_dt)
-            _add_payment(
-                deliv_dt,
-                merch_bucket,
-                merch_total * deliv_pct,
-                {"supplier": sup["name"], "category": category, "concept": f"Liquidación {int(deliv_pct * 100)}% — {label}"},
-            )
-
-        # 3. Crédito
-        if cred_pct > 0:
-            if trigger == "orden":
-                base_c = order_dt
-            elif trigger == "embarque":
-                base_c = order_dt + timedelta(days=prod_days)
-            else:
-                base_c = arrival_dt
-            cred_dt = max(as_of, base_c + timedelta(days=cred_days))
-            _add_payment(
-                cred_dt,
-                merch_bucket,
-                merch_total * cred_pct,
-                {"supplier": sup["name"], "category": category, "concept": f"Crédito {cred_days}d ({int(cred_pct * 100)}%) — {label}"},
-            )
+            # 3. Crédito (soporta los 5 eventos de Paso 2: factura, fletera, CEDIS, producción terminada, día 28 del mes)
+            if cred_pct > 0:
+                if trigger == "dia_28_mes" or "día 28" in event_lbl or "dia 28" in event_lbl:
+                    op_ref = arrival_dt if arrival_dt >= order_dt else order_dt
+                    base_c = date(op_ref.year, op_ref.month, min(28, 28))
+                elif trigger in ("orden", "factura") or "factura" in event_lbl:
+                    base_c = order_dt
+                elif trigger in ("embarque", "produccion_terminada") or "fletera" in event_lbl or "producción" in event_lbl:
+                    base_c = order_dt + timedelta(days=prod_days)
+                else:
+                    base_c = arrival_dt
+                cred_dt = max(as_of, base_c + timedelta(days=cred_days))
+                _add_payment(
+                    cred_dt,
+                    merch_bucket,
+                    merch_total * cred_pct,
+                    {"supplier": sup["name"], "category": category, "concept": f"Crédito {cred_days}d ({int(round(cred_pct * 100))}%) — {label}"},
+                )
 
         # 4. Gastos de traída (flete / importación) siempre como pago aparte en la fecha estimada de llegada
         if freight_total > 0:
@@ -723,7 +739,11 @@ def compute_payment_calendar(
         p = products_by_id[pid]
         sup = suppliers.get(pol["supplier_id"], {"name": "Proveedor", "origin": "nacional"})
         costs = compute_product_costs(p, sup, params)
-        prod_d = int(p.get("production_days") or params("default_production_days", category=p["category"]))
+        prod_d = int(
+            p.get("production_days")
+            or sup.get("production_days_backup")
+            or params("default_production_days", category=p["category"])
+        )
         _schedule_line(
             sup,
             rem * costs["merchandise_cost"],
@@ -751,7 +771,11 @@ def compute_payment_calendar(
         sup = suppliers.get(p["supplier_id"], {"name": "Proveedor", "origin": "nacional"})
         costs = compute_product_costs(p, sup, params)
         lt_days = int(r.get("lead_time_days") or 45)
-        prod_d = int(p.get("production_days") or params("default_production_days", category=p["category"]))
+        prod_d = int(
+            p.get("production_days")
+            or sup.get("production_days_backup")
+            or params("default_production_days", category=p["category"])
+        )
         _schedule_line(
             sup,
             qty * costs["merchandise_cost"],
@@ -772,6 +796,10 @@ def compute_payment_calendar(
         "total_proposed": round(sum(w["proposed_total"] for w in ordered_weeks), 2),
         "total_freight": round(sum(w["committed_freight"] + w["proposed_freight"] for w in ordered_weeks), 2),
         "freight_breakdown": totals_fb,
+        "pending_payment_terms_suppliers": [
+            {"supplier_name": sname, "amount_mxn": round(amt, 2)}
+            for sname, amt in sorted(pending_terms_suppliers.items(), key=lambda x: -x[1])
+        ],
         "grand_total": round(sum(w["total"] for w in ordered_weeks), 2),
     }
 

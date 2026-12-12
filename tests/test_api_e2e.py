@@ -405,30 +405,63 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
                 conn_live.execute("SELECT COUNT(*) FROM sales_history WHERE source IN ('historico', 'odoo')").fetchone()[0],
                 0,
             )
-            self.assertGreater(
-                conn_live.execute("SELECT COUNT(*) FROM sales_history WHERE source = 'smuebleria'").fetchone()[0],
-                20000,
+            self.assertEqual(
+                conn_live.execute("SELECT COUNT(*) FROM sales_history WHERE source = 'paso2_ventas'").fetchone()[0],
+                33659,
             )
+            self.assertEqual(conn_live.execute("PRAGMA foreign_key_check").fetchall(), [])
+            sh_cols_lower = {r[1].lower() for r in conn_live.execute("PRAGMA table_info(sales_history)").fetchall()}
+            for pii_col in ("nombrecliente", "nombre_cliente", "correo", "customer_email", "customer_name"):
+                self.assertNotIn(pii_col, sh_cols_lower)
             self.assertEqual(
                 conn_live.execute(
                     "SELECT COUNT(*) FROM sales_peaks WHERE folio LIKE 'FAC-2026-900%' OR folio LIKE 'MES-ATIPICO-%'"
                 ).fetchone()[0],
                 0,
             )
+            # 69 proveedores oficiales Paso 2 (64 OK, 5 Pendiente con NULL, 3 Importado sin moneda, 3 Servicio sin flete, 0 datos bancarios)
+            sup_cols_lower = {r[1].lower() for r in conn_live.execute("PRAGMA table_info(suppliers)").fetchall()}
+            for bank_col in ("clabe", "banco", "cuenta_bancaria", "bank_account", "swift", "iban"):
+                self.assertNotIn(bank_col, sup_cols_lower)
+            self.assertEqual(conn_live.execute("SELECT COUNT(*) FROM suppliers WHERE active = 1").fetchone()[0], 69)
+            self.assertEqual(
+                conn_live.execute("SELECT COUNT(*) FROM suppliers WHERE active = 1 AND conditions_status = 'OK'").fetchone()[0],
+                64,
+            )
+            self.assertEqual(
+                conn_live.execute("SELECT COUNT(*) FROM suppliers WHERE active = 1 AND conditions_status = 'Pendiente'").fetchone()[0],
+                5,
+            )
             self.assertEqual(
                 conn_live.execute(
-                    "SELECT COUNT(*) FROM suppliers WHERE freight_days IS NOT NULL OR freight_pct IS NOT NULL OR measured_lead_time_days IS NOT NULL"
+                    """
+                    SELECT COUNT(*) FROM suppliers
+                    WHERE active = 1 AND conditions_status = 'Pendiente'
+                      AND (origin IS NOT NULL OR currency IS NOT NULL OR payment_advance_pct IS NOT NULL
+                           OR payment_delivery_pct IS NOT NULL OR payment_credit_pct IS NOT NULL
+                           OR credit_days IS NOT NULL OR freight_pct IS NOT NULL OR freight_days IS NOT NULL)
+                    """
                 ).fetchone()[0],
                 0,
             )
-            # Todos los 47 usuarios reales activos deben tener must_change_password = 1 y 7 roles en role_permissions
+            self.assertEqual(
+                conn_live.execute(
+                    "SELECT COUNT(*) FROM suppliers WHERE active = 1 AND origin = 'importado' AND currency IS NULL"
+                ).fetchone()[0],
+                3,
+            )
+            self.assertEqual(
+                conn_live.execute("SELECT COUNT(*) FROM suppliers WHERE freight_certified = 1 OR measured_lead_time_days IS NOT NULL").fetchone()[0],
+                0,
+            )
+            # 48 usuarios reales activos (Kevin con clave personal y must_change=0; los otros 47 con must_change=1)
             real_active = conn_live.execute(
                 "SELECT COUNT(*) FROM users WHERE active = 1 AND username LIKE '%@%'"
             ).fetchone()[0]
             real_must_change = conn_live.execute(
                 "SELECT COUNT(*) FROM users WHERE active = 1 AND username LIKE '%@%' AND must_change_password = 1"
             ).fetchone()[0]
-            self.assertEqual(real_active, 47)
+            self.assertEqual(real_active, 48)
             self.assertEqual(real_must_change, 47)
             self.assertEqual(conn_live.execute("SELECT COUNT(*) FROM role_permissions").fetchone()[0], 7)
             # Fotos en panel_cache servidas desde Google Drive Cotizacipón como fuente primaria
@@ -469,37 +502,28 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             403,
         )
 
-        # 3. Login real de Kevin con sus 3 alias (incluyendo kevin.reyna@grupoanipaa.com) + cambio obligatorio de clave
+        # 3. Login real de Kevin con sus 3 alias (clave actual preservada con must_change_password=0)
         for alias in (
             "kevin.reyna@creatamuebles.com",
             "kevin.reyna@grupoanipa.com",
             "kevin.reyna@grupoanipaa.com",
         ):
             c.post("/api/auth/logout")
-            r_k = c.post("/api/auth/login", json={"username": alias, "password": "1234"})
+            r_k = c.post("/api/auth/login", json={"username": alias, "password": "3942"})
             self.assertEqual(r_k.status_code, 200, f"Login falló para alias de Kevin: {alias}")
             kbody = r_k.get_json()
-            self.assertTrue(kbody.get("must_change_password"))
+            self.assertFalse(kbody.get("must_change_password"))
             self.assertTrue(kbody["user"].get("is_system_owner"))
             self.assertTrue(kbody["user"].get("can_manage_accounts"))
-
-        # Antes de cambiar clave temporal -> 403 password_change_required
-        r_blocked = c.get("/api/sync/status")
-        self.assertEqual(r_blocked.status_code, 403)
-        self.assertEqual(r_blocked.get_json().get("code"), "password_change_required")
-
-        # Cambiar contraseña personal de Kevin -> 200 y acceso técnico completo
-        r_cp = c.post(
-            "/api/auth/change-password",
-            json={"current_password": "1234", "new_password": "KevinClave2026!", "confirm_password": "KevinClave2026!"},
-        )
-        self.assertEqual(r_cp.status_code, 200)
-        self.assertFalse(r_cp.get_json().get("must_change_password"))
 
         r_st_live = c.get("/api/sync/status")
         self.assertEqual(r_st_live.status_code, 200)
         self.assertGreaterEqual(r_st_live.get_json().get("active_products_in_db", 0), 7000)
         self.assertEqual(c.get("/api/sandbox/odoo-log").status_code, 200)
+        r_sup_kev = c.get("/api/config/suppliers")
+        self.assertEqual(r_sup_kev.status_code, 200)
+        self.assertEqual(r_sup_kev.get_json().get("total"), 69)
+        self.assertTrue(r_sup_kev.get_json().get("can_edit"))
 
         r_p = c.get("/api/panel?page=1&page_size=50")
         self.assertEqual(r_p.status_code, 200)
@@ -507,6 +531,27 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertGreater(pdata["total_count"], 7000)
         self.assertEqual(len(pdata["rows"]), 50)
         self.assertEqual(c.get("/api/inicio").status_code, 200, "Fallo en BD real GET /api/inicio")
+        self.assertEqual(c.get("/api/home").status_code, 200, "Fallo en BD real GET /api/home")
+
+        # 3a. Santiago (Dirección real, clave temporal 1234 con must_change_password=1 -> 403 hasta cambiar clave)
+        c.post("/api/auth/logout")
+        r_santi = c.post("/api/auth/login", json={"username": "santiago.torres@creatamuebles.com", "password": "1234"})
+        self.assertEqual(r_santi.status_code, 200)
+        self.assertTrue(r_santi.get_json().get("must_change_password"))
+        r_santi_blk = c.get("/api/config/suppliers")
+        self.assertEqual(r_santi_blk.status_code, 403)
+        self.assertEqual(r_santi_blk.get_json().get("code"), "password_change_required")
+        self.assertEqual(
+            c.post(
+                "/api/auth/change-password",
+                json={"current_password": "1234", "new_password": "SantiagoClave2026!"},
+            ).status_code,
+            200,
+        )
+        r_sup_santi = c.get("/api/config/suppliers")
+        self.assertEqual(r_sup_santi.status_code, 200)
+        self.assertTrue(r_sup_santi.get_json().get("can_edit"))
+        self.assertEqual(c.get("/api/sync/status").status_code, 403)
 
         # 3b. Dirección real (Patricia, por alt_email case-insensitive): cambia clave -> can_manage_accounts=True, técnico=403 y sin campos sandbox
         c.post("/api/auth/logout")
@@ -592,7 +637,21 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         gt_panel = r_gt.get_json()
         self.assertEqual(len(gt_panel["rows"]), 50)
 
-        forbidden_key_tokens = ("costo", "cost_", "_cost", "costs_", "margen", "margin", "presupuesto", "budget", "markup", "gmroi")
+        forbidden_key_tokens = (
+            "costo",
+            "cost_",
+            "_cost",
+            "costs_",
+            "margen",
+            "margin",
+            "presupuesto",
+            "budget",
+            "markup",
+            "gmroi",
+            "money_stopped",
+            "dinero detenido",
+            "below_cost",
+        )
         other_store_names = ("puerto cancún", "puerto cancun", "playa", "casa creata bonampak")
         other_store_codes = {"pc", "pla", "cc"}
         other_store_ids = {"1", "3", "4"}
@@ -2217,6 +2276,514 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertTrue(proxy_rep["steps"]["sources"]["smuebleria_proxy_or_timeout"])
         self.assertEqual(len(proxy_rep["warnings"]), 1)
         self.assertIn("Beginner", proxy_rep["warnings"][0])
+
+    def test_paso2_complemento_11dic_eight_cases_api_contracts_and_rbac_d3(self) -> None:
+        """Valida los 8 casos de Complemento 11 dic.pdf Sec. 5, contratos API/UI Paso 2 y sanitización D3 JSON + Excel."""
+        from connectors.live_sync import bootstrap_structural_data
+        from connectors.paso2_readonly import (
+            ALLOWED_PASO2_READONLY,
+            compute_paso2_sale_line_metrics,
+            load_sales_from_paso2,
+        )
+        from db import init_db, now_iso, today_iso
+        from engines.pipeline import recompute_all
+        from security import hash_password
+
+        self.assertTrue(ALLOWED_PASO2_READONLY)
+
+        # ------------------------------------------------------------------
+        # Caso 6: Vendidos=3.3, Precio=2,064.10, Desceunto=1,459.53 -> list_price_unit=2,085.01 y descuento 70%
+        # ------------------------------------------------------------------
+        m6 = compute_paso2_sale_line_metrics(3.3, 2064.10, 900.0, 1459.53, 0.70)
+        self.assertAlmostEqual(round(m6["list_price_unit"], 2), 2085.01, places=2)
+        self.assertAlmostEqual(m6["discount_pct"], 70.0, places=2)
+        self.assertEqual(m6["discount_valid"], 1)
+        self.assertEqual(m6["margin_valid"], 1)
+
+        # Caso 7 (unit): Porcentaje negativo y > 90% -> discount_valid = 0; Costo <= 1 -> margin_valid = 0
+        m7_neg = compute_paso2_sale_line_metrics(1, 5000.0, 2000.0, -500.0, -0.15)
+        self.assertEqual(m7_neg["discount_valid"], 0)
+        self.assertEqual(m7_neg["discount_pct"], 0.0)
+        m7_hi = compute_paso2_sale_line_metrics(1, 5000.0, 0.5, 4800.0, 0.95)
+        self.assertEqual(m7_hi["discount_valid"], 0)
+        self.assertEqual(m7_hi["margin_valid"], 0)
+
+        # ------------------------------------------------------------------
+        # BD aislada para Casos 1, 2, 3, 4, 5, 7 (E2E en motores + API + Excel + RBAC D3)
+        # ------------------------------------------------------------------
+        p2_db = os.path.join(self.tmp_dir, "paso2_cases.db")
+        init_db(p2_db)
+        today_dt = date.fromisoformat(today_iso())
+        d_45 = (today_dt - timedelta(days=45)).isoformat()
+        d_70 = (today_dt - timedelta(days=70)).isoformat()
+        d_80 = (today_dt - timedelta(days=80)).isoformat()
+        d_20 = (today_dt - timedelta(days=20)).isoformat()
+        ts = now_iso()
+
+        conn = get_connection(p2_db)
+        try:
+            loc_ids = bootstrap_structural_data(conn)
+            # Usuarios de prueba: Kevin (owner), direccion, compras, comercial, almacen, gerente_tienda (PC), asesor_ventas
+            for uname, fname, role, sid in (
+                ("kevin.reyna@creatamuebles.com", "Kevin Reyna", "administrador", None),
+                ("direccion", "Dirección", "direccion", None),
+                ("compras", "Compras", "compras", None),
+                ("comercial", "Comercial", "gerente_comercial", None),
+                ("almacen", "Almacén", "almacen", None),
+                ("tienda_pc", "Gerente PC", "gerente_tienda", 1),
+                ("asesor", "Asesor", "asesor_ventas", 1),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO users (username, full_name, email, role, store_id, password_hash, active, must_change_password, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?)
+                    """,
+                    (uname, fname, uname, role, sid, hash_password("Pass#2026"), ts),
+                )
+
+            # Proveedor OK y Proveedor Pendiente (NULL-safe)
+            sup_ok_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO suppliers (
+                        code, name, supplier_type, origin, currency,
+                        payment_advance_pct, payment_delivery_pct, payment_credit_pct,
+                        credit_days, payment_trigger_event, credit_event_label,
+                        freight_pct, freight_days, freight_certified, conditions_status, active, created_at
+                    ) VALUES ('SUP_OK', 'Proveedor OK', 'Producto', 'nacional', 'MXN', 50, 50, 0, 0, 'recepcion', 'Recibida en CEDIS', 13.0, 10, 0, 'OK', 1, ?)
+                    """,
+                    (ts,),
+                ).lastrowid
+            )
+            sup_pend_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO suppliers (
+                        code, name, supplier_type, origin, currency, conditions_status, active, created_at
+                    ) VALUES ('SUP_PEND', 'KUDU TEST', 'Producto', NULL, NULL, 'Pendiente', 1, ?)
+                    """,
+                    (ts,),
+                ).lastrowid
+            )
+            tc_id = int(
+                conn.execute(
+                    "INSERT INTO top_subcategories (name, category, top_size, auto_proposed_size, updated_at) VALUES ('Sofás', 'Salas', 4, 4, ?)",
+                    (ts,),
+                ).lastrowid
+            )
+            # Capacidad holgada en PC (store_id=1) para Salas
+            conn.execute(
+                "UPDATE store_capacities SET capacity_pieces = 30 WHERE store_id = 1 AND category = 'Salas'"
+            )
+
+            def _ins_prod(sku, name, status, sup_id, *, is_top_manual=None, last_exit=None, first_recv=None, cost=5000.0, lp=15000.0):
+                return int(
+                    conn.execute(
+                        """
+                        INSERT INTO products (
+                            sku, name, dimensions, category, catalog_subcategory, top_subcategory_id,
+                            model_name, supplier_id, cost, list_price, cbm, production_days,
+                            status, allowed_formats_json, allowed_cities_json, is_top_manual,
+                            characteristics_json, created_at, current_discount_pct, onboarding_approved,
+                            certified_fields_json, archived, first_received_date, last_floor_exit_date
+                        ) VALUES (?, ?, '200 x 90 x 80 cm', 'Salas', 'Sofá', ?, ?, ?, ?, ?, 1.5, 20, ?, '["Creata"]', '["Todas"]', ?, '[]', ?, 0.0, 1, '{"cost":true,"list_price":true,"cbm":true,"production_days":true,"status":true}', 0, ?, ?)
+                        """,
+                        (sku, name, tc_id, sku, sup_id, cost, lp, status, is_top_manual, ts, first_recv, last_exit),
+                    ).lastrowid
+                )
+
+            # Caso 1 & 2: 10 pzas CEDIS, 0 piso, última salida hace 45d (y 1 pza en bodega PC para probar move-floor)
+            pid_c1 = _ins_prod("CASO1-45D", "Sofá Caso 1 (45d)", "Complemento", sup_ok_id, last_exit=d_45)
+            # Caso 3: Recibido hace 70d, nunca en piso (Rojo, Nunca exhibido, botón Exhibir)
+            pid_c3 = _ins_prod("CASO3-70D", "Sofá Caso 3 (70d)", "Complemento", sup_ok_id, first_recv=d_70)
+            # Caso 4: Bajo pedido sin piezas en piso (no muestra contador)
+            pid_c4 = _ins_prod("CASO4-BP", "Sofá Bajo Pedido", "Bajo pedido", sup_ok_id, first_recv=d_80)
+            # Caso 5: Top obligatoria, Maestra obligatoria, Permitido 80d, Permitido 20d
+            pid_top = _ins_prod("CASO5-TOP", "Sofá Top Obligatorio", "Maestra", sup_ok_id, is_top_manual=1, first_recv=d_20)
+            pid_mae = _ins_prod("CASO5-MAE", "Sofá Maestra Obligatoria", "Maestra", sup_ok_id, first_recv=d_20)
+            pid_p80 = _ins_prod("CASO5-P80", "Sofá Permitido 80d", "Complemento", sup_ok_id, first_recv=d_80)
+            pid_p20 = _ins_prod("CASO5-P20", "Sofá Permitido 20d", "Complemento", sup_ok_id, first_recv=d_20)
+            # Producto en piso (para poder enviar solicitud de intercambio Sale->Entra)
+            pid_floor = _ins_prod("FLOOR-OUT", "Sofá En Piso PC", "Complemento", sup_pend_id, cost=5000.0, lp=15000.0)
+
+            cedis_loc = loc_ids["CEDIS"]
+            pc_floor = loc_ids["PC_PISO"]
+            pc_bod = loc_ids["PC_BOD"]
+            rep_loc = loc_ids["REPARACIONES"]
+
+            # Producto solo en Reparaciones (no debe contar en sin exhibir)
+            pid_rep = _ins_prod("CASO4-REP", "Sofá Solo Reparaciones", "Complemento", sup_ok_id, first_recv=d_80)
+
+            for pid, loc, qty in (
+                (pid_c1, cedis_loc, 10.0),
+                (pid_c1, pc_bod, 1.0),
+                (pid_c3, cedis_loc, 6.0),
+                (pid_c4, cedis_loc, 5.0),
+                (pid_top, cedis_loc, 4.0),
+                (pid_mae, cedis_loc, 4.0),
+                (pid_p80, cedis_loc, 4.0),
+                (pid_p20, cedis_loc, 4.0),
+                (pid_floor, pc_floor, 1.0),
+                (pid_rep, rep_loc, 3.0),
+            ):
+                conn.execute(
+                    "INSERT INTO inventory_balances (product_id, location_id, qty_physical, qty_reserved, updated_at) VALUES (?, ?, ?, 0, ?)",
+                    (pid, loc, qty, ts),
+                )
+
+            # Evento de piso para historial en Ficha
+            conn.execute(
+                """
+                INSERT INTO floor_display_events (product_id, store_id, event_type, event_date, qty_after, notes, source, created_at)
+                VALUES (?, 1, 'salida_piso', ?, 0, 'Retirado hace 45 días', 'test', ?)
+                """,
+                (pid_c1, d_45, ts),
+            )
+
+            # Caso 7: ventas en sales_history con descuento válido (20% y 40%), un Porcentaje negativo (discount_valid=0) y una venta bajo costo
+            m1_dt = (today_dt - timedelta(days=90)).isoformat()
+            m2_dt = (today_dt - timedelta(days=30)).isoformat()
+            sales_seed = [
+                # Válida 20% hace 3 meses
+                (m1_dt, "F-VAL-1", pid_c1, "CASO1-45D", 1, 2.0, 12000.0, 15000.0, 20.0, 0, 3000.0, 1, 1, 0, 5000.0, 24000.0, 10000.0, "Entregado", "Venta", "CREATA PUERTO CANCUN", m1_dt, 1, "Tienda", 0, 0, None, "paso2_ventas"),
+                # Válida 40% hace 1 mes (cambio precio de lista a 16000 para historical_list_prices)
+                (m2_dt, "F-VAL-2", pid_c1, "CASO1-45D", 1, 4.0, 9600.0, 16000.0, 40.0, 0, 6400.0, 1, 1, 0, 5000.0, 38400.0, 20000.0, "Entregado", "Venta", "CREATA PUERTO CANCUN", m2_dt, 1, "Tienda", 0, 0, None, "paso2_ventas"),
+                # Caso 7: Porcentaje negativo -> discount_valid = 0 (NO debe distorsionar promedio ni distribución)
+                (m2_dt, "F-NEG-3", pid_c1, "CASO1-45D", 1, 5.0, 18000.0, 15000.0, 0.0, 0, -3000.0, 0, 1, 0, 5000.0, 90000.0, 25000.0, "Entregado", "Venta", "CREATA PUERTO CANCUN", m2_dt, 1, "Tienda", 0, 0, None, "paso2_ventas"),
+                # Partida vendida bajo costo (sold_below_cost = 1, margin_valid = 1)
+                (m2_dt, "F-BC-4", pid_c3, "CASO3-70D", 1, 1.0, 4000.0, 15000.0, 73.33, 0, 11000.0, 1, 1, 1, 5000.0, 4000.0, 5000.0, "Entregado", "Venta", "CREATA PUERTO CANCUN", m2_dt, 1, "Tienda", 0, 0, None, "paso2_ventas"),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO sales_history (
+                    sale_date, folio, product_id, sku, store_id, units,
+                    net_price_unit, list_price_unit, discount_pct, discount_estimated,
+                    discount_amount_unit, discount_valid, margin_valid, sold_below_cost,
+                    unit_cost, line_total_price, line_total_cost, order_status, order_type,
+                    branch_name, delivery_date, price_includes_iva, channel, is_special_order,
+                    is_return, peak_id, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                sales_seed,
+            )
+            conn.commit()
+            recompute_all(conn, write_cache=True, include_heavy_detail=False)
+        finally:
+            conn.close()
+
+        p2_app = create_app(
+            db_path=p2_db,
+            seed=False,
+            run_initial_pipeline=False,
+            sync_photos_async=False,
+            testing=True,
+        )
+        pc = p2_app.test_client()
+
+        def _p2_login(u: str):
+            pc.post("/api/auth/logout")
+            r = pc.post("/api/auth/login", json={"username": u, "password": "Pass#2026"})
+            self.assertEqual(r.status_code, 200, f"Login falló para {u}: {r.get_data(as_text=True)}")
+
+        # Asesor de ventas bloqueado 403
+        self.assertEqual(pc.post("/api/auth/login", json={"username": "asesor", "password": "Pass#2026"}).status_code, 403)
+
+        _p2_login("direccion")
+
+        # Verificar Casos 1, 3, 4 y vista "Sin exhibir" (unexhibited_only=1 + orden DESC con None al final)
+        r_all = pc.get("/api/panel?sort_by=days_without_display&sort_dir=desc")
+        self.assertEqual(r_all.status_code, 200)
+        rows_all = r_all.get_json()["rows"]
+        by_sku = {r["sku"]: r for r in rows_all}
+
+        # Caso 1: 45 días, ámbar, "Dejó de exhibirse"
+        r_c1 = by_sku["CASO1-45D"]
+        self.assertEqual(r_c1["days_without_display"], 45)
+        self.assertEqual(r_c1["unexhibited_color"], "ámbar")
+        self.assertEqual(r_c1["unexhibited_variant"], "Dejó de exhibirse")
+        self.assertTrue(r_c1.get("unexhibited_applies"))
+
+        # Caso 7: descuento promedio de CASO1-45D solo usa las 2 partidas válidas (2u@20% + 4u@40% -> 33.3%), ignorando la negativa (5u@0%)
+        self.assertAlmostEqual(r_c1["avg_discount_6m"], 33.3, delta=0.2)
+
+        # Caso 3: 70 días, rojo, "Nunca exhibido", acción "Exhibir"
+        r_c3 = by_sku["CASO3-70D"]
+        self.assertEqual(r_c3["days_without_display"], 70)
+        self.assertEqual(r_c3["unexhibited_color"], "rojo")
+        self.assertEqual(r_c3["unexhibited_variant"], "Nunca exhibido")
+        self.assertEqual(r_c3["unexhibited_action"], "Exhibir")
+        self.assertTrue(r_c3.get("unexhibited_applies"))
+
+        # Caso 4: Bajo pedido y solo Reparaciones -> None (no muestran contador)
+        self.assertIsNone(by_sku["CASO4-BP"]["days_without_display"])
+        self.assertIsNone(by_sku["CASO4-REP"]["days_without_display"])
+        # Producto en piso -> contador en 0 y unexhibited_applies == False
+        self.assertEqual(by_sku["FLOOR-OUT"]["days_without_display"], 0)
+        self.assertFalse(by_sku["FLOOR-OUT"].get("unexhibited_applies"))
+
+        # Orden DESC con None al final
+        non_null_vals = [r["days_without_display"] for r in rows_all if r["days_without_display"] is not None]
+        self.assertEqual(non_null_vals, sorted(non_null_vals, reverse=True))
+        self.assertIsNone(rows_all[-1]["days_without_display"])
+
+        # Vista "Sin exhibir" incluye Caso 1 y Caso 3, y EXCLUYE Bajo pedido, Reparaciones Y producto EN PISO
+        r_unex = pc.get("/api/panel?unexhibited_only=1&sort_by=days_without_display&sort_dir=desc")
+        self.assertEqual(r_unex.status_code, 200)
+        unex_skus = [r["sku"] for r in r_unex.get_json()["rows"]]
+        self.assertIn("CASO1-45D", unex_skus)
+        self.assertIn("CASO3-70D", unex_skus)
+        self.assertNotIn("CASO4-BP", unex_skus)
+        self.assertNotIn("CASO4-REP", unex_skus)
+        self.assertNotIn("FLOOR-OUT", unex_skus)
+
+        # Botón "Exhibir": GET /api/products/<id>/exhibir-options
+        r_exh_opt = pc.get(f"/api/products/{pid_c3}/exhibir-options")
+        self.assertEqual(r_exh_opt.status_code, 200)
+        exh_opt = r_exh_opt.get_json()
+        self.assertEqual(exh_opt["days_without_display"], 70)
+        self.assertEqual(exh_opt["unexhibited_variant"], "Nunca exhibido")
+        self.assertGreater(len(exh_opt["eligible_stores"]), 0)
+        self.assertIn("obligation", exh_opt["eligible_stores"][0])
+        self.assertIn("free_slots", exh_opt["eligible_stores"][0])
+
+        # GET /api/inicio y alias GET /api/home
+        for home_url in ("/api/inicio", "/api/home"):
+            r_hm = pc.get(home_url)
+            self.assertEqual(r_hm.status_code, 200)
+            hm = r_hm.get_json()
+            self.assertGreaterEqual(hm["unexhibited_60d_count"], 2)  # CASO3-70D y CASO5-P80
+            self.assertGreater(hm["unexhibited_60d_cost_mxn"], 0)
+            self.assertEqual(hm["unexhibited_red_days"], 60)
+
+        # Ficha de producto: floor_display_events, historical_list_prices.series, márgenes reales y estimación
+        r_det = pc.get(f"/api/products/{pid_c1}")
+        self.assertEqual(r_det.status_code, 200)
+        det = r_det.get_json()
+        self.assertGreaterEqual(len(det["floor_display_events"]), 1)
+        self.assertIsInstance(det["historical_list_prices"], dict)
+        self.assertGreaterEqual(len(det["historical_list_prices"]["series"]), 2)
+        self.assertTrue(det["historical_list_prices"]["changed"])
+        self.assertIn("real_margin_after_discount_pct", det["product"])
+        self.assertIn("real_margin_landed_pct", det["product"])
+        self.assertTrue(det["product"]["price_sensitivity_is_estimate"])
+
+        # Análisis: contrato exacto de discount_distribution, below_cost_sales y sensibilidad estimación
+        r_an = pc.get("/api/analytics")
+        self.assertEqual(r_an.status_code, 200)
+        an_reps = r_an.get_json()["reports"]
+        dist = an_reps["efecto_descuento"]["discount_distribution"]
+        self.assertIn("weighted_avg_discount_pct", dist)
+        for ov_k in ("sin_descuento_pct", "hasta_25_pct", "entre_25_y_35_pct", "desde_35_pct"):
+            self.assertIn(ov_k, dist["overall"])
+        bc_sales = an_reps["rentabilidad_gmroi"]["below_cost_sales"]
+        self.assertGreaterEqual(bc_sales["total_lines"], 1)
+        self.assertIn("lines_12m", bc_sales["items"][0])
+        self.assertIn("units_12m", bc_sales["items"][0])
+        self.assertIn("loss_mxn_12m", bc_sales["items"][0])
+        self.assertTrue(an_reps["sensibilidad_precio"]["has_estimated_sensitivity"])
+
+        # Caso 5: Lista "Entra" en GET /api/stores -> Top obligatoria > Maestra obligatoria > Permitido 80d > Permitido 20d
+        r_st = pc.get("/api/stores?store_id=1")
+        self.assertEqual(r_st.status_code, 200)
+        st_data = r_st.get_json()
+        sug_in_skus = [x["sku"] for x in st_data["suggested_in"]]
+        self.assertIn("CASO5-TOP", sug_in_skus)
+        self.assertIn("CASO5-MAE", sug_in_skus)
+        self.assertIn("CASO5-P80", sug_in_skus)
+        self.assertIn("CASO5-P20", sug_in_skus)
+        self.assertLess(sug_in_skus.index("CASO5-TOP"), sug_in_skus.index("CASO5-MAE"))
+        self.assertLess(sug_in_skus.index("CASO5-MAE"), sug_in_skus.index("CASO5-P80"))
+        self.assertLess(sug_in_skus.index("CASO5-P80"), sug_in_skus.index("CASO5-P20"))
+        self.assertGreaterEqual(st_data["unattended_red_unexhibited_count"], 2)
+        self.assertGreaterEqual(len(st_data["store_bodega_unexhibited"]), 1)
+
+        # Solicitud de intercambio (gerente_tienda envía, comercial aprueba) devuelve unattended_red_unexhibited_count
+        _p2_login("tienda_pc")
+        r_sub_ex = pc.post(
+            "/api/exchanges/submit",
+            json={"store_id": 1, "out_product_id": pid_floor, "in_product_id": pid_p20, "reason": "Rotación Caso 5"},
+        )
+        self.assertEqual(r_sub_ex.status_code, 201)
+        self.assertGreaterEqual(r_sub_ex.get_json()["unattended_red_unexhibited_count"], 2)
+        ex_id = r_sub_ex.get_json()["id"]
+        _p2_login("comercial")
+        r_app_ex = pc.post(
+            f"/api/exchanges/{ex_id}/approve",
+            json={"decision": "aprobar", "password": "Pass#2026", "reason": "Aprobado prueba Paso 2"},
+        )
+        self.assertEqual(r_app_ex.status_code, 200)
+        self.assertGreaterEqual(r_app_ex.get_json()["unattended_red_unexhibited_count"], 2)
+
+        # Caso 2: El mismo producto (CASO1-45D) entra a piso en PC (gerente_tienda) -> contador en 0 y FUERA de vista "Sin exhibir"
+        _p2_login("tienda_pc")
+        r_mv = pc.post(
+            "/api/stores/move-floor",
+            json={"product_id": pid_c1, "store_id": 1, "action": "poner_en_piso", "qty": 1, "reason": "Entrada a piso Caso 2"},
+        )
+        self.assertEqual(r_mv.status_code, 200)
+        _p2_login("direccion")
+        r_after = pc.get("/api/panel")
+        by_sku_after = {r["sku"]: r for r in r_after.get_json()["rows"]}
+        self.assertEqual(by_sku_after["CASO1-45D"]["days_without_display"], 0)
+        self.assertFalse(by_sku_after["CASO1-45D"].get("unexhibited_applies"))
+        unex_skus_after = [r["sku"] for r in pc.get("/api/panel?unexhibited_only=1").get_json()["rows"]]
+        self.assertNotIn("CASO1-45D", unex_skus_after)
+
+        # Proveedores /api/config/suppliers: direccion, compras y Kevin (is_system_owner) pueden editar; almacen/comercial/tienda -> 403
+        for editor in ("direccion", "compras", "kevin.reyna@creatamuebles.com"):
+            _p2_login(editor)
+            rg = pc.get("/api/config/suppliers")
+            self.assertEqual(rg.status_code, 200)
+            self.assertTrue(rg.get_json()["can_edit"], f"{editor} debe poder editar proveedores")
+            rp = pc.post(
+                "/api/config/suppliers",
+                json={
+                    "id": sup_pend_id,
+                    "conditions_status": "Pendiente",
+                    "notes": f"Editado por {editor}",
+                    "password": "Pass#2026",
+                    "reason": "Revisión proveedor pendiente",
+                },
+            )
+            self.assertEqual(rp.status_code, 200, f"{editor} falló POST /api/config/suppliers: {rp.get_data(as_text=True)}")
+            self.assertIsNone(rp.get_json()["supplier"]["payment_advance_pct"])
+
+        for non_editor in ("comercial", "almacen"):
+            _p2_login(non_editor)
+            self.assertEqual(
+                pc.post(
+                    "/api/config/suppliers",
+                    json={"id": sup_pend_id, "conditions_status": "Pendiente", "password": "Pass#2026", "reason": "No autorizado"},
+                ).status_code,
+                403,
+            )
+
+        # Sanitización estricta D3 para gerente_tienda (JSON + Excel: 0 costos, márgenes ni dinero detenido)
+        _p2_login("tienda_pc")
+        gt_forbidden = ("cost", "costo", "margin", "margen", "budget", "presupuesto", "money_stopped", "dinero detenido", "below_cost")
+
+        def _assert_gt_clean(obj, loc="$"):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    kl = str(k).lower()
+                    for tok in gt_forbidden:
+                        self.assertNotIn(tok, kl, f"Fuga D3 '{k}' en {loc}")
+                    _assert_gt_clean(v, f"{loc}.{k}")
+            elif isinstance(obj, list):
+                for idx_i, it in enumerate(obj):
+                    _assert_gt_clean(it, f"{loc}[{idx_i}]")
+
+        for gt_url in (
+            "/api/inicio",
+            "/api/home",
+            "/api/panel",
+            f"/api/products/{pid_c3}",
+            f"/api/products/{pid_c3}/exhibir-options",
+            "/api/stores?store_id=1",
+        ):
+            r_gt = pc.get(gt_url)
+            self.assertEqual(r_gt.status_code, 200, f"gerente_tienda falló GET {gt_url}")
+            _assert_gt_clean(r_gt.get_json(), gt_url)
+
+        r_xlsx = pc.get("/api/export/excel?include_photos=0")
+        self.assertEqual(r_xlsx.status_code, 200)
+        wb_gt = openpyxl.load_workbook(io.BytesIO(r_xlsx.data))
+        headers_gt = [str(cell.value or "") for cell in wb_gt.active[1]]
+        self.assertIn("Días en almacén sin exhibirse", headers_gt)
+        for h in headers_gt:
+            hl = h.lower()
+            for tok in ("dinero detenido", "costo", "margen", "markup"):
+                self.assertNotIn(tok, hl, f"Columna prohibida '{h}' en Excel de gerente_tienda")
+
+        _p2_login("direccion")
+        r_xlsx_dir = pc.get("/api/export/excel?include_photos=0")
+        self.assertEqual(r_xlsx_dir.status_code, 200)
+        wb_dir = openpyxl.load_workbook(io.BytesIO(r_xlsx_dir.data))
+        headers_dir = [str(cell.value or "") for cell in wb_dir.active[1]]
+        self.assertIn("Días en almacén sin exhibirse", headers_dir)
+        self.assertIn("Dinero detenido sin exhibir (sin IVA)", headers_dir)
+
+        # ------------------------------------------------------------------
+        # Caso 8: Exclusión de bodegas administrativas y suma de Precio ($420.6M -> $391.1M)
+        # ------------------------------------------------------------------
+        # 8a. Prueba determinista con XLSX temporal que cubre "TRANSITO TIENDAS " (con espacio), sin clave y PII
+        tmp_sales_xlsx = Path(self.tmp_dir) / "paso2_sales_case8.xlsx"
+        wb_s = openpyxl.Workbook()
+        ws_s = wb_s.active
+        ws_s.append([
+            "Clave", "Nombre", "Categoria", "Modelo", "Proveedor", "Vendidos",
+            "Precio", "Costo", "Desceunto", "Porcentaje", "Estatus", "TipoOrden",
+            "Sucursal", "Fecha", "FechaEntrega", "FolioVenta", "SKU", "NombreCliente", "Correo",
+        ])
+        ws_s.append(["CASO8-TELA", "Tela Lino", "Telas", "LINO", "Proveedor OK", 3.3, 2064.10, 900.0, 1459.53, 0.70, "Entregado", "Venta", "CREATA PUERTO CANCUN", "2026-06-10", "2026-06-15", "FOL-801", "", "Cliente Secreto", "secreto@ejemplo.com"])
+        ws_s.append(["CASO8-NEG", "Silla Neg", "Comedores", "SILLA", "Proveedor OK", 1, 5000.0, 2000.0, -500.0, -0.10, "Entregado", "Venta", "CREATA LIVING COLOSIO", "2026-06-11", "2026-06-16", "FOL-802", "", "Otro Cliente", "otro@ejemplo.com"])
+        ws_s.append(["CASO8-ADM", "Tránsito", "Salas", "TR", "Proveedor OK", 1, 10000.0, 4000.0, 0.0, 0.0, "Entregado", "Venta", "TRANSITO TIENDAS ", "2026-06-12", "2026-06-16", "FOL-803", "", "", ""])
+        ws_s.append(["", "Sin Clave", "Salas", "", "Proveedor OK", 1, 1500.0, 500.0, 0.0, 0.0, "Entregado", "Venta", "CREATA PUERTO CANCUN", "2026-06-12", "2026-06-16", "FOL-804", "", "", ""])
+        wb_s.save(tmp_sales_xlsx)
+
+        c8_db = os.path.join(self.tmp_dir, "paso2_case8.db")
+        init_db(c8_db)
+        c8_conn = get_connection(c8_db)
+        try:
+            bootstrap_structural_data(c8_conn)
+            c8_conn.commit()
+            s8_res = load_sales_from_paso2(c8_conn, source_path=tmp_sales_xlsx)
+            self.assertEqual(s8_res["raw_rows"], 4)
+            self.assertEqual(s8_res["excluded_admin_rows"], 1)
+            self.assertEqual(s8_res["excluded_no_clave"], 1)
+            self.assertEqual(s8_res["loaded_rows"], 2)
+            self.assertAlmostEqual(s8_res["raw_sum_precio"], 18564.10, places=2)
+            self.assertAlmostEqual(s8_res["loaded_sum_precio"], 7064.10, places=2)
+            self.assertEqual(s8_res["invalid_discount_rows"], 1)
+            # Confirmar 0 PII almacenado en SQLite
+            raw_db_bytes = Path(c8_db).read_bytes()
+            self.assertNotIn(b"Cliente Secreto", raw_db_bytes)
+            self.assertNotIn(b"secreto@ejemplo.com", raw_db_bytes)
+        finally:
+            c8_conn.close()
+
+        # 8b. Auditoría directa sobre el archivo oficial de 38,226 partidas (si está presente en scratch)
+        scratch_xlsx = Path(
+            r"C:\Users\kevin\.gemini\antigravity\brain\262ba22d-6d0c-438c-9393-28d11adefe12\scratch\producto_precio_lista_descuento_creata.xlsx"
+        )
+        if scratch_xlsx.is_file():
+            from connectors.paso2_readonly import EXCLUDED_ADMIN_BRANCHES, _norm_upper
+
+            wb_real = openpyxl.load_workbook(scratch_xlsx, read_only=True, data_only=True)
+            try:
+                ws_real = wb_real.active
+                hdr = [str(v or "").strip() for v in next(ws_real.iter_rows(min_row=1, max_row=1, values_only=True))]
+                col_i = {h.lower(): idx for idx, h in enumerate(hdr)}
+                i_clave = col_i["clave"]
+                i_suc = col_i["sucursal"]
+                i_precio = col_i["precio"]
+                raw_cnt = excl_adm = excl_nocl = 0
+                raw_sum = net_excl_adm_sum = loaded_sum = 0.0
+                for row in ws_real.iter_rows(min_row=2, values_only=True):
+                    if not any(x is not None and str(x).strip() != "" for x in row):
+                        continue
+                    raw_cnt += 1
+                    pr = float(row[i_precio] or 0.0)
+                    raw_sum += pr
+                    suc_norm = _norm_upper(row[i_suc])
+                    if suc_norm in EXCLUDED_ADMIN_BRANCHES:
+                        excl_adm += 1
+                        continue
+                    net_excl_adm_sum += pr
+                    if not str(row[i_clave] or "").strip():
+                        excl_nocl += 1
+                        continue
+                    loaded_sum += pr
+            finally:
+                wb_real.close()
+            self.assertEqual(raw_cnt, 38226)
+            self.assertAlmostEqual(raw_sum, 420646565.91, delta=1.0)
+            self.assertEqual(excl_adm, 4563)
+            self.assertEqual(raw_cnt - excl_adm, 33663)
+            self.assertAlmostEqual(net_excl_adm_sum, 391122888.19, delta=1.0)
+            self.assertEqual(excl_nocl, 4)
+            self.assertEqual(raw_cnt - excl_adm - excl_nocl, 33659)
+            self.assertAlmostEqual(loaded_sum, 391118682.01, delta=1.0)
 
 
 if __name__ == "__main__":

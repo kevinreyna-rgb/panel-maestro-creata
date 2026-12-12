@@ -27,6 +27,7 @@
     Tienda: { blocks: ['Producto', 'Exhibición', 'Inventario'], sort: [{ key: 'name', dir: 'asc' }] },
     Dirección: { blocks: ['Producto', 'Venta', 'Inventario', 'Resurtido', 'Precio'], sort: [{ key: 'inventory_cost', dir: 'desc' }] },
     Completa: { blocks: ['Producto', 'Exhibición', 'Venta', 'Inventario', 'Resurtido', 'Precio'], sort: [{ key: 'name', dir: 'asc' }] },
+    'Sin exhibir': { blocks: ['Producto', 'Exhibición', 'Inventario'], sort: [{ key: 'days_without_display', dir: 'desc' }], unexhibitedOnly: true },
   };
 
   // Definición base de las 23 columnas iniciales (Manual Sec. 15) + columnas extendidas
@@ -37,10 +38,11 @@
     { key: 'supplier_name', label: 'Proveedor', block: 'Producto', default_visible: true },
     { key: 'is_top', label: 'Top', block: 'Producto', default_visible: true, protected: true, edit_field: 'is_top_manual' },
     { key: 'alerts', label: 'Alertas y semáforo', block: 'Producto', default_visible: true },
-    // Exhibición (3 iniciales)
+    // Exhibición (4 iniciales: incluye Días en almacén sin exhibirse — Complemento 11 dic)
     { key: 'exhibition_stores_allowed', label: 'Tiendas permitidas', block: 'Exhibición', default_visible: true, protected: true, edit_field: 'format' },
     { key: 'status', label: 'Estatus', block: 'Exhibición', default_visible: true, protected: true, edit_field: 'status' },
     { key: 'days_on_floor_no_sale', label: 'Días en piso', block: 'Exhibición', default_visible: true, align: 'right' },
+    { key: 'days_without_display', label: 'Días en almacén sin exhibirse', block: 'Exhibición', default_visible: true, align: 'right' },
     // Venta (4 iniciales)
     { key: 'sales_6m', label: 'Venta últimos 6 meses y promedio', block: 'Venta', default_visible: true, align: 'right' },
     { key: 'units_per_exhibited_month', label: 'Piezas / mes exhibido', block: 'Venta', default_visible: true, align: 'right' },
@@ -103,6 +105,8 @@
     { key: 'markup', label: 'Markup', block: 'Precio', align: 'right', hide_for_store: true },
     { key: 'suggested_discount_pct', label: 'Sugerido de descuento', block: 'Precio', align: 'right', is_suggested: true },
     { key: 'dynamic_discount_pct', label: 'Sugerido dinámico', block: 'Precio', align: 'right' },
+    { key: 'real_margin_after_discount_pct', label: 'Margen real (costo registrado)', block: 'Precio', align: 'right', hide_for_store: true },
+    { key: 'real_margin_landed_pct', label: 'Margen real (costo puesto)', block: 'Precio', align: 'right', hide_for_store: true },
     { key: 'price_sensitivity', label: 'Sensibilidad al precio', block: 'Precio' },
     { key: 'why_discount', label: 'Por qué (descuento)', block: 'Precio' },
   ];
@@ -125,6 +129,8 @@
       has_substitute: '',
       edited_only: '',
       is_set: '',
+      unexhibitedOnly: false,
+      unexhibitedColor: '',
       groupBy: '',
       sort: [], // [{ key, dir }]
       colFilters: {},
@@ -173,7 +179,11 @@
       this.state.activePreset = name;
       this.state.openBlocks = new Set(preset.blocks);
       this.state.sort = preset.sort.slice();
-      if (!silent) this.renderAll();
+      this.state.unexhibitedOnly = Boolean(preset.unexhibitedOnly);
+      if (!silent) {
+        this.state.page = 1;
+        this.loadData();
+      }
     },
 
     async render(container, params, navToken) {
@@ -197,6 +207,13 @@
         this.state.has_substitute = params.has_substitute !== undefined && params.has_substitute !== '' ? String(params.has_substitute) : '';
         this.state.edited_only = params.edited_only !== undefined && params.edited_only !== '' ? String(params.edited_only) : '';
         this.state.is_set = params.is_set !== undefined && params.is_set !== '' ? String(params.is_set) : '';
+        this.state.unexhibitedOnly = Boolean(params.unexhibited_only);
+        this.state.unexhibitedColor = params.unexhibited_color || '';
+        if (this.state.unexhibitedOnly) {
+          this.state.openBlocks.add('Exhibición');
+          this.state.visibleCols.add('days_without_display');
+          this.state.activePreset = 'Sin exhibir';
+        }
         if (params.sort_by) {
           this.state.sort = [{ key: params.sort_by, dir: params.sort_dir === 'desc' ? 'desc' : 'asc' }];
         }
@@ -256,6 +273,8 @@
       if (this.state.has_substitute) reqParams.has_substitute = this.state.has_substitute;
       if (this.state.edited_only) reqParams.edited_only = this.state.edited_only;
       if (this.state.is_set) reqParams.is_set = this.state.is_set;
+      if (this.state.unexhibitedOnly) reqParams.unexhibited_only = 1;
+      if (this.state.unexhibitedColor) reqParams.unexhibited_color = this.state.unexhibitedColor;
       if (this.state.sort && this.state.sort.length === 1) {
         reqParams.sort_by = this.state.sort[0].key;
         reqParams.sort_dir = this.state.sort[0].dir;
@@ -443,6 +462,11 @@
           const { key, dir } = sortSpec[i];
           const av = this.getSortVal(a, key);
           const bv = this.getSortVal(b, key);
+          if (key === 'days_without_display') {
+            if (av === null && bv === null) continue;
+            if (av === null) return 1;
+            if (bv === null) return -1;
+          }
           let cmp = 0;
           if (typeof av === 'number' && typeof bv === 'number') cmp = av - bv;
           else cmp = String(av).localeCompare(String(bv), 'es-MX', { numeric: true });
@@ -465,6 +489,10 @@
 
     getSortVal(r, key) {
       if (key === 'sales_6m') return Number(r.avg_monthly_sales) || 0;
+      if (key === 'days_without_display') {
+        const v = r.days_without_display;
+        return v === null || v === undefined ? null : Number(v);
+      }
       if (key === 'alerts') {
         const ord = { rojo: 0, ambar: 1, gris: 2, verde: 3 };
         return ord[window.UI.semColor(r.semaphore && r.semaphore.color)] ?? 9;
@@ -935,6 +963,44 @@
         return `<td class="${protCls}" data-pid="${window.UI.esc(r.id)}" data-field="format" data-protected="${canEdit ? '1' : '0'}"${auditTip ? ` title="${window.UI.esc(auditTip)}"` : ''}><div class="store-chips">${chips}${canEdit ? '<span class="lock-icon">🔒</span>' : ''}</div></td>`;
       }
 
+      // 5b. Días en almacén sin exhibirse (Complemento 11 dic Sec. 2)
+      if (col.key === 'days_without_display') {
+        const dwd = r.days_without_display;
+        if (dwd === null || dwd === undefined) {
+          return '<td class="num"><span class="muted">—</span></td>';
+        }
+        const onFloor =
+          Number(dwd) === 0 &&
+          (r.unexhibited_applies === false || (!r.unexhibited_variant && !(Number(r.unexhibited_qty) > 0)));
+        if (onFloor) {
+          return `<td class="num cell-sem-verde" style="min-width:150px;">
+            <div class="row-gap" style="justify-content:flex-end;">
+              <strong>0 días</strong>
+              ${window.UI.semBadge('verde', 'En piso')}
+            </div>
+          </td>`;
+        }
+        const isStore = window.App.isStoreManager();
+        const uCol = window.UI.semColor(r.unexhibited_color || (r.unexhibited_semaphore && r.unexhibited_semaphore.color) || 'verde');
+        const variant = r.unexhibited_variant || (r.unexhibited_no_prior_history ? 'sin historia previa' : '');
+        const moneyHtml = !isStore && r.unexhibited_money_stopped !== undefined && r.unexhibited_money_stopped !== null
+          ? `<div class="muted">${window.UI.moneyInline(r.unexhibited_money_stopped, 'costo')}</div>`
+          : '';
+        const actionHtml = uCol === 'rojo'
+          ? `<div style="margin-top:4px;"><button type="button" class="btn btn-xs btn-danger js-exhibir-btn" data-pid="${window.UI.esc(r.id)}">Exhibir</button></div>`
+          : uCol === 'ambar'
+            ? `<div class="muted" style="margin-top:3px;">Proponer en el siguiente intercambio</div>`
+            : '';
+        return `<td class="num cell-sem-${uCol}" style="min-width:170px;">
+          <div class="row-gap" style="justify-content:flex-end;">
+            <strong>${window.UI.num(dwd, 0)} días</strong>
+            ${window.UI.semBadge(uCol, variant || (uCol === 'rojo' ? '60 o más' : uCol === 'ambar' ? '30 a 59' : 'Menos de 30'))}
+          </div>
+          ${moneyHtml}
+          ${actionHtml}
+        </td>`;
+      }
+
       // 6. Venta 6 meses + promedio mensual (NUNCA venta diaria)
       if (col.key === 'sales_6m') {
         const s6 = Array.isArray(r.sales_6m) ? r.sales_6m : [];
@@ -1040,10 +1106,16 @@
       }
 
       // 15. Porcentajes
-      if (['current_discount_pct', 'avg_sale_discount_pct', 'margin_pct', 'dynamic_discount_pct'].includes(col.key)) {
+      if (['current_discount_pct', 'avg_sale_discount_pct', 'margin_pct', 'dynamic_discount_pct', 'real_margin_after_discount_pct', 'real_margin_landed_pct'].includes(col.key)) {
         const mInd = col.key === 'margin_pct' && r.indicators ? (r.indicators.margen_maestra || r.indicators.margen) : null;
         const indM = mInd ? window.UI.semColor(mInd.color) : '';
-        return `<td class="num ${indM ? 'cell-sem-' + indM : ''}">${window.UI.pct(r[col.key], col.key === 'margin_pct' ? 1 : 0)}</td>`;
+        return `<td class="num ${indM ? 'cell-sem-' + indM : ''}">${window.UI.pct(r[col.key], col.key.includes('margin') ? 1 : 0)}</td>`;
+      }
+
+      // 15b. Sensibilidad al precio (marca "estimación" hasta acumular 90 días de foto diaria)
+      if (col.key === 'price_sensitivity') {
+        const val = r.price_sensitivity || 'Sin datos';
+        return `<td>${window.UI.esc(val)}${r.price_sensitivity_is_estimate ? ' <span class="pill">estimación</span>' : ''}</td>`;
       }
 
       // 16. Celda genérica (informativa, editable o protegida)
@@ -1181,7 +1253,14 @@
               if (Array.isArray(found.columns) && found.columns.length) this.state.visibleCols = new Set(found.columns);
               if (found.group_by !== undefined) this.state.groupBy = found.group_by || '';
               if (Array.isArray(found.sort)) this.state.sort = found.sort;
-              this.renderAll();
+              else if (found.sort_by) this.state.sort = [{ key: found.sort_by, dir: found.sort_dir === 'desc' ? 'desc' : 'asc' }];
+              this.state.unexhibitedOnly = Boolean(found.filters && found.filters.unexhibited_only);
+              if (this.state.unexhibitedOnly) {
+                this.state.openBlocks.add('Exhibición');
+                this.state.visibleCols.add('days_without_display');
+              }
+              this.state.page = 1;
+              this.loadData();
             }
           }
         });
@@ -1379,6 +1458,13 @@
           return;
         }
 
+        const exhibirBtn = e.target.closest('.js-exhibir-btn');
+        if (exhibirBtn) {
+          const pid = exhibirBtn.getAttribute('data-pid');
+          await this.openExhibirOptionsModal(pid);
+          return;
+        }
+
         const actBtn = e.target.closest('.js-row-action');
         if (actBtn) {
           const row = this._rowById.get(String(actBtn.getAttribute('data-pid')));
@@ -1388,6 +1474,8 @@
             await this.commitEdit([{ product_id: row.id, field: 'order_qty', value: row.suggested_order_qty || 1 }]);
           } else if (lower.includes('liberaci') || lower.includes('precio') || lower.includes('descuento')) {
             window.App.navigate('promociones', { product_id: row.id });
+          } else if (lower === 'exhibir') {
+            await this.openExhibirOptionsModal(row.id);
           } else if (lower.includes('exhibir') || lower.includes('mover')) {
             window.App.navigate('tiendas', { product_id: row.id });
           } else {
@@ -1772,6 +1860,52 @@
           });
         },
       });
+    },
+
+    async openExhibirOptionsModal(productId) {
+      try {
+        const res = await window.API.getProductExhibirOptions(productId);
+        const stores = Array.isArray(res && res.eligible_stores) ? res.eligible_stores : [];
+        const canExchange = window.App.hasRole(['gerente_tienda', 'gerente_comercial', 'direccion']);
+        window.App.openModal({
+          title: `Exhibir · ${res.name || res.sku || productId}`,
+          bodyHtml: `
+            <div class="row-gap" style="margin-bottom:8px;">
+              ${res.days_without_display !== undefined && res.days_without_display !== null ? `<strong>${window.UI.num(res.days_without_display, 0)} días sin exhibirse</strong>` : ''}
+              ${res.unexhibited_variant ? `<span class="pill">${window.UI.esc(res.unexhibited_variant)}</span>` : ''}
+              ${res.unexhibited_qty !== undefined ? `<span class="pill">Existencia: ${window.UI.num(res.unexhibited_qty, 0)}</span>` : ''}
+            </div>
+            ${
+              stores.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Tienda</th><th>Regla</th><th class="num">Espacio libre</th>${canExchange ? '<th>Acción</th>' : ''}</tr></thead>
+                    <tbody>${stores
+                      .map((st) => `<tr>
+                        <td><strong>${window.UI.esc(st.store_name || st.name)}</strong></td>
+                        <td><span class="pill">${window.UI.esc(st.obligation || st.requirement || st.rule || (st.is_mandatory ? 'Obligatoria' : 'Permitida'))}</span></td>
+                        <td class="num">${window.UI.num(st.free_slots ?? st.available_space ?? 0, 0)}</td>
+                        ${canExchange ? `<td><button type="button" class="btn btn-xs btn-primary js-exh-go-store" data-sid="${window.UI.esc(st.store_id || st.id)}">Proponer en intercambio</button></td>` : ''}
+                      </tr>`)
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="empty-state"><div class="empty-state-title">Sin tiendas con espacio disponible</div></div>'
+            }
+          `,
+          footerHtml: '<button type="button" class="btn" id="exh-close">Cerrar</button>',
+          onBind: (d) => {
+            d.querySelector('#exh-close').addEventListener('click', () => window.App.closeModal());
+            d.querySelectorAll('.js-exh-go-store').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                const sid = btn.getAttribute('data-sid');
+                window.App.closeModal();
+                window.App.navigate('tiendas', { store_id: sid, tab: 'intercambios', in_product_id: productId });
+              });
+            });
+          },
+        });
+      } catch (err) {
+        window.App.toast(err.message, 'error');
+      }
     },
 
     openNewProductModal() {

@@ -11,6 +11,8 @@
     state: {
       selectedStoreId: null,
       tab: 'mi_piso', // mi_piso | sugeridos | intercambios | comparar
+      preselectInProductId: null,
+      inSearch: '',
       data: null,
       compareData: null,
     },
@@ -20,6 +22,7 @@
       this._navToken = navToken;
       if (params && params.store_id) this.state.selectedStoreId = params.store_id;
       if (params && params.tab) this.state.tab = params.tab;
+      if (params && params.in_product_id) this.state.preselectInProductId = params.in_product_id;
       await this.loadStoreData();
     },
 
@@ -137,14 +140,17 @@
       });
 
       const body = c.querySelector('#st-body');
-      if (this.state.tab === 'mi_piso') this.renderMiPiso(body, myFloor, cedisAvail, selStore);
+      const bodegaUnex = Array.isArray(d.store_bodega_unexhibited) ? d.store_bodega_unexhibited : [];
+      if (this.state.tab === 'mi_piso') this.renderMiPiso(body, myFloor, cedisAvail, selStore, bodegaUnex);
       else if (this.state.tab === 'sugeridos') this.renderSugeridos(body, sugOut, sugIn, topMissing, selStore);
-      else if (this.state.tab === 'intercambios') this.renderIntercambios(body, exchanges, myFloor, cedisAvail, selStore);
+      else if (this.state.tab === 'intercambios') this.renderIntercambios(body, exchanges, myFloor, cedisAvail, selStore, d.unattended_red_unexhibited_count);
       else if (this.state.tab === 'comparar') this.renderComparar(body);
     },
 
-    renderMiPiso(el, myFloor, cedisAvail, selStore) {
+    renderMiPiso(el, myFloor, cedisAvail, selStore, bodegaUnex) {
       const canMove = window.App.hasRole(['gerente_tienda', 'gerente_comercial', 'direccion', 'almacen']);
+      const isStore = window.App.isStoreManager();
+      const bodList = Array.isArray(bodegaUnex) ? bodegaUnex : [];
       el.innerHTML = `
         <div class="stack-md">
           <div class="row-between">
@@ -175,6 +181,7 @@
                             <span>Venta tienda: <strong>${window.UI.num(p.store_sales_units ?? p.sales_6m_units ?? 0, 0)}</strong></span>
                             <span>Descuento: <strong>${window.UI.pct(p.current_discount_pct)}</strong></span>
                             <span>Respaldo bodega/CEDIS: <strong>${window.UI.num(p.backup_qty ?? 0, 0)}</strong></span>
+                            ${p.store_bodega_unexhibited_days !== undefined && p.store_bodega_unexhibited_days !== null && Number(p.store_bodega_unexhibited_days) > 0 ? `<span>En bodega sin pasar a piso: <strong>${window.UI.num(p.store_bodega_unexhibited_days, 0)} días</strong></span>` : ''}
                           </div>
                           ${
                             canMove
@@ -191,8 +198,71 @@
                 </div>`
               : '<div class="empty-state"><div class="empty-state-title">Sin productos registrados en piso</div></div>'
           }
+
+          ${
+            bodList.length
+              ? `<div class="card">
+                  <div class="card-header">
+                    <h3 class="card-title">En bodega de tienda sin pasar a piso</h3>
+                    <span class="pill">${window.UI.num(bodList.length, 0)} productos</span>
+                  </div>
+                  <div class="data-table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Producto</th>
+                          <th class="num">Piezas en bodega</th>
+                          <th class="num">Días en bodega sin pasar a piso</th>
+                          ${!isStore ? '<th class="money">Dinero detenido (costo sin IVA)</th>' : ''}
+                          ${canMove ? '<th>Acción</th>' : ''}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${bodList
+                          .map((b) => {
+                            const bpid = b.product_id || b.id;
+                            const bdays = b.store_bodega_unexhibited_days ?? b.days_in_store_bodega ?? b.days_without_display;
+                            const bCol = window.UI.semColor(b.unexhibited_color || (Number(bdays) >= 60 ? 'rojo' : Number(bdays) >= 30 ? 'ambar' : 'verde'));
+                            return `<tr>
+                              <td>
+                                <button type="button" class="prod-name-btn js-st-open" data-pid="${window.UI.esc(bpid)}">${window.UI.esc(b.name || b.product_name || b.sku)}</button>
+                                <div class="prod-sku">${window.UI.esc(b.sku || '')}</div>
+                              </td>
+                              <td class="num">${window.UI.num(b.bodega_qty ?? b.qty ?? 0, 0)}</td>
+                              <td class="num">${window.UI.semBadge(bCol, `${window.UI.num(bdays, 0)} días${b.unexhibited_variant ? ' · ' + b.unexhibited_variant : ''}`)}</td>
+                              ${!isStore ? `<td class="money">${window.UI.money(b.store_bodega_unexhibited_money_stopped ?? b.unexhibited_money_stopped, 'costo')}</td>` : ''}
+                              ${canMove ? `<td><button type="button" class="btn btn-xs btn-primary js-bod-put-floor" data-pid="${window.UI.esc(bpid)}" data-name="${window.UI.esc(b.name || b.sku)}">Poner en piso</button></td>` : ''}
+                            </tr>`;
+                          })
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : ''
+          }
         </div>
       `;
+
+      el.querySelectorAll('.js-bod-put-floor').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pid = btn.getAttribute('data-pid');
+          const name = btn.getAttribute('data-name');
+          const ok = await window.App.confirmIrreversible({
+            title: 'Poner en piso',
+            summaryHtml: `Se creará el traslado interno de Bodega a Piso para <strong>${window.UI.esc(name)}</strong> en ${window.UI.esc(selStore.name)}.`,
+            confirmLabel: 'Poner en piso',
+          });
+          if (!ok) return;
+          try {
+            await window.API.moveFloor({ product_id: pid, store_id: selStore.id, action: 'poner_en_piso', qty: 1, reason: 'Entrada a exhibición desde bodega de tienda' });
+            window.App.toast('Producto puesto en piso.', 'success');
+            this.loadStoreData();
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
 
       el.querySelectorAll('.js-st-open').forEach((b) => {
         b.addEventListener('click', () => window.App.openProductDrawer(b.getAttribute('data-pid'), []));
@@ -320,6 +390,7 @@
     },
 
     renderSugeridos(el, sugOut, sugIn, topMissing) {
+      const isStore = window.App.isStoreManager();
       el.innerHTML = `
         <div class="stack-md">
           <div class="two-col-grid">
@@ -334,7 +405,7 @@
                             ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
                             <div>
                               <strong>${window.UI.esc(it.name)}</strong>
-                              <div class="muted" style="">${window.UI.esc(it.reason || '')}</div>
+                              <div class="muted">${window.UI.esc(it.reason || '')}</div>
                             </div>
                           </div>
                         </div>`
@@ -349,17 +420,27 @@
               ${
                 sugIn.length
                   ? `<div class="stack-sm">${sugIn
-                      .map(
-                        (it) => `<div style="padding:10px;border:1px solid var(--border);border-radius:8px;">
+                      .map((it) => {
+                        const dwd = it.days_without_display;
+                        const uCol = window.UI.semColor(it.unexhibited_color || 'verde');
+                        const bodDays = it.store_bodega_unexhibited_days;
+                        return `<div style="padding:10px;border:1px solid var(--border);border-radius:8px;">
                           <div class="row-gap">
                             ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
-                            <div>
-                              <strong>${window.UI.esc(it.name)}</strong>
-                              <div class="muted" style="">${window.UI.esc(it.reason || '')}</div>
+                            <div style="flex:1;min-width:0;">
+                              <div class="row-between">
+                                <strong>${window.UI.esc(it.name)}</strong>
+                                ${dwd !== null && dwd !== undefined ? window.UI.semBadge(uCol, `${window.UI.num(dwd, 0)} días sin exhibirse${it.unexhibited_variant ? ' · ' + it.unexhibited_variant : ''}`) : ''}
+                              </div>
+                              <div class="muted">${window.UI.esc(it.reason || '')}</div>
+                              <div class="row-gap" style="margin-top:4px;">
+                                ${bodDays !== null && bodDays !== undefined ? `<span class="pill">Bodega tienda: ${window.UI.num(bodDays, 0)} días</span>` : ''}
+                                ${!isStore && it.unexhibited_money_stopped !== undefined && it.unexhibited_money_stopped !== null ? `<span class="pill">${window.UI.moneyInline(it.unexhibited_money_stopped, 'costo')}</span>` : ''}
+                              </div>
                             </div>
                           </div>
-                        </div>`
-                      )
+                        </div>`;
+                      })
                       .join('')}</div>`
                   : '<div class="muted">Sin sugeridos de entrada esta semana.</div>'
               }
@@ -392,16 +473,43 @@
       `;
     },
 
-    renderIntercambios(el, exchanges, myFloor, cedisAvail, selStore) {
+    renderIntercambios(el, exchanges, myFloor, cedisAvail, selStore, unattendedRedCount) {
       const canSubmit = window.App.hasRole(['gerente_tienda', 'gerente_comercial', 'direccion']);
       const canApprove = window.App.canApproveRole('gerente_comercial');
+      const formatInOption = (p) => {
+        const dwd = p.days_without_display;
+        const dwdTxt = dwd !== null && dwd !== undefined ? ` · ${window.UI.num(dwd, 0)} d sin exhibirse${p.unexhibited_variant ? ' (' + p.unexhibited_variant + ')' : ''}` : '';
+        const bodTxt = p.store_bodega_unexhibited_days !== null && p.store_bodega_unexhibited_days !== undefined ? ` · Bodega: ${window.UI.num(p.store_bodega_unexhibited_days, 0)} d` : '';
+        return `${p.name} (${p.sku})${dwdTxt}${bodTxt}`;
+      };
+
+      const renderInOptions = (query) => {
+        const q = (query || '').trim().toLowerCase();
+        const filtered = q
+          ? cedisAvail.filter((p) => `${p.name || ''} ${p.sku || ''}`.toLowerCase().includes(q))
+          : cedisAvail;
+        return filtered
+          .map((p) => {
+            const pid = p.product_id || p.id;
+            const sel = this.state.preselectInProductId && String(pid) === String(this.state.preselectInProductId) ? 'selected' : '';
+            return `<option value="${window.UI.esc(pid)}" ${sel}>${window.UI.esc(formatInOption(p))}</option>`;
+          })
+          .join('');
+      };
 
       el.innerHTML = `
         <div class="stack-md">
           ${
             canSubmit
               ? `<div class="card">
-                  <div class="card-header"><h3 class="card-title">Nueva solicitud de intercambio</h3></div>
+                  <div class="card-header">
+                    <h3 class="card-title">Nueva solicitud de intercambio</h3>
+                    ${
+                      unattendedRedCount !== undefined && unattendedRedCount !== null
+                        ? window.UI.semBadge(unattendedRedCount > 0 ? 'rojo' : 'verde', `${window.UI.num(unattendedRedCount, 0)} en rojo sin exhibirse sin atender`)
+                        : ''
+                    }
+                  </div>
                   <div class="three-col-grid">
                     <div class="field-group">
                       <label for="ex-out">Sale de piso</label>
@@ -411,10 +519,10 @@
                       </select>
                     </div>
                     <div class="field-group">
-                      <label for="ex-in">Entra a piso (permitido con existencia)</label>
-                      <select id="ex-in">
-                        ${cedisAvail.map((p) => `<option value="${window.UI.esc(p.product_id || p.id)}">${window.UI.esc(p.name)} (${window.UI.esc(p.sku)})</option>`).join('')}
-                      </select>
+                      <label for="ex-in-search">Buscar producto que entra</label>
+                      <input type="search" id="ex-in-search" value="${window.UI.esc(this.state.inSearch || '')}">
+                      <label for="ex-in" style="margin-top:6px;">Entra a piso (días en almacén sin exhibirse)</label>
+                      <select id="ex-in">${renderInOptions(this.state.inSearch)}</select>
                     </div>
                     <div class="field-group">
                       <label for="ex-reason">Motivo</label>
@@ -433,16 +541,18 @@
             ${
               exchanges.length
                 ? `<div class="data-table-wrap"><table class="data-table">
-                    <thead><tr><th>Folio</th><th>Tienda</th><th>Sale</th><th>Entra</th><th>Motivo</th><th>Estado</th>${canApprove ? '<th>Acción</th>' : ''}</tr></thead>
+                    <thead><tr><th>Folio</th><th>Tienda</th><th>Sale</th><th>Entra</th><th>Motivo</th><th class="num">Rojos sin atender</th><th>Estado</th>${canApprove ? '<th>Acción</th>' : ''}</tr></thead>
                     <tbody>${exchanges
                       .map((ex) => {
                         const isPending = ['enviada', 'pendiente', 'submitted'].includes(String(ex.status || '').toLowerCase());
+                        const unatt = ex.unattended_red_unexhibited_count;
                         return `<tr>
                           <td>#${window.UI.esc(ex.id)}</td>
                           <td>${window.UI.esc(ex.store_name || '')}</td>
                           <td>${window.UI.esc(ex.out_product_name || '—')}</td>
                           <td>${window.UI.esc(ex.in_product_name || '—')}</td>
                           <td>${window.UI.esc(ex.reason || '')}</td>
+                          <td class="num">${unatt !== undefined && unatt !== null ? (unatt > 0 ? window.UI.semBadge('rojo', String(unatt)) : window.UI.semBadge('verde', '0')) : '—'}</td>
                           <td><span class="pill">${window.UI.esc(ex.status)}</span></td>
                           ${
                             canApprove
@@ -465,6 +575,15 @@
           </div>
         </div>
       `;
+
+      const inSearchEl = el.querySelector('#ex-in-search');
+      const inSelEl = el.querySelector('#ex-in');
+      if (inSearchEl && inSelEl) {
+        inSearchEl.addEventListener('input', () => {
+          this.state.inSearch = inSearchEl.value;
+          inSelEl.innerHTML = renderInOptions(this.state.inSearch);
+        });
+      }
 
       const subBtn = el.querySelector('#btn-submit-ex');
       if (subBtn) {

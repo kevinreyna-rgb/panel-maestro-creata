@@ -72,7 +72,10 @@ def compute_analytics_reports(
         clean_12m_rows = [
             {**r, "peak_class": peaks_cls_by_id.get(r.get("peak_id"))}
             for r in sd["sales_rows"]
-            if r["channel"] == "Tienda" and not r["is_return"] and r["sale_date"] >= cutoff_365
+            if r["channel"] == "Tienda"
+            and not r["is_return"]
+            and (r.get("order_status") or "") != "Informativo"
+            and r["sale_date"] >= cutoff_365
         ]
     else:
         clean_12m_rows = rows_to_dicts(
@@ -82,11 +85,30 @@ def compute_analytics_reports(
                 FROM sales_history sh
                 LEFT JOIN sales_peaks sp ON sp.id = sh.peak_id
                 WHERE sh.channel = 'Tienda' AND sh.is_return = 0
+                  AND COALESCE(sh.order_status, '') != 'Informativo'
                   AND sh.sale_date >= date(?, '-365 days')
                 """,
                 (as_of.isoformat(),),
             ).fetchall()
         )
+    iva_div = 1.0 + float(params("iva_rate") or 0.16)
+    base_max = float(params("base_discount_max_pct"))
+    agg_min = float(params("aggressive_discount_min_pct"))
+
+    # Distribución real de descuentos (Complemento 11 dic Sec. 3 pág. 4)
+    disc_dist_totals = {"sin_descuento": 0.0, "hasta_25": 0.0, "entre_25_y_35": 0.0, "desde_35": 0.0}
+    disc_dist_by_cat: Dict[str, Dict[str, float]] = defaultdict(
+        lambda: {"sin_descuento": 0.0, "hasta_25": 0.0, "entre_25_y_35": 0.0, "desde_35": 0.0, "total_units": 0.0, "disc_num": 0.0}
+    )
+    disc_dist_by_store: Dict[int, Dict[str, float]] = defaultdict(
+        lambda: {"sin_descuento": 0.0, "hasta_25": 0.0, "entre_25_y_35": 0.0, "desde_35": 0.0, "total_units": 0.0, "disc_num": 0.0}
+    )
+    disc_dist_by_month: Dict[str, Dict[str, float]] = defaultdict(
+        lambda: {"sin_descuento": 0.0, "hasta_25": 0.0, "entre_25_y_35": 0.0, "desde_35": 0.0, "total_units": 0.0, "disc_num": 0.0}
+    )
+    disc_valid_units_total = 0.0
+    disc_weighted_num_total = 0.0
+
     folio_products: Dict[str, set] = defaultdict(set)
     for sr in clean_12m_rows:
         if sr.get("peak_class") in ("Proyecto", "Atípico", "Sin clasificar"):
@@ -95,9 +117,49 @@ def compute_analytics_reports(
         if pid not in products_by_id:
             continue
         p = products_by_id[pid]
-        sid = sr["store_id"]
+        sid = sr.get("store_id")
         u = float(sr["units"] or 0.0)
-        rev = u * float(sr["net_price_unit"] or 0.0)
+        if u <= 0:
+            continue
+        iva_factor = (1.0 / iva_div) if sr.get("price_includes_iva") else 1.0
+        rev = u * float(sr["net_price_unit"] or 0.0) * iva_factor
+
+        # Distribución de descuentos válidos (solo discount_valid = 1)
+        if sr.get("discount_valid", 1) == 1 and sr.get("discount_pct") is not None:
+            dp = float(sr["discount_pct"])
+            if dp <= 0.001:
+                bkt = "sin_descuento"
+            elif dp <= base_max:
+                bkt = "hasta_25"
+            elif dp < agg_min:
+                bkt = "entre_25_y_35"
+            else:
+                bkt = "desde_35"
+            disc_dist_totals[bkt] += u
+            disc_valid_units_total += u
+            disc_weighted_num_total += u * dp
+
+            cat_d = disc_dist_by_cat[p["category"]]
+            cat_d[bkt] += u
+            cat_d["total_units"] += u
+            cat_d["disc_num"] += u * dp
+
+            ym = str(sr["sale_date"])[:7]
+            m_d = disc_dist_by_month[ym]
+            m_d[bkt] += u
+            m_d["total_units"] += u
+            m_d["disc_num"] += u * dp
+
+            if sid is not None and sid in stores:
+                st_d = disc_dist_by_store[sid]
+                st_d[bkt] += u
+                st_d["total_units"] += u
+                st_d["disc_num"] += u * dp
+
+        if sr.get("folio"):
+            folio_products[sr["folio"]].add(pid)
+        if sid is None or sid not in stores:
+            continue
         store_total_rev[sid] += rev
         store_cat_sales[sid][p["category"]] += rev
         for ch in json_list(p.get("characteristics_json")):
@@ -105,7 +167,6 @@ def compute_analytics_reports(
         lp = float(p.get("list_price") or 0.0)
         band = "Económico (<$10k)" if lp < 10000 else ("Medio ($10k–$35k)" if lp < 35000 else "Alto (>$35k)")
         store_price_band[sid][band] += rev
-        folio_products[sr["folio"]].add(pid)
 
     store_patterns_items = []
     top_store_name = ""
@@ -153,10 +214,14 @@ def compute_analytics_reports(
     # === 2. Sensibilidad al precio ===
     sens_counts = defaultdict(int)
     sens_items = []
+    sens_estimated_count = 0
     for pid, d in disc_by_prod.items():
         p = products_by_id[pid]
         lbl = d.get("price_sensitivity", "Sin datos")
         sens_counts[lbl] += 1
+        is_est = bool(d.get("price_sensitivity_is_estimate", False)) and lbl != "Sin datos"
+        if is_est:
+            sens_estimated_count += 1
         if lbl != "Sin datos":
             sens_items.append({
                 "product_id": pid,
@@ -164,6 +229,8 @@ def compute_analytics_reports(
                 "name": p["name"],
                 "category": p["category"],
                 "sensitivity": lbl,
+                "is_estimate": is_est,
+                "source": d.get("price_sensitivity_source", "sin_datos"),
                 "pct_change_per_5pp": d.get("sensitivity_pct_per_5pp"),
                 "current_discount_pct": d.get("current_discount_pct"),
                 "suggested_discount_pct": d.get("suggested_discount_pct"),
@@ -178,10 +245,14 @@ def compute_analytics_reports(
         "medium_sensitivity_count": sens_counts["Media"],
         "low_sensitivity_count": sens_counts["Baja"],
         "no_data_count": sens_counts["Sin datos"],
+        "estimated_count": sens_estimated_count,
+        "has_estimated_sensitivity": sens_estimated_count > 0,
+        "snapshot_days_available": disc_result.get("snapshot_days_available", 0),
         "items": sens_items[:30],
         "recommendation": (
             f"Evitar subir descuento en {sens_counts['Baja']} producto(s) con sensibilidad Baja; "
-            f"concentrar promociones en los {sens_counts['Alta']} de sensibilidad Alta."
+            f"concentrar promociones en los {sens_counts['Alta']} de sensibilidad Alta"
+            + (" (primera estimación mensual mientras se acumulan 90 días de foto diaria)." if sens_estimated_count > 0 else ".")
         ),
         "panel_filter": {"price_sensitivity": "Baja"},
     }
@@ -203,17 +274,67 @@ def compute_analytics_reports(
             "category": p["category"],
             "units_12m_clean": s["units_12m_clean"],
             "units_12m_base": s["units_12m_base_discount"],
+            "units_12m_mid": s.get("units_12m_mid_discount", 0.0),
             "units_12m_aggressive": s["units_12m_aggressive_discount"],
             "aggressive_share_pct": agg_pct,
             "avg_discount_12m": s["avg_discount_12m"],
             "rotation_label": s["rotation_label"],
         })
     eff_items.sort(key=lambda x: (-x["aggressive_share_pct"], -x["units_12m_aggressive"]))
+
+    def _pct_dist(bucket_map: Dict[str, float], tot: float) -> Dict[str, float]:
+        if tot <= 0:
+            return {"sin_descuento_pct": 0.0, "hasta_25_pct": 0.0, "entre_25_y_35_pct": 0.0, "desde_35_pct": 0.0}
+        return {
+            "sin_descuento_pct": round(bucket_map["sin_descuento"] / tot * 100.0, 1),
+            "hasta_25_pct": round(bucket_map["hasta_25"] / tot * 100.0, 1),
+            "entre_25_y_35_pct": round(bucket_map["entre_25_y_35"] / tot * 100.0, 1),
+            "desde_35_pct": round(bucket_map["desde_35"] / tot * 100.0, 1),
+        }
+
+    discount_distribution = {
+        "valid_units_12m": round(disc_valid_units_total, 1),
+        "weighted_avg_discount_pct": round(disc_weighted_num_total / disc_valid_units_total, 1) if disc_valid_units_total > 0 else 0.0,
+        "overall": _pct_dist(disc_dist_totals, disc_valid_units_total),
+        "by_category": sorted(
+            [
+                {
+                    "category": cat_k,
+                    "units": round(v["total_units"], 1),
+                    "avg_discount_pct": round(v["disc_num"] / v["total_units"], 1) if v["total_units"] > 0 else 0.0,
+                    **_pct_dist(v, v["total_units"]),
+                }
+                for cat_k, v in disc_dist_by_cat.items()
+            ],
+            key=lambda x: -x["units"],
+        ),
+        "by_store": [
+            {
+                "store_id": sid_k,
+                "store_name": stores[sid_k]["name"],
+                "units": round(v["total_units"], 1),
+                "avg_discount_pct": round(v["disc_num"] / v["total_units"], 1) if v["total_units"] > 0 else 0.0,
+                **_pct_dist(v, v["total_units"]),
+            }
+            for sid_k, v in sorted(disc_dist_by_store.items())
+            if sid_k in stores
+        ],
+        "by_month": [
+            {
+                "month": ym_k,
+                "units": round(v["total_units"], 1),
+                "avg_discount_pct": round(v["disc_num"] / v["total_units"], 1) if v["total_units"] > 0 else 0.0,
+                **_pct_dist(v, v["total_units"]),
+            }
+            for ym_k, v in sorted(disc_dist_by_month.items())
+        ],
+    }
     report_efecto = {
         "key": "efecto_descuento",
         "title": "Efecto del descuento",
         "question": "¿En qué meses un producto rotó por su descuento y no por sí mismo?",
         "discount_dependent_count": disc_dep_count,
+        "discount_distribution": discount_distribution,
         "items": eff_items[:30],
         "recommendation": (
             f"Revisar precio de lista o salida en {disc_dep_count} producto(s) que dependen de descuento agresivo (≥35%); "
@@ -336,10 +457,14 @@ def compute_analytics_reports(
         "panel_filter": {"alert": "Sobrestock"},
     }
 
-    # === 7. Rentabilidad del inventario (GMROI) ===
+    # === 7. Rentabilidad del inventario (GMROI) y ventas bajo costo ===
     gmroi_by_cat: Dict[str, Dict[str, float]] = defaultdict(lambda: {"margin_12m": 0.0, "inv_cost": 0.0})
     gmroi_by_sup: Dict[str, Dict[str, float]] = defaultdict(lambda: {"margin_12m": 0.0, "inv_cost": 0.0})
     gmroi_products = []
+    below_cost_items = []
+    below_cost_total_lines = 0
+    below_cost_total_units = 0.0
+    below_cost_total_loss = 0.0
     for pid, p in products_by_id.items():
         s = sales_by_prod[pid]
         r = repl_by_prod[pid]
@@ -359,11 +484,32 @@ def compute_analytics_reports(
             "category": cat,
             "supplier_name": sname,
             "margin_12m_mxn": round(m12, 2),
+            "real_margin_pct_12m": s.get("real_margin_pct_12m"),
+            "real_margin_landed_pct_12m": s.get("real_margin_landed_pct_12m"),
             "inventory_cost_mxn": round(inv_c, 2),
             "gmroi": gmroi,
             "performance_label": s["performance_label"],
         })
+        bc_lines = int(s.get("below_cost_lines_12m") or 0)
+        if bc_lines > 0:
+            bc_u = float(s.get("below_cost_units_12m") or 0.0)
+            bc_loss = float(s.get("below_cost_loss_mxn_12m") or 0.0)
+            below_cost_total_lines += bc_lines
+            below_cost_total_units += bc_u
+            below_cost_total_loss += bc_loss
+            below_cost_items.append({
+                "product_id": pid,
+                "sku": p["sku"],
+                "name": p["name"],
+                "category": cat,
+                "supplier_name": sname,
+                "lines_12m": bc_lines,
+                "units_12m": round(bc_u, 1),
+                "loss_mxn_12m": round(bc_loss, 2),
+                "real_margin_pct_12m": s.get("real_margin_pct_12m"),
+            })
     gmroi_products.sort(key=lambda x: -x["gmroi"])
+    below_cost_items.sort(key=lambda x: (-x["loss_mxn_12m"], -x["lines_12m"]))
     cat_gmroi_list = sorted(
         [
             {
@@ -394,10 +540,18 @@ def compute_analytics_reports(
         "question": "¿Cuánto margen genera cada peso invertido en inventario, por categoría, proveedor y producto?",
         "by_category": cat_gmroi_list,
         "by_supplier": sup_gmroi_list,
+        "below_cost_sales": {
+            "total_lines": below_cost_total_lines,
+            "total_units": round(below_cost_total_units, 1),
+            "total_loss_mxn": round(below_cost_total_loss, 2),
+            "products_affected": len(below_cost_items),
+            "items": below_cost_items[:30],
+        },
         "items": gmroi_products[:30],
         "recommendation": (
             f"Priorizar capital hacia {cat_gmroi_list[0]['category']} (GMROI {cat_gmroi_list[0]['gmroi']:.2f}x) "
             f"y reducir inventario en categorías con retorno menor a 1.0x."
+            + (f" Revisar {below_cost_total_lines} línea(s) vendidas bajo costo." if below_cost_total_lines > 0 else "")
             if cat_gmroi_list
             else "Sin datos suficientes de inventario."
         ),
@@ -448,7 +602,9 @@ def compute_analytics_reports(
         sup_perf[sid] = {
             "supplier_id": sid,
             "supplier_name": sup["name"],
-            "origin": sup["origin"],
+            "origin": sup.get("origin") or "Sin definir",
+            "supplier_type": sup.get("supplier_type") or "Producto",
+            "conditions_status": sup.get("conditions_status") or "OK",
             "orders_total": 0,
             "orders_received": 0,
             "orders_on_time": 0,
@@ -507,6 +663,8 @@ def compute_analytics_reports(
             "supplier_id": sp["supplier_id"],
             "supplier_name": sp["supplier_name"],
             "origin": sp["origin"],
+            "supplier_type": sp["supplier_type"],
+            "conditions_status": sp["conditions_status"],
             "orders_total": sp["orders_total"],
             "orders_received": sp["orders_received"],
             "on_time_pct": ot_pct,

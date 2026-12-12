@@ -203,6 +203,26 @@ def _step_mcp_only(db_path: Path) -> Dict[str, Any]:
     }
 
 
+def _step_paso2(
+    db_path: Path,
+    *,
+    suppliers_file: Optional[str] = None,
+    sales_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    from connectors.paso2_readonly import load_paso2_all
+
+    t0 = time.monotonic()
+    _ensure_structural_bootstrap(db_path)
+    res = load_paso2_all(
+        db_path=db_path,
+        suppliers_xlsx_path=suppliers_file,
+        sales_source_path=sales_file,
+        triggered_by="sync_cli_paso2",
+    )
+    res["elapsed_sec"] = round(time.monotonic() - t0, 2)
+    return res
+
+
 def _step_photos() -> Dict[str, Any]:
     t0 = time.monotonic()
     st = _refresh_photos_in_ram(force=True)
@@ -284,6 +304,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enriquece campos faltantes desde MCP-REPOCITORIO y fotos Drive sin llamar a SMueblería.",
     )
     parser.add_argument(
+        "--paso2",
+        action="store_true",
+        help="Carga 100%% solo lectura de Paso 2 (69 proveedores reales + historia de ventas con descuento).",
+    )
+    parser.add_argument(
+        "--paso2-sales-file",
+        default=None,
+        help="Ruta opcional (.xlsx/.csv) para ventas Paso 2 (si se omite, lee Google Sheets readonly).",
+    )
+    parser.add_argument(
+        "--paso2-suppliers-file",
+        default=None,
+        help="Ruta opcional (.xlsx) para proveedores Paso 2 (por defecto usa Referencias/Paso 2).",
+    )
+    parser.add_argument(
         "--photos",
         action="store_true",
         help="Refresca los índices en RAM de Google Drive Cotizacipón y MCP-REPOCITORIO (0 copias).",
@@ -319,10 +354,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_users = bool(args.users or args.all)
     run_sources = bool(args.sources or args.all)
     run_mcp_only = bool(args.mcp_only and not run_sources)
+    run_paso2 = bool(args.paso2 or args.paso2_sales_file or args.paso2_suppliers_file)
     run_photos = bool(args.photos)
     run_recompute = bool(args.recompute or args.all)
 
-    if not any((run_users, run_sources, run_mcp_only, run_photos, run_recompute)):
+    if not any((run_users, run_sources, run_mcp_only, run_paso2, run_photos, run_recompute)):
         parser.print_help()
         return 2
 
@@ -421,6 +457,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             report["steps"]["mcp_only"] = {"status": "error", "error": err_msg}
             has_fatal_error = True
             _log(f"  ERROR en --mcp-only: {err_msg}")
+
+    if run_paso2:
+        _log("[sync_cli] Paso 2: cargando 69 proveedores reales e historia de ventas con descuento (solo lectura)...")
+        try:
+            p2_res = _step_paso2(
+                db_path,
+                suppliers_file=args.paso2_suppliers_file,
+                sales_file=args.paso2_sales_file,
+            )
+            report["steps"]["paso2"] = p2_res
+            sup_s = p2_res.get("suppliers") or {}
+            sal_s = p2_res.get("sales") or {}
+            _log(
+                f"  OK: {sup_s.get('total_loaded', 0)} proveedores "
+                f"(OK={sup_s.get('ok_count', 0)}, Pendiente={sup_s.get('pending_count', 0)}) · "
+                f"{sal_s.get('loaded_rows', 0)} ventas Paso 2 "
+                f"(${sal_s.get('loaded_sum_precio', 0):,.2f}, {p2_res['elapsed_sec']}s)"
+            )
+        except Exception as exc:
+            err_msg = f"paso2: {type(exc).__name__}: {str(exc)[:220]}"
+            report["errors"].append(err_msg)
+            report["steps"]["paso2"] = {"status": "error", "error": err_msg}
+            has_fatal_error = True
+            _log(f"  ERROR en --paso2: {err_msg}")
 
     if run_photos:
         _log("[sync_cli] 3/4 Refrescando índice de fotos en RAM (Google Drive Cotizacipón + MCP-REPOCITORIO)...")

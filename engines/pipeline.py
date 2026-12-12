@@ -60,6 +60,9 @@ TABLE_DETAIL_ONLY_KEYS = frozenset({
     "exhibition_status_by_store_id",
     "inventory_by_location",
     "open_orders",
+    "historical_list_prices",
+    "floor_display_events",
+    "eligible_display_stores",
 })
 
 # Cachés en memoria de proceso sincronizadas sin escanear `panel_cache` completo
@@ -149,6 +152,7 @@ def strip_row_for_table(row: Dict[str, Any]) -> Dict[str, Any]:
                     "store_code": sv.get("store_code"),
                     "store_name": sv.get("store_name"),
                     "allowed": sv.get("allowed"),
+                    "obligation": sv.get("obligation"),
                     "state": sv.get("state"),
                     "floor_qty": sv.get("floor_qty", 0),
                     "warehouse_qty": sv.get("warehouse_qty", 0),
@@ -307,6 +311,19 @@ def _load_shared_data(conn: sqlite3.Connection) -> Dict[str, Any]:
         ).fetchall()
     )
 
+    try:
+        floor_display_events = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT product_id, store_id, event_type, event_date, qty_after, notes, source
+                FROM floor_display_events
+                ORDER BY event_date DESC, id DESC
+                """
+            ).fetchall()
+        )
+    except sqlite3.OperationalError:
+        floor_display_events = []
+
     return {
         "products": products,
         "products_by_id": products_by_id,
@@ -323,6 +340,7 @@ def _load_shared_data(conn: sqlite3.Connection) -> Dict[str, Any]:
         "sales_rows": sales_rows,
         "snap_rows": snap_rows,
         "open_po_lines": open_po_lines,
+        "floor_display_events": floor_display_events,
     }
 
 
@@ -441,7 +459,9 @@ def recompute_all(
         cat = p["category"]
         s_info = sales_by_prod[pid]
         d_info = disc_pass1["by_product"][pid]
+        r_p1 = repl_pass1["by_product"][pid]
         st_map = exh_state["store_status_by_product"].get(pid, {})
+        unexh_p = exh_state.get("unexhibited_by_product", {}).get(pid, {})
         allowed_names = [s["store_name"] for s in st_map.values() if s["allowed"]]
         exhibited_names = [s["store_name"] for s in st_map.values() if s["state"] == "En piso"]
         disp = displacement_map.get(pid, {})
@@ -461,6 +481,10 @@ def recompute_all(
             "last_price_change_label": d_info.get("last_price_change_label"),
             "allowed_stores": allowed_names,
             "exhibited_stores": exhibited_names,
+            "days_without_display": unexh_p.get("days_without_display"),
+            "unexhibited_qty": unexh_p.get("unexhibited_qty", 0),
+            "unexhibited_variant": unexh_p.get("unexhibited_variant"),
+            "cedis_available": r_p1.get("cedis_available", 0),
             "best_store_name": s_info.get("best_store_name"),
             "best_store_monthly_rate": s_info.get("best_store_monthly_rate", 0.0),
             "stockout_days_6m": s_info.get("stockout_days_6m", 0),
@@ -518,19 +542,30 @@ def recompute_all(
         conn.execute("SELECT COUNT(*) FROM comments_tasks WHERE entry_type = 'tarea' AND status != 'cerrada'").fetchone()[0]
     )
 
+    floor_events_by_prod: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for ev in sd.get("floor_display_events") or []:
+        if len(floor_events_by_prod[ev["product_id"]]) < 50:
+            floor_events_by_prod[ev["product_id"]].append(ev)
+
+    store_occ_free_slots: Dict[Tuple[int, str], int] = {}
+    for sid_o, occ_list in exh_state.get("store_occupation", {}).items():
+        for oc in occ_list:
+            store_occ_free_slots[(sid_o, oc["category"])] = int(oc.get("free_slots") or 0)
+
     panel_rows: List[Dict[str, Any]] = []
     panel_by_prod: Dict[int, Dict[str, Any]] = {}
 
     for p in products:
         pid = p["id"]
         cat = p["category"]
-        sup = suppliers.get(p["supplier_id"], {"name": "", "origin": "nacional"})
+        sup = suppliers.get(p["supplier_id"], {"name": "", "origin": None})
         sc_info = subcats_table.get(p.get("top_subcategory_id"), {})
         s_info = sales_by_prod[pid]
         r_info = repl_result["by_product"][pid]
         d_info = disc_result["by_product"][pid]
         comm_info = commercial_by_prod[pid]
         st_status = exh_state["store_status_by_product"].get(pid, {})
+        unexh_info = exh_state.get("unexhibited_by_product", {}).get(pid, {})
 
         why_repl = adapter.format_replenishment_why(
             {
@@ -587,6 +622,35 @@ def recompute_all(
         allowed_names = [s["store_name"] for s in st_status.values() if s["allowed"]]
         on_floor_names = [s["store_name"] for s in st_status.values() if s["state"] == "En piso"]
         dns_by_store = {s["store_code"]: s["days_on_floor_no_sale"] for s in st_status.values()}
+        eligible_display_stores = [
+            {
+                "store_id": s["store_id"],
+                "store_code": s["store_code"],
+                "store_name": s["store_name"],
+                "obligation": s["obligation"],
+                "state": s["state"],
+                "free_slots": store_occ_free_slots.get((s["store_id"], cat), 0),
+            }
+            for s in st_status.values()
+            if s["allowed"] and s["state"] != "En piso"
+        ]
+
+        if (
+            (sup.get("conditions_status") or "OK") == "Pendiente"
+            or sup.get("payment_advance_pct") is None
+            or sup.get("payment_delivery_pct") is None
+            or sup.get("payment_credit_pct") is None
+        ):
+            sup_terms_str = "Pendiente"
+        else:
+            adv_p = int(round(float(sup.get("payment_advance_pct") or 0)))
+            del_p = int(round(float(sup.get("payment_delivery_pct") or 0)))
+            crd_p = int(round(float(sup.get("payment_credit_pct") or 0)))
+            crd_d = int(round(float(sup.get("credit_days") or 0)))
+            ev_lbl = sup.get("credit_event_label")
+            sup_terms_str = f"{adv_p}% ant / {del_p}% ent / {crd_p}% créd ({crd_d}d)"
+            if ev_lbl and crd_p > 0:
+                sup_terms_str = f"{sup_terms_str} · {ev_lbl}"
 
         row_obj = {
             "id": pid,
@@ -603,12 +667,13 @@ def recompute_all(
             "collection": p.get("collection_name") or "",
             "supplier_id": p["supplier_id"],
             "supplier_name": sup.get("name", ""),
-            "supplier_type": sup.get("origin", "nacional"),
-            "supplier_payment_terms": (
-                f"{int(sup.get('payment_advance_pct', 0))}% ant / "
-                f"{int(sup.get('payment_delivery_pct', 0))}% ent / "
-                f"{int(sup.get('payment_credit_pct', 0))}% créd ({sup.get('credit_days', 0)}d)"
-            ),
+            "supplier_type": sup.get("origin") or "Sin definir",
+            "supplier_origin": sup.get("origin"),
+            "supplier_kind": sup.get("supplier_type") or "Producto",
+            "supplier_currency": sup.get("currency"),
+            "supplier_conditions_status": sup.get("conditions_status") or "OK",
+            "supplier_credit_event": sup.get("credit_event_label"),
+            "supplier_payment_terms": sup_terms_str,
             "status": p["status"],
             "formats": json_list(p.get("allowed_formats_json")),
             "format": ", ".join(json_list(p.get("allowed_formats_json"))),
@@ -636,15 +701,27 @@ def recompute_all(
             # Semáforo y alertas
             "semaphore": sem_data["overall"],
             "indicators": sem_data["indicators"],
+            "unexhibited_semaphore": sem_data["unexhibited_semaphore"],
             "alerts": sem_data["alerts"],
             "alert_names": sem_data["alert_names"],
-            # Exhibición
+            # Exhibición y "Días en almacén sin exhibirse" (Complemento 11 dic Sec. 2)
             "exhibition_stores_allowed": allowed_names,
             "exhibition_stores_on_floor": on_floor_names,
             "exhibition_status_by_store": {s["store_code"]: s for s in st_status.values()},
             "exhibition_status_by_store_id": st_status,
             "days_on_floor_by_store": dns_by_store,
             "days_on_floor_no_sale": exh_state["max_days_no_sale_by_product"].get(pid, 0),
+            "unexhibited_applies": bool(unexh_info.get("applies", False)),
+            "days_without_display": unexh_info.get("days_without_display"),
+            "unexhibited_variant": unexh_info.get("unexhibited_variant"),
+            "unexhibited_no_prior_history": unexh_info.get("unexhibited_no_prior_history", False),
+            "unexhibited_qty": unexh_info.get("unexhibited_qty", 0),
+            "unexhibited_money_stopped": unexh_info.get("unexhibited_money_stopped", 0.0),
+            "unexhibited_color": unexh_info.get("unexhibited_color", "gris"),
+            "unexhibited_action": unexh_info.get("unexhibited_action", "Ninguna"),
+            "store_bodega_unexhibited_days": unexh_info.get("store_bodega_unexhibited_days", {}),
+            "eligible_display_stores": eligible_display_stores,
+            "floor_display_events": floor_events_by_prod.get(pid, []),
             "trial_evaluation": exh_state["trial_eval_by_product"].get(pid),
             "substitute_comparison": exh_state["substitute_comparisons"].get(pid),
             # Venta (mensual, NUNCA diaria)
@@ -655,10 +732,19 @@ def recompute_all(
             "units_6m_clean": s_info["units_6m_clean"],
             "units_12m_clean": s_info["units_12m_clean"],
             "units_6m_base_discount": s_info["units_6m_base_discount"],
+            "units_6m_mid_discount": s_info.get("units_6m_mid_discount", 0.0),
             "units_6m_aggressive_discount": s_info["units_6m_aggressive_discount"],
+            "units_12m_mid_discount": s_info.get("units_12m_mid_discount", 0.0),
             "avg_discount_6m": s_info["avg_discount_6m"],
             "margin_generated_6m": s_info["margin_generated_6m"],
             "margin_generated_12m": s_info["margin_generated_12m"],
+            "real_margin_after_discount_pct": s_info.get("real_margin_pct_12m"),
+            "real_margin_landed_pct": s_info.get("real_margin_landed_pct_12m"),
+            "below_cost_units_12m": s_info.get("below_cost_units_12m", 0.0),
+            "below_cost_lines_12m": s_info.get("below_cost_lines_12m", 0),
+            "below_cost_loss_mxn_12m": s_info.get("below_cost_loss_mxn_12m", 0.0),
+            "list_price_changed": s_info.get("list_price_changed", False),
+            "historical_list_prices": s_info.get("historical_list_prices"),
             "b2b_units_12m": s_info["b2b_units_12m"],
             "pieces_per_month_exhibited_6m": s_info["pieces_per_month_exhibited_6m"],
             "pieces_per_month_exhibited_12m": s_info["pieces_per_month_exhibited_12m"],
@@ -745,6 +831,8 @@ def recompute_all(
             "discount_edited": d_info["discount_edited"],
             "dynamic_suggested_discount_pct": d_info["dynamic_suggested_discount_pct"],
             "price_sensitivity": d_info["price_sensitivity"],
+            "price_sensitivity_is_estimate": d_info.get("price_sensitivity_is_estimate", False),
+            "price_sensitivity_source": d_info.get("price_sensitivity_source", "sin_datos"),
             "rezagado_days": d_info["rezagado_days"],
             "why_discount": why_disc,
             # Calidad / Certificación / Extras
@@ -795,6 +883,16 @@ def recompute_all(
     top_stockout_count = sum(1 for row in panel_rows if row["is_top"] and row["available_today"] <= 0)
     certified_pct = _compute_certification_pct(products, suppliers)
     overdue_90_count = sum(1 for o in repl_result["overdue_orders"] if o["over_90_days"])
+    unexh_red_days = int(params("unexhibited_red_days"))
+    unexhibited_60d_rows = [
+        row for row in panel_rows
+        if row.get("unexhibited_applies") and row.get("days_without_display") is not None and row["days_without_display"] >= unexh_red_days
+    ]
+    unexhibited_60d_count = len(unexhibited_60d_rows)
+    unexhibited_60d_cost_mxn = round(
+        sum(float(row.get("unexhibited_money_stopped") or 0.0) for row in unexhibited_60d_rows),
+        2,
+    )
 
     summary_kpis = {
         "as_of_date": as_of.isoformat(),
@@ -809,6 +907,8 @@ def recompute_all(
         "overdue_90_orders_count": overdue_90_count,
         "unclassified_peaks_count": analytics_result["reports"]["picos_proyectos"]["unclassified_count"],
         "open_tasks_count": open_tasks_count,
+        "unexhibited_60d_count": unexhibited_60d_count,
+        "unexhibited_60d_cost_mxn": unexhibited_60d_cost_mxn,
     }
 
     bundle = {
@@ -1087,7 +1187,8 @@ def get_product_detail(conn: sqlite3.Connection, product_id: int) -> Optional[Di
                    MAX(CASE WHEN sh.units > 0 AND sh.is_return = 0 THEN sh.sale_date END) AS last_dt
             FROM stores st
             LEFT JOIN sales_history sh ON sh.store_id = st.id AND sh.product_id = ?
-                AND sh.channel = 'Tienda' AND sh.sale_date >= ?
+                AND sh.channel = 'Tienda' AND COALESCE(sh.order_status, '') != 'Informativo'
+                AND sh.sale_date >= ?
             WHERE st.active = 1
             GROUP BY st.id
             """,
@@ -1164,6 +1265,114 @@ def get_product_detail(conn: sqlite3.Connection, product_id: int) -> Optional[Di
             },
             "uncertified_fields": base_row.get("uncertified_fields", []),
         }
+
+    # 6. Historial de piso (`floor_display_events`) para la ficha (Complemento 11 dic Sec. 2 pág. 3)
+    if "floor_display_events" not in base_row:
+        try:
+            ev_rows = rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT product_id, store_id, event_type, event_date, qty_after, notes, source
+                    FROM floor_display_events
+                    WHERE product_id = ?
+                    ORDER BY event_date DESC, id DESC
+                    LIMIT 50
+                    """,
+                    (product_id,),
+                ).fetchall()
+            )
+            base_row["floor_display_events"] = ev_rows
+        except sqlite3.OperationalError:
+            base_row["floor_display_events"] = []
+
+    # 7. Historial de precios de lista detectados en ventas históricas (Complemento 11 dic Sec. 3 pág. 4)
+    if "historical_list_prices" not in base_row:
+        lp_rows = conn.execute(
+            """
+            SELECT substr(sale_date, 1, 7) AS ym,
+                   AVG(CASE WHEN COALESCE(price_includes_iva, 0) = 1 THEN list_price_unit / ? ELSE list_price_unit END) AS avg_lp
+            FROM sales_history
+            WHERE product_id = ? AND is_return = 0 AND COALESCE(order_status, '') != 'Informativo'
+              AND COALESCE(discount_valid, 1) = 1
+              AND list_price_unit IS NOT NULL AND list_price_unit > 0
+            GROUP BY ym
+            ORDER BY ym
+            """,
+            (1.0 + float(params("iva_rate") or 0.16), product_id),
+        ).fetchall()
+        if lp_rows:
+            series = [{"month": r["ym"], "list_price": round(float(r["avg_lp"]), 2)} for r in lp_rows]
+            vals = [x["list_price"] for x in series]
+            first_lp, last_lp = vals[0], vals[-1]
+            chg_pct = round(((last_lp - first_lp) / first_lp * 100.0), 1) if first_lp > 0 else 0.0
+            base_row["historical_list_prices"] = {
+                "min_price": min(vals),
+                "max_price": max(vals),
+                "first_price": first_lp,
+                "latest_price": last_lp,
+                "changed": abs(chg_pct) >= 2.0,
+                "change_pct": chg_pct,
+                "series": series,
+            }
+        else:
+            base_row["historical_list_prices"] = None
+
+    # 8. Tiendas permitidas elegibles para exhibirlo con espacio disponible (Complemento 11 dic Sec. 2 pág. 3)
+    if "eligible_display_stores" not in base_row:
+        cat = base_row.get("category") or ""
+        cap_by_store = {
+            int(r["store_id"]): int(r["capacity_pieces"] or 0)
+            for r in conn.execute(
+                "SELECT store_id, capacity_pieces FROM store_capacities WHERE category = ?",
+                (cat,),
+            ).fetchall()
+        }
+        occ_by_store = {
+            int(r["store_id"]): int(round(float(r["occ"] or 0.0)))
+            for r in conn.execute(
+                """
+                SELECT l.store_id, SUM(ib.qty_physical) AS occ
+                FROM inventory_balances ib
+                JOIN locations l ON l.id = ib.location_id
+                JOIN products p ON p.id = ib.product_id
+                WHERE l.location_type = 'store_floor' AND l.store_id IS NOT NULL
+                  AND p.archived = 0 AND p.category = ? AND ib.qty_physical > 0
+                GROUP BY l.store_id
+                """,
+                (cat,),
+            ).fetchall()
+        }
+        rsv_by_store = {
+            int(r["store_id"]): int(r["cnt"] or 0)
+            for r in conn.execute(
+                """
+                SELECT er.store_id, COUNT(*) AS cnt
+                FROM exhibition_reservations er
+                JOIN products p ON p.id = er.product_id
+                WHERE er.status = 'apartado' AND p.category = ?
+                GROUP BY er.store_id
+                """,
+                (cat,),
+            ).fetchall()
+        }
+        st_dict = base_row.get("exhibition_status_by_store") or {}
+        elig = []
+        for s in st_dict.values():
+            if isinstance(s, dict) and s.get("allowed") and s.get("state") != "En piso":
+                sid_s = int(s["store_id"])
+                cap_s = cap_by_store.get(sid_s, 0)
+                occ_s = occ_by_store.get(sid_s, 0)
+                rsv_s = rsv_by_store.get(sid_s, 0)
+                free_s = max(0, cap_s - occ_s - rsv_s) if cap_s > 0 else 0
+                elig.append({
+                    "store_id": sid_s,
+                    "store_code": s.get("store_code"),
+                    "store_name": s.get("store_name"),
+                    "obligation": s.get("obligation"),
+                    "state": s.get("state"),
+                    "free_slots": free_s,
+                })
+        base_row["eligible_display_stores"] = elig
 
     return base_row
 
@@ -1307,7 +1516,7 @@ def recompute_products_incremental(
         cat = p["category"]
         affected_cats.add(cat)
         row = dict(existing_cache_rows[pid])
-        sup = suppliers.get(p["supplier_id"], {"name": row.get("supplier_name", ""), "origin": row.get("supplier_type", "nacional")})
+        sup = suppliers.get(p["supplier_id"], {"name": row.get("supplier_name", ""), "origin": row.get("supplier_origin")})
         costs = compute_product_costs(p, sup, params)
 
         old_order_cost = float(row.get("order_cost") or 0.0)
@@ -1373,7 +1582,22 @@ def recompute_products_incremental(
             "next_discount_pct": next_disc,
             "next_margin_pct": next_margin,
             "discount_edited": p.get("manual_discount_pct") is not None,
+            "unexhibited_applies": (
+                False
+                if p["status"] in ("Bajo pedido", "Baja", "Sustituto")
+                else bool(row.get("unexhibited_applies", False))
+            ),
         })
+        if p["status"] in ("Bajo pedido", "Baja", "Sustituto"):
+            row.update({
+                "days_without_display": None,
+                "unexhibited_variant": None,
+                "unexhibited_no_prior_history": False,
+                "unexhibited_qty": 0,
+                "unexhibited_money_stopped": 0.0,
+                "unexhibited_color": "gris",
+                "unexhibited_action": "Ninguna",
+            })
         updated_rows[pid] = row
 
     # Persistir solo las filas modificadas en `panel_cache`

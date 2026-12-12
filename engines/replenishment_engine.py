@@ -338,24 +338,27 @@ def compute_replenishment_engine(
         if costs["freight_pct_uncertified"]:
             uncertified_fields.append("porcentaje de flete")
 
-        # Tiempo de entrega (real medido si existe, si no producto + flete proveedor)
+        # Tiempo de entrega (real medido si existe; si no, días producto -> respaldo proveedor -> default + flete proveedor)
         default_prod_d = int(params("default_production_days", category=cat, supplier=sup_name))
         if p.get("production_days") is not None:
             prod_days = int(p["production_days"])
             if not _is_field_certified(p.get("certified_fields_json"), "production_days"):
                 uncertified_fields.append("días de producción")
+        elif sup.get("production_days_backup") is not None:
+            prod_days = int(sup["production_days_backup"])
+            uncertified_fields.append("días de producción")
         else:
             prod_days = default_prod_d
             uncertified_fields.append("días de producción")
 
-        origin = sup.get("origin", "nacional")
+        origin = sup.get("origin") or "nacional"
         default_fd = int(
             params("default_freight_days_importado" if origin == "importado" else "default_freight_days_nacional",
                    category=cat, supplier=sup_name)
         )
         if sup.get("freight_days") is not None:
             freight_days = int(sup["freight_days"])
-            if not _is_field_certified(sup.get("certified_fields_json"), "freight_days"):
+            if sup.get("freight_certified") == 0 or not _is_field_certified(sup.get("certified_fields_json"), "freight_days"):
                 uncertified_fields.append("días de flete")
         else:
             freight_days = default_fd
@@ -802,8 +805,9 @@ def compute_replenishment_engine(
             {
                 "supplier_id": sid,
                 "supplier_name": sup["name"],
-                "origin": sup["origin"],
-                "currency": sup.get("currency", "MXN"),
+                "origin": sup.get("origin") or "nacional",
+                "currency": sup.get("currency") or "Sin definir",
+                "conditions_status": sup.get("conditions_status") or "OK",
                 "lines_count": 0,
                 "total_units": 0,
                 "merchandise_cost": 0.0,

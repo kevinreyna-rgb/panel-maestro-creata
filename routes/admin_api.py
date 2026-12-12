@@ -1816,3 +1816,339 @@ def update_communication_preferences():
     conn.commit()
     invalidate_caches()
     return json_ok({"ok": True, "preferences": normalized}, user)
+
+
+# ---------------------------------------------------------------------------
+# Proveedores y condiciones comerciales reales (Paso 2 — Complemento 11 dic)
+# ---------------------------------------------------------------------------
+
+CREDIT_EVENT_LABEL_TO_TRIGGER: Dict[str, str] = {
+    "Factura emitida": "factura",
+    "Entregada a la fletera": "embarque",
+    "Recibida en CEDIS": "recepcion",
+    "Producción terminada": "produccion_terminada",
+    "Día 28 del mes de la operación": "dia_28_mes",
+}
+
+VALID_CREDIT_TRIGGERS = {
+    "orden",
+    "embarque",
+    "recepcion",
+    "factura",
+    "produccion_terminada",
+    "dia_28_mes",
+}
+
+
+def _can_edit_suppliers(conn, user: Dict[str, Any]) -> bool:
+    if is_system_owner(user) or user["role"] in ("compras", "direccion"):
+        return True
+    if get_field_access_for_user(conn, user, "supplier_payment_terms")["editable"]:
+        return True
+    if get_field_access_for_user(conn, user, "supplier_freight")["editable"]:
+        return True
+    return False
+
+
+def _serialize_supplier_row(r: sqlite3.Row) -> Dict[str, Any]:
+    d = dict(r)
+    return {
+        "id": d["id"],
+        "code": d["code"],
+        "name": d["name"],
+        "sales_system_name": d.get("sales_system_name"),
+        "legal_name": d.get("legal_name"),
+        "contact_name": d.get("contact_name"),
+        "rfc": d.get("rfc"),
+        "email": d.get("email"),
+        "phone": d.get("phone"),
+        "supplier_type": d.get("supplier_type") or "Producto",
+        "origin": d.get("origin"),
+        "currency": d.get("currency"),
+        "payment_advance_pct": d.get("payment_advance_pct"),
+        "payment_delivery_pct": d.get("payment_delivery_pct"),
+        "payment_credit_pct": d.get("payment_credit_pct"),
+        "credit_days": d.get("credit_days"),
+        "payment_trigger_event": d.get("payment_trigger_event"),
+        "credit_event_label": d.get("credit_event_label"),
+        "production_days_backup": d.get("production_days_backup"),
+        "freight_pct": d.get("freight_pct"),
+        "freight_days": d.get("freight_days"),
+        "freight_certified": bool(d.get("freight_certified", 0)),
+        "measured_lead_time_days": d.get("measured_lead_time_days"),
+        "container_cbm_capacity": d.get("container_cbm_capacity"),
+        "conditions_status": d.get("conditions_status") or "OK",
+        "notes": d.get("notes") or "",
+        "active": bool(d.get("active", 1)),
+    }
+
+
+@admin_bp.route("/api/config/suppliers", methods=["GET"])
+@auth_required("configuracion")
+def list_suppliers():
+    """Devuelve los proveedores reales de Paso 2 (`active = 1` por defecto = 69 oficiales), preservando NULL sin inventar."""
+    conn = get_db()
+    user = g.current_user
+    include_inactive = request.args.get("include_inactive", "0").strip().lower() in ("1", "true", "si")
+    can_edit = _can_edit_suppliers(conn, user)
+
+    def _build():
+        where_sql = "" if include_inactive else "WHERE active = 1"
+        rows = conn.execute(
+            f"""
+            SELECT id, code, name, sales_system_name, legal_name, contact_name, rfc, email, phone,
+                   supplier_type, origin, currency, payment_advance_pct, payment_delivery_pct,
+                   payment_credit_pct, credit_days, payment_trigger_event, credit_event_label,
+                   production_days_backup, freight_pct, freight_days, freight_certified,
+                   measured_lead_time_days, container_cbm_capacity, conditions_status, notes, active
+            FROM suppliers
+            {where_sql}
+            ORDER BY CASE WHEN conditions_status = 'Pendiente' THEN 1 ELSE 0 END, LOWER(name) ASC
+            """
+        ).fetchall()
+        suppliers_out = [_serialize_supplier_row(r) for r in rows]
+        return {
+            "suppliers": suppliers_out,
+            "total": len(suppliers_out),
+            "can_edit": can_edit,
+            "credit_event_options": list(CREDIT_EVENT_LABEL_TO_TRIGGER.keys()),
+        }
+
+    return cached_json_ok(
+        f"config_suppliers:{int(include_inactive)}",
+        _build,
+        user,
+        conn=conn,
+        extra_stamp=can_edit,
+    )
+
+
+def _opt_float(val: Any, field_label: str) -> Any:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        raise ValidationSecurityError(f"Valor numérico inválido para {field_label}.")
+
+
+def _opt_int(val: Any, field_label: str) -> Any:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return int(round(float(val)))
+    except (ValueError, TypeError):
+        raise ValidationSecurityError(f"Valor entero inválido para {field_label}.")
+
+
+def _opt_str(val: Any) -> Any:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+@admin_bp.route("/api/config/suppliers", methods=["POST"])
+@auth_required("configuracion")
+def save_supplier():
+    """Actualiza y/o certifica condiciones comerciales de un proveedor (protegido: contraseña + motivo)."""
+    conn = get_db()
+    user = g.current_user
+    if not _can_edit_suppliers(conn, user):
+        raise PermissionDeniedError(
+            "Tu rol no tiene permiso para editar condiciones comerciales de proveedores."
+        )
+
+    data = request.get_json(silent=True) or {}
+    if not verify_personal_password(user, data.get("password")):
+        raise AuthenticationFailedError("Contraseña personal incorrecta para editar proveedor.")
+    cleaned_reason = validate_reason(data.get("reason"))
+
+    sup_id = data.get("id")
+    if not sup_id:
+        raise ValidationSecurityError("Falta el identificador del proveedor (id).")
+
+    existing = conn.execute("SELECT * FROM suppliers WHERE id = ?", (int(sup_id),)).fetchone()
+    if not existing:
+        raise ValidationSecurityError("Proveedor no encontrado.")
+    ex = dict(existing)
+
+    # Normalizar y validar campos preservando NULL (0 datos inventados)
+    supplier_type = _opt_str(data.get("supplier_type")) if "supplier_type" in data else ex.get("supplier_type")
+    supplier_type = supplier_type or "Producto"
+    if supplier_type not in ("Producto", "Servicio"):
+        raise ValidationSecurityError("Tipo de proveedor inválido: usa Producto o Servicio.")
+
+    origin = _opt_str(data.get("origin")) if "origin" in data else ex.get("origin")
+    if origin is not None:
+        origin = origin.lower()
+        if origin not in ("nacional", "importado"):
+            raise ValidationSecurityError("Origen inválido: usa nacional, importado o vacío.")
+
+    currency = _opt_str(data.get("currency")) if "currency" in data else ex.get("currency")
+    if currency is not None:
+        currency = currency.upper()
+        if currency not in ("MXN", "USD"):
+            raise ValidationSecurityError("Moneda inválida: usa MXN, USD o vacío.")
+
+    adv = _opt_float(data.get("payment_advance_pct"), "% Anticipo") if "payment_advance_pct" in data else ex.get("payment_advance_pct")
+    deliv = _opt_float(data.get("payment_delivery_pct"), "% Liquidación") if "payment_delivery_pct" in data else ex.get("payment_delivery_pct")
+    cred = _opt_float(data.get("payment_credit_pct"), "% Crédito") if "payment_credit_pct" in data else ex.get("payment_credit_pct")
+    credit_days = _opt_int(data.get("credit_days"), "Días de crédito") if "credit_days" in data else ex.get("credit_days")
+    prod_backup = _opt_int(data.get("production_days_backup"), "Días de producción respaldo") if "production_days_backup" in data else ex.get("production_days_backup")
+    freight_pct = _opt_float(data.get("freight_pct"), "% Gastos de traída") if "freight_pct" in data else ex.get("freight_pct")
+    freight_days = _opt_int(data.get("freight_days"), "Días de flete") if "freight_days" in data else ex.get("freight_days")
+    freight_certified = (
+        (1 if data.get("freight_certified") else 0)
+        if "freight_certified" in data
+        else int(ex.get("freight_certified") or 0)
+    )
+
+    for lbl, num_val in (
+        ("% Anticipo", adv),
+        ("% Liquidación", deliv),
+        ("% Crédito", cred),
+        ("Días de crédito", credit_days),
+        ("Días prod. respaldo", prod_backup),
+        ("% Gastos de traída", freight_pct),
+        ("Días de flete", freight_days),
+    ):
+        if num_val is not None and num_val < 0:
+            raise ValidationSecurityError(f"{lbl} no puede ser negativo.")
+
+    credit_event_label = (
+        _opt_str(data.get("credit_event_label"))
+        if "credit_event_label" in data
+        else ex.get("credit_event_label")
+    )
+    if "payment_trigger_event" in data:
+        trigger = _opt_str(data.get("payment_trigger_event"))
+        if trigger is not None and trigger not in VALID_CREDIT_TRIGGERS:
+            raise ValidationSecurityError(f"Evento de crédito inválido: {trigger}")
+    elif "credit_event_label" in data:
+        trigger = CREDIT_EVENT_LABEL_TO_TRIGGER.get(credit_event_label or "", None)
+    else:
+        trigger = ex.get("payment_trigger_event")
+
+    conditions_status = (
+        _opt_str(data.get("conditions_status"))
+        if "conditions_status" in data
+        else (ex.get("conditions_status") or "OK")
+    )
+    if conditions_status not in ("OK", "Pendiente"):
+        raise ValidationSecurityError("Validación inválida: usa OK o Pendiente.")
+
+    if conditions_status == "OK":
+        if adv is None or deliv is None or cred is None:
+            raise ValidationSecurityError(
+                "Para marcar condiciones como OK debes capturar % Anticipo, % Liquidación y % Crédito (o dejar Validación en Pendiente)."
+            )
+        if round(adv + deliv + cred, 2) != 100.0:
+            raise ValidationSecurityError(
+                f"La suma de % Anticipo + % Liquidación + % Crédito debe ser 100% (actual: {round(adv + deliv + cred, 2)}%)."
+            )
+
+    sales_system_name = _opt_str(data.get("sales_system_name")) if "sales_system_name" in data else ex.get("sales_system_name")
+    legal_name = _opt_str(data.get("legal_name")) if "legal_name" in data else ex.get("legal_name")
+    contact_name = _opt_str(data.get("contact_name")) if "contact_name" in data else ex.get("contact_name")
+    rfc = _opt_str(data.get("rfc")) if "rfc" in data else ex.get("rfc")
+    email_sup = _opt_str(data.get("email")) if "email" in data else ex.get("email")
+    phone_sup = _opt_str(data.get("phone")) if "phone" in data else ex.get("phone")
+    notes = str(data.get("notes") or "").strip() if "notes" in data else (ex.get("notes") or "")
+
+    # Actualizar marcas de certificación si corresponde
+    try:
+        cert_map = json.loads(ex.get("certified_fields_json") or "{}")
+        if not isinstance(cert_map, dict):
+            cert_map = {}
+    except Exception:
+        cert_map = {}
+    if freight_certified:
+        cert_map["freight"] = {"by": user["username"], "at": now_iso()}
+    elif "freight_certified" in data and not freight_certified:
+        cert_map.pop("freight", None)
+
+    conn.execute(
+        """
+        UPDATE suppliers
+        SET sales_system_name = ?, legal_name = ?, contact_name = ?, rfc = ?,
+            email = ?, phone = ?, supplier_type = ?, origin = ?, currency = ?,
+            payment_advance_pct = ?, payment_delivery_pct = ?, payment_credit_pct = ?,
+            credit_days = ?, payment_trigger_event = ?, credit_event_label = ?,
+            production_days_backup = ?, freight_pct = ?, freight_days = ?,
+            freight_certified = ?, conditions_status = ?, notes = ?,
+            certified_fields_json = ?
+        WHERE id = ?
+        """,
+        (
+            sales_system_name,
+            legal_name,
+            contact_name,
+            rfc,
+            email_sup,
+            phone_sup,
+            supplier_type,
+            origin,
+            currency,
+            adv,
+            deliv,
+            cred,
+            credit_days,
+            trigger,
+            credit_event_label,
+            prod_backup,
+            freight_pct,
+            freight_days,
+            freight_certified,
+            conditions_status,
+            notes,
+            json.dumps(cert_map, ensure_ascii=False),
+            int(sup_id),
+        ),
+    )
+
+    old_audit = {
+        "origin": ex.get("origin"),
+        "currency": ex.get("currency"),
+        "payment": [ex.get("payment_advance_pct"), ex.get("payment_delivery_pct"), ex.get("payment_credit_pct")],
+        "credit_days": ex.get("credit_days"),
+        "credit_event_label": ex.get("credit_event_label"),
+        "production_days_backup": ex.get("production_days_backup"),
+        "freight_pct": ex.get("freight_pct"),
+        "freight_days": ex.get("freight_days"),
+        "freight_certified": bool(ex.get("freight_certified", 0)),
+        "conditions_status": ex.get("conditions_status"),
+    }
+    new_audit = {
+        "origin": origin,
+        "currency": currency,
+        "payment": [adv, deliv, cred],
+        "credit_days": credit_days,
+        "credit_event_label": credit_event_label,
+        "production_days_backup": prod_backup,
+        "freight_pct": freight_pct,
+        "freight_days": freight_days,
+        "freight_certified": bool(freight_certified),
+        "conditions_status": conditions_status,
+    }
+    record_audit(
+        conn,
+        user=user,
+        entity_type="supplier",
+        entity_id=int(sup_id),
+        field_name="supplier_conditions",
+        old_value=old_audit,
+        new_value=new_audit,
+        reason=cleaned_reason,
+    )
+    conn.commit()
+    trigger_recompute(conn)
+
+    fresh = conn.execute("SELECT * FROM suppliers WHERE id = ?", (int(sup_id),)).fetchone()
+    return json_ok(
+        {
+            "ok": True,
+            "supplier": _serialize_supplier_row(fresh) if fresh else None,
+        },
+        user,
+    )

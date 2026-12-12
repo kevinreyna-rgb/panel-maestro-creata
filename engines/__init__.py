@@ -57,6 +57,9 @@ AUXILIARY_PARAMETERS: List[Tuple[str, str, str, str, str, str, str, str]] = [
     ("commercial_analysis_stock_boost_pct", "global", "*", "15.0", "float", "Ajuste resurtido — Limitado por existencia", "Porcentaje de refuerzo al nivel objetivo cuando el análisis marca Limitado por existencia.", "%"),
     ("commercial_analysis_discount_damp_pct", "global", "*", "20.0", "float", "Ajuste resurtido — Depende del descuento", "Porcentaje de reducción al nivel objetivo cuando el análisis marca Depende del descuento.", "%"),
     ("imported_freight_components_pct", "global", "*", '{"flete_maritimo":45.0,"arancel":25.0,"agente_aduanal":15.0,"logistica_nacional":15.0}', "json", "Desglose de gastos de traída importados", "Distribución porcentual (suma 100%) de los gastos de traída en importados (55% sobre mercancía): flete marítimo, arancel, agente aduanal y logística nacional.", "%"),
+    ("unexhibited_amber_days", "global", "*", "30", "int", "Días sin exhibirse — umbral ámbar", "Días en almacén con existencia y sin piso para marcar ámbar y proponer intercambio.", "días"),
+    ("unexhibited_red_days", "global", "*", "60", "int", "Días sin exhibirse — umbral rojo", "Días en almacén con existencia y sin piso para marcar rojo y mostrar botón Exhibir.", "días"),
+    ("floor_counter_boot_date", "global", "*", "2026-12-12", "str", "Fecha de arranque del contador sin exhibir", "Fecha inicial del contador de días en almacén sin exhibirse para productos sin historia previa.", "fecha"),
 ]
 
 
@@ -194,21 +197,31 @@ def compute_product_costs(
     - Importado: el costo registrado del producto YA incluye gastos de traída (55% sobre mercancía);
       no se vuelve a sumar al margen, pero se separa en `merchandise_cost = cost / (1 + freight_pct/100)`
       y `freight_cost = cost - merchandise_cost` para el calendario de pagos.
+    - Proveedores con `origin=NULL` o `supplier_type='Servicio'` o `freight_pct=NULL` se manejan
+      sin inventar datos certificados (usan respaldo configurable y se marcan `freight_pct_uncertified=True`).
     """
     cat = product.get("category")
     sup_name = supplier.get("name")
-    origin = supplier.get("origin", "nacional")
+    origin_raw = supplier.get("origin")
+    origin = origin_raw if origin_raw in ("nacional", "importado") else "nacional"
+    sup_type = supplier.get("supplier_type") or "Producto"
     raw_cost = float(product.get("cost") or 0.0)
     list_price = float(product.get("list_price") or 0.0)
 
-    if origin == "importado":
+    if sup_type == "Servicio":
+        default_fpct = 0.0
+    elif origin == "importado":
         default_fpct = float(params("default_freight_pct_importado", category=cat, supplier=sup_name))
     else:
         default_fpct = float(params("default_freight_pct_nacional", category=cat, supplier=sup_name))
 
-    freight_pct = float(supplier["freight_pct"]) if supplier.get("freight_pct") is not None else default_fpct
-    freight_pct_uncertified = supplier.get("freight_pct") is None or not _is_field_certified(
-        supplier.get("certified_fields_json"), "freight_pct"
+    has_explicit_fpct = supplier.get("freight_pct") is not None
+    freight_pct = float(supplier["freight_pct"]) if has_explicit_fpct else default_fpct
+    freight_cert_flag = supplier.get("freight_certified")
+    freight_pct_uncertified = (
+        (not has_explicit_fpct)
+        or (freight_cert_flag is not None and not bool(freight_cert_flag))
+        or (freight_cert_flag is None and not _is_field_certified(supplier.get("certified_fields_json"), "freight_pct"))
     )
 
     if origin == "importado":
@@ -224,7 +237,8 @@ def compute_product_costs(
 
     markup = (list_price / supplier_cost_for_margin) if supplier_cost_for_margin > 0 else 0.0
     return {
-        "origin": origin,
+        "origin": origin_raw or origin,
+        "origin_raw": origin_raw,
         "freight_pct": round(freight_pct, 2),
         "freight_pct_uncertified": freight_pct_uncertified,
         "supplier_cost": round(supplier_cost_for_margin, 2),

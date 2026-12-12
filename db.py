@@ -256,28 +256,54 @@ CREATE TABLE IF NOT EXISTS characteristics_catalog (
     created_at TEXT NOT NULL
 );
 
--- 6. Proveedores
+-- 6. Proveedores (soporta Paso 2: 69 proveedores reales, condiciones Pendiente con NULL y sin datos bancarios)
 CREATE TABLE IF NOT EXISTS suppliers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL UNIQUE,
-    origin TEXT NOT NULL CHECK (origin IN ('nacional', 'importado')),
-    currency TEXT NOT NULL DEFAULT 'MXN' CHECK (currency IN ('MXN', 'USD')),
+    sales_system_name TEXT,
+    legal_name TEXT,
+    contact_name TEXT,
+    rfc TEXT,
+    email TEXT,
+    phone TEXT,
+    supplier_type TEXT NOT NULL DEFAULT 'Producto'
+        CHECK (supplier_type IN ('Producto', 'Servicio')),
+    origin TEXT CHECK (origin IS NULL OR origin IN ('nacional', 'importado')),
+    currency TEXT CHECK (currency IS NULL OR currency IN ('MXN', 'USD')),
     freight_days INTEGER,
     freight_pct REAL,
-    payment_advance_pct REAL NOT NULL DEFAULT 50.0,
-    payment_delivery_pct REAL NOT NULL DEFAULT 50.0,
-    payment_credit_pct REAL NOT NULL DEFAULT 0.0,
-    credit_days INTEGER NOT NULL DEFAULT 0,
-    payment_trigger_event TEXT NOT NULL DEFAULT 'recepcion'
-        CHECK (payment_trigger_event IN ('orden', 'embarque', 'recepcion')),
+    freight_certified INTEGER NOT NULL DEFAULT 0,
+    payment_advance_pct REAL,
+    payment_delivery_pct REAL,
+    payment_credit_pct REAL,
+    credit_days INTEGER,
+    payment_trigger_event TEXT
+        CHECK (
+            payment_trigger_event IS NULL OR payment_trigger_event IN (
+                'orden', 'embarque', 'recepcion', 'factura', 'produccion_terminada', 'dia_28_mes'
+            )
+        ),
+    credit_event_label TEXT,
+    production_days_backup INTEGER,
     measured_lead_time_days REAL,
     container_cbm_capacity REAL NOT NULL DEFAULT 68.0,
     certified_fields_json TEXT NOT NULL DEFAULT '{}',
+    conditions_status TEXT NOT NULL DEFAULT 'OK'
+        CHECK (conditions_status IN ('OK', 'Pendiente')),
     notes TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    CHECK (ROUND(payment_advance_pct + payment_delivery_pct + payment_credit_pct, 2) = 100.0)
+    CHECK (
+        conditions_status = 'Pendiente'
+        OR (payment_advance_pct IS NULL AND payment_delivery_pct IS NULL AND payment_credit_pct IS NULL)
+        OR (
+            payment_advance_pct IS NOT NULL
+            AND payment_delivery_pct IS NOT NULL
+            AND payment_credit_pct IS NOT NULL
+            AND ROUND(payment_advance_pct + payment_delivery_pct + payment_credit_pct, 2) = 100.0
+        )
+    )
 );
 
 -- 7. Usuarios y roles estrictos
@@ -377,6 +403,10 @@ CREATE TABLE IF NOT EXISTS products (
     certified_fields_json TEXT NOT NULL DEFAULT '{}',
     previous_performance_label TEXT,
     odoo_synced_at TEXT,
+    first_received_date TEXT,
+    last_floor_exit_date TEXT,
+    unexhibited_since_boot INTEGER NOT NULL DEFAULT 0,
+    floor_boot_date TEXT,
     archived INTEGER NOT NULL DEFAULT 0
 );
 
@@ -492,20 +522,31 @@ CREATE TABLE IF NOT EXISTS sales_peaks (
     created_at TEXT NOT NULL
 );
 
--- 15. Ventas históricas y recientes (sin IVA, solo lectura operativa)
+-- 15. Ventas históricas y recientes (soporta Paso 2: descuento por partida, sucursales válidas sin tienda física, 0 PII de clientes)
 CREATE TABLE IF NOT EXISTS sales_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sale_date TEXT NOT NULL,
     folio TEXT NOT NULL,
     product_id INTEGER NOT NULL REFERENCES products(id),
     sku TEXT NOT NULL,
-    store_id INTEGER NOT NULL REFERENCES stores(id),
+    store_id INTEGER REFERENCES stores(id),
     units REAL NOT NULL,
     net_price_unit REAL NOT NULL,
     list_price_unit REAL NOT NULL,
     discount_pct REAL NOT NULL DEFAULT 0.0,
     discount_estimated INTEGER NOT NULL DEFAULT 0,
+    discount_amount_unit REAL,
+    discount_valid INTEGER NOT NULL DEFAULT 1,
+    margin_valid INTEGER NOT NULL DEFAULT 1,
+    sold_below_cost INTEGER NOT NULL DEFAULT 0,
     unit_cost REAL NOT NULL DEFAULT 0.0,
+    line_total_price REAL,
+    line_total_cost REAL,
+    order_status TEXT,
+    order_type TEXT,
+    branch_name TEXT,
+    delivery_date TEXT,
+    price_includes_iva INTEGER NOT NULL DEFAULT 1,
     channel TEXT NOT NULL DEFAULT 'Tienda' CHECK (channel IN ('Tienda', 'Proyecto')),
     is_special_order INTEGER NOT NULL DEFAULT 0,
     is_return INTEGER NOT NULL DEFAULT 0,
@@ -837,6 +878,23 @@ CREATE TABLE IF NOT EXISTS role_permissions (
     updated_at TEXT NOT NULL
 );
 
+-- 33. Historial de entradas/salidas de piso para "Días en almacén sin exhibirse" (Complemento 11 dic Sec. 2)
+CREATE TABLE IF NOT EXISTS floor_display_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    store_id INTEGER REFERENCES stores(id),
+    event_type TEXT NOT NULL CHECK (
+        event_type IN ('entrada_piso', 'salida_piso', 'recepcion_inicial', 'arranque_sin_historia')
+    ),
+    event_date TEXT NOT NULL,
+    qty_after REAL NOT NULL DEFAULT 0.0,
+    notes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'sistema',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_floor_display_events_prod_date
+    ON floor_display_events(product_id, event_date DESC);
+
 -- Índices compuestos para filtros, joins y lecturas rápidas sobre catálogo real (4,258+ SKUs)
 CREATE INDEX IF NOT EXISTS ix_products_archived_id ON products(archived, id);
 CREATE INDEX IF NOT EXISTS ix_products_archived_cat ON products(archived, category);
@@ -1086,6 +1144,353 @@ def _enforce_temp_password_change_flag(conn: sqlite3.Connection) -> int:
     return len(ids_to_flag)
 
 
+def _migrate_suppliers_table(conn: sqlite3.Connection) -> None:
+    """Migra de forma segura e idempotente `suppliers` para soportar Paso 2 (69 proveedores reales,
+    NULL en campos faltantes/Pendiente, nuevos campos comerciales y 0 datos bancarios), preservando IDs y FKs."""
+    cols_info = {row[1]: dict(row) for row in conn.execute("PRAGMA table_info(suppliers);").fetchall()}
+    ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='suppliers'"
+    ).fetchone()
+    ddl = str(ddl_row[0] or "") if ddl_row else ""
+
+    required_cols = (
+        "sales_system_name",
+        "legal_name",
+        "contact_name",
+        "rfc",
+        "email",
+        "phone",
+        "supplier_type",
+        "credit_event_label",
+        "production_days_backup",
+        "freight_certified",
+        "conditions_status",
+    )
+    needs_rebuild = (
+        int(cols_info.get("origin", {}).get("notnull", 0)) == 1
+        or int(cols_info.get("currency", {}).get("notnull", 0)) == 1
+        or int(cols_info.get("payment_advance_pct", {}).get("notnull", 0)) == 1
+        or int(cols_info.get("credit_days", {}).get("notnull", 0)) == 1
+        or int(cols_info.get("payment_trigger_event", {}).get("notnull", 0)) == 1
+        or "produccion_terminada" not in ddl
+        or "conditions_status = 'Pendiente'" not in ddl
+        or "payment_advance_pct IS NULL AND payment_delivery_pct IS NULL" not in ddl
+    )
+
+    if needs_rebuild:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("DROP TABLE IF EXISTS suppliers__paso2_new;")
+            conn.execute(
+                """
+                CREATE TABLE suppliers__paso2_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL UNIQUE,
+                    sales_system_name TEXT,
+                    legal_name TEXT,
+                    contact_name TEXT,
+                    rfc TEXT,
+                    email TEXT,
+                    phone TEXT,
+                    supplier_type TEXT NOT NULL DEFAULT 'Producto'
+                        CHECK (supplier_type IN ('Producto', 'Servicio')),
+                    origin TEXT CHECK (origin IS NULL OR origin IN ('nacional', 'importado')),
+                    currency TEXT CHECK (currency IS NULL OR currency IN ('MXN', 'USD')),
+                    freight_days INTEGER,
+                    freight_pct REAL,
+                    freight_certified INTEGER NOT NULL DEFAULT 0,
+                    payment_advance_pct REAL,
+                    payment_delivery_pct REAL,
+                    payment_credit_pct REAL,
+                    credit_days INTEGER,
+                    payment_trigger_event TEXT
+                        CHECK (
+                            payment_trigger_event IS NULL OR payment_trigger_event IN (
+                                'orden', 'embarque', 'recepcion', 'factura', 'produccion_terminada', 'dia_28_mes'
+                            )
+                        ),
+                    credit_event_label TEXT,
+                    production_days_backup INTEGER,
+                    measured_lead_time_days REAL,
+                    container_cbm_capacity REAL NOT NULL DEFAULT 68.0,
+                    certified_fields_json TEXT NOT NULL DEFAULT '{}',
+                    conditions_status TEXT NOT NULL DEFAULT 'OK'
+                        CHECK (conditions_status IN ('OK', 'Pendiente')),
+                    notes TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    CHECK (
+                        conditions_status = 'Pendiente'
+                        OR (payment_advance_pct IS NULL AND payment_delivery_pct IS NULL AND payment_credit_pct IS NULL)
+                        OR (
+                            payment_advance_pct IS NOT NULL
+                            AND payment_delivery_pct IS NOT NULL
+                            AND payment_credit_pct IS NOT NULL
+                            AND ROUND(payment_advance_pct + payment_delivery_pct + payment_credit_pct, 2) = 100.0
+                        )
+                    )
+                );
+                """
+            )
+            sel_expr = lambda col, default_sql: col if col in cols_info else default_sql
+            conn.execute(
+                f"""
+                INSERT INTO suppliers__paso2_new (
+                    id, code, name, sales_system_name, legal_name, contact_name, rfc, email, phone,
+                    supplier_type, origin, currency, freight_days, freight_pct, freight_certified,
+                    payment_advance_pct, payment_delivery_pct, payment_credit_pct, credit_days,
+                    payment_trigger_event, credit_event_label, production_days_backup,
+                    measured_lead_time_days, container_cbm_capacity, certified_fields_json,
+                    conditions_status, notes, active, created_at
+                )
+                SELECT
+                    id, code, name,
+                    {sel_expr('sales_system_name', 'NULL')},
+                    {sel_expr('legal_name', 'NULL')},
+                    {sel_expr('contact_name', 'NULL')},
+                    {sel_expr('rfc', 'NULL')},
+                    {sel_expr('email', 'NULL')},
+                    {sel_expr('phone', 'NULL')},
+                    {sel_expr('supplier_type', "'Producto'")},
+                    origin, currency, freight_days, freight_pct,
+                    {sel_expr('freight_certified', '0')},
+                    payment_advance_pct, payment_delivery_pct, payment_credit_pct, credit_days,
+                    payment_trigger_event,
+                    {sel_expr('credit_event_label', 'NULL')},
+                    {sel_expr('production_days_backup', 'NULL')},
+                    measured_lead_time_days, container_cbm_capacity, certified_fields_json,
+                    {sel_expr('conditions_status', "'OK'")},
+                    notes, active, created_at
+                FROM suppliers;
+                """
+            )
+            conn.execute("DROP TABLE suppliers;")
+            conn.execute("ALTER TABLE suppliers__paso2_new RENAME TO suppliers;")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        col_defs = {
+            "sales_system_name": "TEXT",
+            "legal_name": "TEXT",
+            "contact_name": "TEXT",
+            "rfc": "TEXT",
+            "email": "TEXT",
+            "phone": "TEXT",
+            "supplier_type": "TEXT NOT NULL DEFAULT 'Producto'",
+            "credit_event_label": "TEXT",
+            "production_days_backup": "INTEGER",
+            "freight_certified": "INTEGER NOT NULL DEFAULT 0",
+            "conditions_status": "TEXT NOT NULL DEFAULT 'OK'",
+        }
+        for cname in required_cols:
+            if cname not in cols_info:
+                conn.execute(f"ALTER TABLE suppliers ADD COLUMN {cname} {col_defs[cname]};")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_suppliers_sales_sys_name ON suppliers(LOWER(sales_system_name));")
+
+
+def _migrate_sales_history_table(conn: sqlite3.Connection) -> None:
+    """Migra de forma segura e idempotente `sales_history` para soportar Paso 2:
+    `store_id` nullable (sucursales válidas fuera de las 4 tiendas físicas) + campos de
+    descuento/validez/margen/estatus/sucursal (0 PII de clientes)."""
+    cols_info = {row[1]: dict(row) for row in conn.execute("PRAGMA table_info(sales_history);").fetchall()}
+    store_not_null = int(cols_info.get("store_id", {}).get("notnull", 0)) == 1
+
+    new_col_defs = {
+        "discount_amount_unit": "REAL",
+        "discount_valid": "INTEGER NOT NULL DEFAULT 1",
+        "margin_valid": "INTEGER NOT NULL DEFAULT 1",
+        "sold_below_cost": "INTEGER NOT NULL DEFAULT 0",
+        "line_total_price": "REAL",
+        "line_total_cost": "REAL",
+        "order_status": "TEXT",
+        "order_type": "TEXT",
+        "branch_name": "TEXT",
+        "delivery_date": "TEXT",
+        "price_includes_iva": "INTEGER NOT NULL DEFAULT 1",
+    }
+
+    if store_not_null:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("DROP TABLE IF EXISTS sales_history__paso2_new;")
+            conn.execute(
+                """
+                CREATE TABLE sales_history__paso2_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sale_date TEXT NOT NULL,
+                    folio TEXT NOT NULL,
+                    product_id INTEGER NOT NULL REFERENCES products(id),
+                    sku TEXT NOT NULL,
+                    store_id INTEGER REFERENCES stores(id),
+                    units REAL NOT NULL,
+                    net_price_unit REAL NOT NULL,
+                    list_price_unit REAL NOT NULL,
+                    discount_pct REAL NOT NULL DEFAULT 0.0,
+                    discount_estimated INTEGER NOT NULL DEFAULT 0,
+                    discount_amount_unit REAL,
+                    discount_valid INTEGER NOT NULL DEFAULT 1,
+                    margin_valid INTEGER NOT NULL DEFAULT 1,
+                    sold_below_cost INTEGER NOT NULL DEFAULT 0,
+                    unit_cost REAL NOT NULL DEFAULT 0.0,
+                    line_total_price REAL,
+                    line_total_cost REAL,
+                    order_status TEXT,
+                    order_type TEXT,
+                    branch_name TEXT,
+                    delivery_date TEXT,
+                    price_includes_iva INTEGER NOT NULL DEFAULT 1,
+                    channel TEXT NOT NULL DEFAULT 'Tienda' CHECK (channel IN ('Tienda', 'Proyecto')),
+                    is_special_order INTEGER NOT NULL DEFAULT 0,
+                    is_return INTEGER NOT NULL DEFAULT 0,
+                    peak_id INTEGER REFERENCES sales_peaks(id),
+                    source TEXT NOT NULL DEFAULT 'historico'
+                );
+                """
+            )
+            sel_expr = lambda col, default_sql: col if col in cols_info else default_sql
+            conn.execute(
+                f"""
+                INSERT INTO sales_history__paso2_new (
+                    id, sale_date, folio, product_id, sku, store_id, units,
+                    net_price_unit, list_price_unit, discount_pct, discount_estimated,
+                    discount_amount_unit, discount_valid, margin_valid, sold_below_cost,
+                    unit_cost, line_total_price, line_total_cost, order_status, order_type,
+                    branch_name, delivery_date, price_includes_iva, channel,
+                    is_special_order, is_return, peak_id, source
+                )
+                SELECT
+                    id, sale_date, folio, product_id, sku, store_id, units,
+                    net_price_unit, list_price_unit, discount_pct, discount_estimated,
+                    {sel_expr('discount_amount_unit', 'NULL')},
+                    {sel_expr('discount_valid', '1')},
+                    {sel_expr('margin_valid', '1')},
+                    {sel_expr('sold_below_cost', '0')},
+                    unit_cost,
+                    {sel_expr('line_total_price', 'NULL')},
+                    {sel_expr('line_total_cost', 'NULL')},
+                    {sel_expr('order_status', 'NULL')},
+                    {sel_expr('order_type', 'NULL')},
+                    {sel_expr('branch_name', 'NULL')},
+                    {sel_expr('delivery_date', 'NULL')},
+                    {sel_expr('price_includes_iva', '0')},
+                    channel, is_special_order, is_return, peak_id, source
+                FROM sales_history;
+                """
+            )
+            conn.execute("DROP TABLE sales_history;")
+            conn.execute("ALTER TABLE sales_history__paso2_new RENAME TO sales_history;")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        for cname, cdef in new_col_defs.items():
+            if cname not in cols_info:
+                conn.execute(f"ALTER TABLE sales_history ADD COLUMN {cname} {cdef};")
+
+    # Garantizar índices de `sales_history` (incl. tras recreación)
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_product_date ON sales_history(product_id, sale_date);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_folio ON sales_history(folio);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_store_date ON sales_history(store_id, sale_date);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_channel_date ON sales_history(channel, sale_date);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_prod_store_date ON sales_history(product_id, store_id, sale_date);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_source ON sales_history(source);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_sales_branch ON sales_history(branch_name);")
+
+
+def _migrate_products_paso2_columns(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente las columnas de Paso 2 en `products` (Días sin exhibirse)."""
+    prod_cols = {row[1] for row in conn.execute("PRAGMA table_info(products);").fetchall()}
+    additions = (
+        ("first_received_date", "TEXT"),
+        ("last_floor_exit_date", "TEXT"),
+        ("unexhibited_since_boot", "INTEGER NOT NULL DEFAULT 0"),
+        ("floor_boot_date", "TEXT"),
+    )
+    for cname, cdef in additions:
+        if cname not in prod_cols:
+            conn.execute(f"ALTER TABLE products ADD COLUMN {cname} {cdef};")
+
+
+def ensure_paso2_defaults(conn: sqlite3.Connection) -> None:
+    """Precarga de forma idempotente parámetros y vista guardada de Complemento 11 dic (Sec. 2)."""
+    now = now_iso()
+    boot_date = today_iso()
+    paso2_params = (
+        (
+            "unexhibited_amber_days",
+            "30",
+            "int",
+            "Días sin exhibirse — umbral ámbar",
+            "Propuesta inicial Sec. 2 (Complemento 11 dic): 30 a 59 días en almacén sin exhibirse (ámbar).",
+            "días",
+        ),
+        (
+            "unexhibited_red_days",
+            "60",
+            "int",
+            "Días sin exhibirse — umbral rojo",
+            "Propuesta inicial Sec. 2 (Complemento 11 dic): 60 días o más en almacén sin exhibirse (rojo).",
+            "días",
+        ),
+        (
+            "floor_counter_boot_date",
+            boot_date,
+            "str",
+            "Fecha de arranque del contador sin exhibirse",
+            "Fecha a partir de la cual se cuentan días en almacén sin exhibirse para productos sin historia previa.",
+            "fecha",
+        ),
+    )
+    for pkey, pval, ptype, plabel, pdesc, punit in paso2_params:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO parameters (
+                param_key, scope_type, scope_value, value_text, value_type,
+                label, description, unit, editable_by, updated_by, updated_at
+            ) VALUES (?, 'global', '*', ?, ?, ?, ?, ?, 'direccion', 'sistema', ?)
+            """,
+            (pkey, pval, ptype, plabel, pdesc, punit, now),
+        )
+
+    # Vista guardada "Sin exhibir" (filtrada a `days_without_display IS NOT NULL`, ordenada DESC).
+    # En BDs ya pobladas de vistas (`COUNT(*) > 0`) la inserta de forma idempotente; en BDs vírgenes
+    # `bootstrap_structural_data` la crea junto con las 5 vistas base sin interferir con `seed_data.py`.
+    total_sv = int(conn.execute("SELECT COUNT(*) FROM saved_views").fetchone()[0])
+    if total_sv > 0:
+        existing_sv = conn.execute(
+            "SELECT 1 FROM saved_views WHERE LOWER(name) = 'sin exhibir' LIMIT 1"
+        ).fetchone()
+        if not existing_sv:
+            cfg = {
+                "blocks": ["producto", "exhibicion", "inventario"],
+                "filters": {"unexhibited_only": True},
+                "sort_by": "days_without_display",
+                "sort_dir": "desc",
+            }
+            conn.execute(
+                """
+                INSERT INTO saved_views (name, owner_user_id, role_scope, is_default, config_json, created_at, updated_at)
+                VALUES ('Sin exhibir', NULL, NULL, 0, ?, ?, ?)
+                """,
+                (json.dumps(cfg, ensure_ascii=False), now, now),
+            )
+
+
 def init_db(db_path: Optional[str | Path] = None) -> Path:
     """Crea todas las tablas, índices y triggers inalterables de forma idempotente."""
     path = get_db_path(db_path)
@@ -1106,7 +1511,13 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         if "custom_permissions_json" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_users_lower_alt_email ON users(LOWER(alt_email));")
+
+        # Migraciones seguras Paso 2 (`suppliers`, `sales_history`, `products`, `parameters`, `saved_views`)
+        _migrate_suppliers_table(conn)
+        _migrate_sales_history_table(conn)
+        _migrate_products_paso2_columns(conn)
         ensure_default_role_permissions(conn)
+        ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)
         conn.commit()
     finally:

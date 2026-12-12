@@ -1379,7 +1379,19 @@ def get_stores_view():
 
         selected_store = next((s for s in visible_stores if s["id"] == target_sid), visible_stores[0] if visible_stores else None)
         if not selected_store:
-            return {"stores": [], "selected_store": None, "occupation": [], "my_floor": [], "suggested_out": [], "suggested_in": [], "top_missing": [], "exchange_requests": [], "cedis_available": []}
+            return {
+                "stores": [],
+                "selected_store": None,
+                "occupation": [],
+                "my_floor": [],
+                "suggested_out": [],
+                "suggested_in": [],
+                "top_missing": [],
+                "exchange_requests": [],
+                "cedis_available": [],
+                "store_bodega_unexhibited": [],
+                "unattended_red_unexhibited_count": 0,
+            }
         sid = selected_store["id"]
 
         # Ocupación vs capacidad (soporta lista o dict por categoría)
@@ -1405,14 +1417,36 @@ def get_stores_view():
                 }
             )
 
-        # Productos en piso de esta tienda + disponibles en bodega/CEDIS (sin N+1 fotos)
+        # Productos en piso de esta tienda + disponibles en bodega/CEDIS + sin exhibirse en bodega de tienda
         my_floor = []
         cedis_available = []
+        store_bodega_unexhibited = []
+        red_pids_for_store: set = set()
+
+        def _store_bod_info(prow: Dict[str, Any]) -> Dict[str, Any]:
+            sb_map = prow.get("store_bodega_unexhibited_days") or {}
+            entry = sb_map.get(sid) or sb_map.get(str(sid))
+            return entry if isinstance(entry, dict) else {}
+
         for r in pipe["panel_rows"]:
             st_info = (r.get("exhibition_status_by_store_id") or {}).get(sid) or {}
             if not st_info:
                 continue
-            backup = float(r.get("cedis_available") or 0) + float(st_info.get("warehouse_qty") or 0)
+            wh_qty = float(st_info.get("warehouse_qty") or 0)
+            cedis_qty = float(r.get("cedis_available") or 0)
+            backup = cedis_qty + wh_qty
+            bod_info = _store_bod_info(r)
+            bod_days = int(bod_info.get("days") or 0)
+            bod_var = bod_info.get("variant")
+            bod_money = float(bod_info.get("money_stopped") or 0.0)
+
+            if (
+                st_info.get("allowed")
+                and st_info.get("state") != "En piso"
+                and r.get("days_without_display") is not None
+                and str(r.get("unexhibited_color") or "").lower() == "rojo"
+            ):
+                red_pids_for_store.add(int(r["id"]))
 
             if st_info.get("state") == "En piso":
                 s_sales = (r.get("per_store_sales") or {}).get(sid) or (r.get("per_store_sales") or {}).get(str(sid)) or {}
@@ -1441,30 +1475,63 @@ def get_stores_view():
                         "store_sales_units": s_sales.get("units_6m", 0),
                         "current_discount_pct": r["current_discount_pct"],
                         "backup_qty": backup,
+                        "warehouse_qty": wh_qty,
                         "floor_qty": st_info.get("floor_qty", 1),
+                        "store_bodega_unexhibited_days": 0,
                     }
                 )
             elif st_info.get("allowed") and backup > 0 and r["status"] not in ("Baja",):
-                cedis_available.append(
-                    {
-                        "id": r["id"],
-                        "product_id": r["id"],
-                        "sku": r["sku"],
-                        "name": r["name"],
-                        "category": r["category"],
-                        "status": r["status"],
-                        "photo_product_url": r.get("photo_product_url"),
-                        "photo_finish_url": r.get("photo_finish_url"),
-                        "available_qty": backup,
-                        "cedis_qty": r.get("cedis_available", 0),
-                    }
-                )
+                item_avail = {
+                    "id": r["id"],
+                    "product_id": r["id"],
+                    "sku": r["sku"],
+                    "name": r["name"],
+                    "category": r["category"],
+                    "status": r["status"],
+                    "is_top": bool(r.get("is_top")),
+                    "photo_product_url": r.get("photo_product_url"),
+                    "photo_finish_url": r.get("photo_finish_url"),
+                    "available_qty": backup,
+                    "warehouse_qty": wh_qty,
+                    "cedis_qty": cedis_qty,
+                    "days_without_display": r.get("days_without_display"),
+                    "unexhibited_variant": r.get("unexhibited_variant"),
+                    "unexhibited_color": r.get("unexhibited_color"),
+                    "unexhibited_action": r.get("unexhibited_action"),
+                    "unexhibited_money_stopped": r.get("unexhibited_money_stopped", 0.0),
+                    "store_bodega_unexhibited_days": bod_days,
+                    "store_bodega_unexhibited_variant": bod_var,
+                    "store_bodega_unexhibited_money_stopped": bod_money,
+                }
+                cedis_available.append(item_avail)
+                if wh_qty > 0:
+                    store_bodega_unexhibited.append(item_avail)
+
+        cedis_available.sort(
+            key=lambda x: (
+                0 if x.get("days_without_display") is not None else 1,
+                -(int(x["days_without_display"]) if x.get("days_without_display") is not None else 0),
+                -int(x.get("store_bodega_unexhibited_days") or 0),
+                str(x.get("name") or "").lower(),
+            )
+        )
+        store_bodega_unexhibited.sort(
+            key=lambda x: (
+                -int(x.get("store_bodega_unexhibited_days") or 0),
+                -(int(x["days_without_display"]) if x.get("days_without_display") is not None else 0),
+                str(x.get("name") or "").lower(),
+            )
+        )
 
         def _enrich_store_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             res = []
             for it in items:
                 pid = it.get("product_id") or it.get("id")
                 prow = panel_by_id.get(pid, {})
+                bod_info = _store_bod_info(prow)
+                bod_days = it.get("store_bodega_unexhibited_days")
+                if bod_days is None:
+                    bod_days = int(bod_info.get("days") or 0)
                 res.append(
                     {
                         **it,
@@ -1474,6 +1541,27 @@ def get_stores_view():
                         "photo_finish_url": prow.get("photo_finish_url") or it.get("photo_finish_url"),
                         "cedis_qty": prow.get("cedis_available", it.get("cedis_qty", 0)),
                         "available_today": prow.get("available_today", 0),
+                        "days_without_display": (
+                            it["days_without_display"]
+                            if "days_without_display" in it
+                            else prow.get("days_without_display")
+                        ),
+                        "unexhibited_variant": (
+                            it.get("unexhibited_variant") or prow.get("unexhibited_variant")
+                        ),
+                        "unexhibited_color": (
+                            it.get("unexhibited_color") or prow.get("unexhibited_color")
+                        ),
+                        "unexhibited_action": (
+                            it.get("unexhibited_action") or prow.get("unexhibited_action")
+                        ),
+                        "unexhibited_money_stopped": (
+                            it["unexhibited_money_stopped"]
+                            if "unexhibited_money_stopped" in it
+                            else prow.get("unexhibited_money_stopped", 0.0)
+                        ),
+                        "store_bodega_unexhibited_days": int(bod_days or 0),
+                        "store_bodega_unexhibited_money_stopped": float(bod_info.get("money_stopped") or 0.0),
                     }
                 )
             return res
@@ -1481,6 +1569,9 @@ def get_stores_view():
         suggested_out = _enrich_store_items((exh.get("suggested_out_by_store") or {}).get(sid, []))
         suggested_in = _enrich_store_items((exh.get("suggested_in_by_store") or {}).get(sid, []))
         top_missing = _enrich_store_items((exh.get("top_missing_by_store") or {}).get(sid, []))
+        unattended_red_count = int(
+            (exh.get("unattended_red_unexhibited_by_store") or {}).get(sid, len(red_pids_for_store))
+        )
 
         # Solicitudes de intercambio de esta tienda (1 sola consulta IN en vez de N+1)
         ex_rows = conn.execute(
@@ -1511,15 +1602,28 @@ def get_stores_view():
 
         exchanges = []
         for er in ex_rows:
-            lines = lines_by_req.get(int(er["id"]), [])
+            lines = []
+            for l in lines_by_req.get(int(er["id"]), []):
+                prow = panel_by_id.get(int(l["product_id"]), {})
+                lines.append(
+                    {
+                        **l,
+                        "days_without_display": prow.get("days_without_display"),
+                        "unexhibited_variant": prow.get("unexhibited_variant"),
+                        "unexhibited_color": prow.get("unexhibited_color"),
+                    }
+                )
             out_names = [f"{l['product_name']} ({l['sku']})" for l in lines if l["direction"] == "sale"]
             in_names = [f"{l['product_name']} ({l['sku']})" for l in lines if l["direction"] == "entra"]
+            covered_in_pids = {int(l["product_id"]) for l in lines if l["direction"] == "entra"}
+            er_unattended_red = len(red_pids_for_store - covered_in_pids)
             exchanges.append(
                 {
                     **dict(er),
                     "out_product_name": ", ".join(out_names) or "—",
                     "in_product_name": ", ".join(in_names) or "—",
                     "lines": lines,
+                    "unattended_red_unexhibited_count": er_unattended_red,
                 }
             )
 
@@ -1533,6 +1637,8 @@ def get_stores_view():
             "top_missing": top_missing,
             "exchange_requests": exchanges,
             "cedis_available": cedis_available,
+            "store_bodega_unexhibited": store_bodega_unexhibited,
+            "unattended_red_unexhibited_count": unattended_red_count,
         }
 
     return cached_json_ok(f"stores:{cache_sid}", _build, user, conn=conn)
@@ -1659,6 +1765,39 @@ def move_store_floor():
         on_behalf_of=auth_info["on_behalf_of"],
         execute_balance_move=True,
     )
+    # Registrar evento de piso en `floor_display_events` (Complemento 11 dic Sec. 2)
+    try:
+        fl_row = conn.execute(
+            "SELECT qty_physical FROM inventory_balances WHERE product_id = ? AND location_id = ?",
+            (product_id, floor_loc["id"]),
+        ).fetchone()
+        qty_after_floor = float(fl_row["qty_physical"]) if fl_row else 0.0
+        ev_type = "entrada_piso" if action == "poner_en_piso" else "salida_piso"
+        ev_date = today_iso()
+        conn.execute(
+            """
+            INSERT INTO floor_display_events (product_id, store_id, event_type, event_date, qty_after, notes, source, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'panel', ?)
+            """,
+            (product_id, store_id, ev_type, ev_date, qty_after_floor, reason, now_iso()),
+        )
+        if action == "pasar_a_bodega":
+            net_floor = conn.execute(
+                """
+                SELECT COALESCE(SUM(ib.qty_physical), 0)
+                FROM inventory_balances ib
+                JOIN locations l ON l.id = ib.location_id
+                WHERE ib.product_id = ? AND l.location_type = 'store_floor'
+                """,
+                (product_id,),
+            ).fetchone()[0]
+            if float(net_floor or 0.0) <= 0:
+                conn.execute(
+                    "UPDATE products SET last_floor_exit_date = ?, unexhibited_since_boot = 0 WHERE id = ?",
+                    (ev_date, product_id),
+                )
+    except Exception:
+        pass
     record_audit(
         conn,
         user=user,
@@ -1782,7 +1921,28 @@ def submit_exchange():
     )
     conn.commit()
     invalidate_caches()
-    return json_ok({"ok": True, "id": req_id, "status": "enviada"}, user, status=201)
+
+    # Conteo de productos en rojo sin exhibir que quedaron sin atender en esta tienda
+    pipe = get_cached_pipeline(conn)
+    red_pids_store = {
+        int(r["id"])
+        for r in pipe["panel_rows"]
+        if r.get("days_without_display") is not None
+        and str(r.get("unexhibited_color") or "").lower() == "rojo"
+        and ((r.get("exhibition_status_by_store_id") or {}).get(store_id) or {}).get("allowed")
+        and ((r.get("exhibition_status_by_store_id") or {}).get(store_id) or {}).get("state") != "En piso"
+    }
+    unattended_red = len(red_pids_store - {int(in_pid)})
+    return json_ok(
+        {
+            "ok": True,
+            "id": req_id,
+            "status": "enviada",
+            "unattended_red_unexhibited_count": unattended_red,
+        },
+        user,
+        status=201,
+    )
 
 
 @workflows_bp.route("/api/exchanges/<int:exchange_id>/approve", methods=["POST"])
@@ -1858,7 +2018,35 @@ def approve_exchange(exchange_id: int):
     )
     conn.commit()
     invalidate_caches()
-    return json_ok({"ok": True, "id": exchange_id, "status": new_status, "sandbox_doc": sandbox_doc}, user)
+
+    req_store_id = int(req_row["store_id"])
+    pipe = get_cached_pipeline(conn)
+    in_pids_req = {
+        int(r["product_id"])
+        for r in conn.execute(
+            "SELECT product_id FROM exchange_request_lines WHERE request_id = ? AND direction = 'entra'",
+            (exchange_id,),
+        ).fetchall()
+    }
+    red_pids_store = {
+        int(r["id"])
+        for r in pipe["panel_rows"]
+        if r.get("days_without_display") is not None
+        and str(r.get("unexhibited_color") or "").lower() == "rojo"
+        and ((r.get("exhibition_status_by_store_id") or {}).get(req_store_id) or {}).get("allowed")
+        and ((r.get("exhibition_status_by_store_id") or {}).get(req_store_id) or {}).get("state") != "En piso"
+    }
+    unattended_red = len(red_pids_store - in_pids_req)
+    return json_ok(
+        {
+            "ok": True,
+            "id": exchange_id,
+            "status": new_status,
+            "sandbox_doc": sandbox_doc,
+            "unattended_red_unexhibited_count": unattended_red,
+        },
+        user,
+    )
 
 
 # ===========================================================================

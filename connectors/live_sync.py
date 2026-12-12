@@ -39,6 +39,7 @@ from connectors.smuebleria_readonly import (
     parse_modelo_siglas,
 )
 from db import (
+    ensure_paso2_defaults,
     get_connection,
     get_param,
     init_db,
@@ -153,6 +154,7 @@ def bootstrap_structural_data(conn: sqlite3.Connection) -> Dict[str, int]:
             ("Vista Comercial — Exhibición y descuentos", None, "gerente_comercial", 1, {"blocks": ["producto", "exhibicion", "venta", "precio"], "filters": {}}),
             ("Vista Gerente de tienda — Mi piso", None, "gerente_tienda", 1, {"blocks": ["producto", "exhibicion", "venta", "inventario"], "filters": {}}),
             ("Solo rojos prioritarios", None, None, 0, {"blocks": ["producto", "inventario", "resurtido", "precio"], "filters": {"only_red": True}}),
+            ("Sin exhibir", None, None, 0, {"blocks": ["producto", "exhibicion", "inventario"], "filters": {"unexhibited_only": True}, "sort_by": "days_without_display", "sort_dir": "desc"}),
         ]
         for vname, owner, role_scope, is_def, cfg in default_views:
             conn.execute(
@@ -162,6 +164,8 @@ def bootstrap_structural_data(conn: sqlite3.Connection) -> Dict[str, int]:
                 """,
                 (vname, owner, role_scope, is_def, json.dumps(cfg, ensure_ascii=False), now, now),
             )
+
+    ensure_paso2_defaults(conn)
 
     rows = conn.execute("SELECT id, code FROM locations").fetchall()
     return {r["code"]: int(r["id"]) for r in rows}
@@ -360,6 +364,12 @@ def purge_synthetic_demo_data(
                     f"DELETE FROM {tbl} WHERE enter_product_id IN ({ph_p}) OR exit_product_id IN ({ph_p})",
                     tuple(archived_pids) + tuple(archived_pids),
                 )
+            elif tbl == "sales_history":
+                # Nunca borrar ventas oficiales de Paso 2 (`source = 'paso2_ventas'`)
+                cur = conn.execute(
+                    f"DELETE FROM sales_history WHERE product_id IN ({ph_p}) AND source <> 'paso2_ventas'",
+                    tuple(archived_pids),
+                )
             else:
                 cur = conn.execute(f"DELETE FROM {tbl} WHERE product_id IN ({ph_p})", tuple(archived_pids))
             if cur.rowcount:
@@ -495,12 +505,14 @@ def purge_synthetic_demo_data(
                 purged["suppliers_seed_fields_reset"] = c_srst.rowcount
 
     # 8. Eliminar proveedores sintéticos no usados por ningún producto ni orden de compra real
+    #    (preservar siempre proveedores oficiales Paso 2 activos, incl. los 3 tipo Servicio sin productos)
     c_sup = conn.execute(
         """
         DELETE FROM suppliers
         WHERE id NOT IN (SELECT DISTINCT supplier_id FROM products WHERE supplier_id IS NOT NULL)
           AND id NOT IN (SELECT DISTINCT supplier_id FROM purchase_orders WHERE supplier_id IS NOT NULL)
           AND id NOT IN (SELECT DISTINCT supplier_id FROM order_proposal_lines WHERE supplier_id IS NOT NULL)
+          AND NOT (active = 1 AND sales_system_name IS NOT NULL)
         """
     )
     purged["suppliers_unused_synthetic"] = c_sup.rowcount
@@ -548,8 +560,14 @@ def _ensure_supplier(conn: sqlite3.Connection, raw_name: str, now: str, cache: D
         return cache[key]
 
     existing = conn.execute(
-        "SELECT id FROM suppliers WHERE LOWER(name) = LOWER(?)",
-        (clean_name,),
+        """
+        SELECT id FROM suppliers
+        WHERE LOWER(name) = LOWER(?)
+           OR LOWER(COALESCE(sales_system_name, '')) = LOWER(?)
+        ORDER BY active DESC, id ASC
+        LIMIT 1
+        """,
+        (clean_name, clean_name),
     ).fetchone()
     if existing:
         cache[key] = int(existing["id"])
@@ -830,7 +848,11 @@ def sync_all_sources(
         except Exception as exc:
             errors.append({"source": "smuebleria_pricelist", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
 
-        if include_sales_history:
+        has_paso2_sales = (
+            conn.execute("SELECT 1 FROM sales_history WHERE source = 'paso2_ventas' LIMIT 1").fetchone() is not None
+        )
+
+        if include_sales_history and not has_paso2_sales:
             try:
                 sm_sales_res = sm_client.fetch_sales_history(months=sales_months, as_of=today_dt)
             except Exception as exc:
@@ -993,8 +1015,18 @@ def sync_all_sources(
             set(sm_products.keys()) | set(lppt_po_by_sku.keys()) | set(sales_sample_by_sku.keys())
         )
 
-        # Archivar previamente todos los productos (los sintéticos no referenciados se purgan al final)
-        conn.execute("UPDATE products SET archived = 1")
+        # Archivar previamente todos los productos (preservando siempre los referenciados en `paso2_ventas`)
+        if has_paso2_sales:
+            conn.execute(
+                """
+                UPDATE products SET archived = 1
+                WHERE id NOT IN (
+                    SELECT DISTINCT product_id FROM sales_history WHERE source = 'paso2_ventas'
+                )
+                """
+            )
+        else:
+            conn.execute("UPDATE products SET archived = 1")
 
         # Limpiar snapshots operativos reemplazables (NUNCA tocar `audit_log`, `users`, `parameters`, `saved_views`)
         conn.execute("DELETE FROM inventory_balances")
@@ -1004,9 +1036,10 @@ def sync_all_sources(
         conn.execute("DELETE FROM panel_cache")
         conn.execute("DELETE FROM budget_cache")
 
-        # Si extrajimos ventas reales de SMueblería, reemplazar `sales_history` completo (preservando clasificaciones de picos existentes)
+        # Si extrajimos ventas reales de SMueblería y NO existe carga oficial `paso2_ventas`,
+        # reemplazar `sales_history` (nunca borrar ni sustituir `paso2_ventas`)
         preserved_peak_classes: Dict[Tuple[str, str], Tuple[str, Optional[str], Optional[str], str]] = {}
-        if sm_sales_res is not None:
+        if sm_sales_res is not None and not has_paso2_sales:
             for pk in conn.execute(
                 """
                 SELECT sp.folio, p.sku, sp.classification, sp.classified_by, sp.classified_at, sp.notes

@@ -365,7 +365,9 @@ def create_app(
         prod_count = int(conn_init.execute("SELECT COUNT(*) FROM products").fetchone()[0])
         archived_count = int(conn_init.execute("SELECT COUNT(*) FROM products WHERE archived = 1").fetchone()[0])
         sales_smuebleria_count = int(
-            conn_init.execute("SELECT COUNT(*) FROM sales_history WHERE source = 'smuebleria'").fetchone()[0]
+            conn_init.execute(
+                "SELECT COUNT(*) FROM sales_history WHERE source IN ('smuebleria', 'paso2_ventas')"
+            ).fetchone()[0]
         )
         cache_exists = conn_init.execute("SELECT 1 FROM panel_cache LIMIT 1").fetchone() is not None
         real_users_count = int(

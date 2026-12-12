@@ -236,6 +236,9 @@
       const u = `/api/products/${encodeURIComponent(id)}`;
       return key ? this.getCancellable(key, u, params) : this.get(u, params);
     },
+    getProductExhibirOptions(id) {
+      return this.get(`/api/products/${encodeURIComponent(id)}/exhibir-options`, null, { cache: false });
+    },
     editPanel(payload) { return this.post('/api/panel/edit', payload); },
     undoPanel(undoToken) { return this.post('/api/panel/undo', undoToken ? { undo_token: undoToken } : {}); },
     getViews() { return this.get('/api/views'); },
@@ -333,6 +336,8 @@
     saveStoreException(payload) { return this.post('/api/config/store-exceptions', payload); },
     getCommunications(key) { return key ? this.getCancellable(key, '/api/config/communications') : this.get('/api/config/communications'); },
     saveCommunications(payload) { return this.post('/api/config/communications', payload); },
+    getSuppliers(key) { return key ? this.getCancellable(key, '/api/config/suppliers') : this.get('/api/config/suppliers'); },
+    saveSupplier(payload) { return this.post('/api/config/suppliers', payload); },
     getSandboxLog(key) { return key ? this.getCancellable(key, '/api/sandbox/odoo-log') : this.get('/api/sandbox/odoo-log'); },
     getSyncStatus(key) { return key ? this.getCancellable(key, '/api/sync/status') : this.get('/api/sync/status'); },
     extractLiveData() { return this.post('/api/sync/extract', {}); },

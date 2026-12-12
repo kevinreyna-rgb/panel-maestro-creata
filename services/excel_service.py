@@ -134,10 +134,31 @@ def _prefetch_thumbnails(
     return results
 
 
+SEMAPHORE_COLOR_ALIASES = {
+    "rojo": "red",
+    "red": "red",
+    "ámbar": "amber",
+    "ambar": "amber",
+    "amber": "amber",
+    "verde": "green",
+    "green": "green",
+    "gris": "gray",
+    "gray": "gray",
+}
+
+
 def _format_cell_value(row: Dict[str, Any], col_key: str) -> Any:
     val = row.get(col_key)
     if col_key == "semaphore" and isinstance(val, dict):
         return val.get("label") or val.get("color") or ""
+    if col_key == "days_without_display":
+        if val is None:
+            return "—"
+        return int(round(float(val)))
+    if col_key == "unexhibited_money_stopped":
+        if row.get("days_without_display") is None or val is None:
+            return "—"
+        return float(val)
     if col_key == "sales_6m" and isinstance(val, list):
         return " | ".join(
             f"{m.get('month', '')}: {m.get('units', 0)}" for m in val
@@ -200,6 +221,8 @@ def export_panel_to_excel(
         width = 14
         if col.get("key") in ("name", "analysis_short", "why_replenish", "why_discount"):
             width = 30
+        elif col.get("key") in ("days_without_display", "unexhibited_money_stopped"):
+            width = 20
         elif col.get("key") in ("sku", "model", "category", "subcategory", "supplier_name"):
             width = 18
         elif col_type in ("currency", "percent", "number"):
@@ -233,7 +256,10 @@ def export_panel_to_excel(
 
         sem_color = None
         if isinstance(row.get("semaphore"), dict):
-            sem_color = row["semaphore"].get("color")
+            sem_color = SEMAPHORE_COLOR_ALIASES.get(str(row["semaphore"].get("color") or "").lower())
+        unexh_color = SEMAPHORE_COLOR_ALIASES.get(
+            str(row.get("unexhibited_color") or (row.get("unexhibited_semaphore") or {}).get("color") or "").lower()
+        )
 
         for idx, col in enumerate(data_columns, start=col_offset):
             key = col.get("key", "")
@@ -261,6 +287,9 @@ def export_panel_to_excel(
                 cell.fill = SEMAPHORE_FILLS[sem_color]
                 cell.font = SEMAPHORE_FONTS[sem_color]
                 cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif key == "days_without_display" and row.get("days_without_display") is not None and unexh_color in SEMAPHORE_FILLS:
+                cell.fill = SEMAPHORE_FILLS[unexh_color]
+                cell.font = SEMAPHORE_FONTS[unexh_color]
 
     # Inmovilizar encabezado y bloque izquierdo (fotos + clave + nombre)
     freeze_col = "E2" if include_photos else "C2"

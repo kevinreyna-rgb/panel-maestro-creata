@@ -115,25 +115,41 @@ def _compute_price_sensitivity_and_effect(
         add_fc = 1 if (r["location_type"] == "store_floor" and float(r["qty_physical"] or 0.0) > 0) else 0
         day_disc_floor[pid][dt] = (disc, prev_fc + add_fc)
 
-    # Ventas limpias por producto y fecha
+    # Ventas limpias con descuento válido por producto y fecha/mes (Complemento Sec. 3: discount_valid=1 y sin Informativo)
     if "sales_rows" in sd:
         sales_rows = [
-            r for r in sd["sales_rows"] if r["channel"] == "Tienda" and not r["is_return"]
+            r
+            for r in sd["sales_rows"]
+            if r["channel"] == "Tienda"
+            and not r["is_return"]
+            and (r.get("order_status") or "").strip().lower() != "informativo"
+            and ((r.get("discount_valid") is None) or bool(r.get("discount_valid")))
         ]
     else:
         sales_rows = rows_to_dicts(
             conn.execute(
                 """
-                SELECT sh.sale_date, sh.product_id, sh.units, sh.discount_pct
+                SELECT sh.sale_date, sh.product_id, sh.units, sh.discount_pct,
+                       sh.discount_valid, sh.order_status
                 FROM sales_history sh
                 JOIN products p ON p.id = sh.product_id
                 WHERE p.archived = 0 AND sh.channel = 'Tienda' AND sh.is_return = 0
+                  AND COALESCE(sh.discount_valid, 1) = 1
+                  AND LOWER(COALESCE(sh.order_status, '')) != 'informativo'
                 ORDER BY sh.sale_date
                 """
             ).fetchall()
         )
+
+    distinct_snap_days = len({r["snapshot_date"] for r in snap_rows})
+    has_3m_snapshots = distinct_snap_days >= 90
+    base_disc_max = float(params("base_discount_max_pct"))
+    agg_disc_min = float(params("aggressive_discount_min_pct"))
+
     sales_by_prod_date: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    sales_by_prod_disc: Dict[int, Dict[float, float]] = defaultdict(lambda: defaultdict(float))
+    # Por producto y mes: unidades vendidas y descuento ponderado (para estimación histórica de sensibilidad)
+    sales_by_prod_ym_units: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    sales_by_prod_ym_dwsum: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for sr in sales_rows:
         pid = sr["product_id"]
         if pid not in products_by_id:
@@ -141,23 +157,97 @@ def _compute_price_sensitivity_and_effect(
         u = float(sr["units"] or 0.0)
         if u <= 0:
             continue
-        sales_by_prod_date[pid][sr["sale_date"]] += u
-        d_bucket = round(float(sr["discount_pct"] or 0.0) / 5.0) * 5.0
-        sales_by_prod_disc[pid][d_bucket] += u
+        sdate = sr["sale_date"]
+        ym = sdate[:7]
+        d_val = float(sr["discount_pct"] or 0.0)
+        sales_by_prod_date[pid][sdate] += u
+        sales_by_prod_ym_units[pid][ym] += u
+        sales_by_prod_ym_dwsum[pid][ym] += d_val * u
+
+    def _estimate_from_monthly_history(pid: int) -> Optional[Dict[str, Any]]:
+        """Primera estimación de sensibilidad al precio comparando venta mensual en periodos
+        con distinto descuento válido (<=25% vs >=35% o distintos escalones >=5pp; Complemento pág. 4)."""
+        ym_u = sales_by_prod_ym_units.get(pid)
+        if not ym_u or len(ym_u) < 2:
+            return None
+        ym_dw = sales_by_prod_ym_dwsum[pid]
+        base_months_u: List[float] = []
+        base_months_d: List[float] = []
+        agg_months_u: List[float] = []
+        agg_months_d: List[float] = []
+        all_pts: List[Tuple[float, float]] = []
+        for ym, u in ym_u.items():
+            avg_d = ym_dw[ym] / u if u > 0 else 0.0
+            all_pts.append((avg_d, u))
+            if avg_d <= base_disc_max:
+                base_months_u.append(u)
+                base_months_d.append(avg_d)
+            elif avg_d >= agg_disc_min:
+                agg_months_u.append(u)
+                agg_months_d.append(avg_d)
+
+        if base_months_u and agg_months_u:
+            low_u = sum(base_months_u) / len(base_months_u)
+            high_u = sum(agg_months_u) / len(agg_months_u)
+            low_d = sum(base_months_d) / len(base_months_d)
+            high_d = sum(agg_months_d) / len(agg_months_d)
+        else:
+            # Comparar meses en cuartil inferior vs superior de descuento si difieren >= step_pp
+            all_pts.sort(key=lambda x: x[0])
+            if all_pts[-1][0] - all_pts[0][0] < step_pp:
+                return None
+            mid = len(all_pts) // 2
+            low_part = all_pts[:mid]
+            high_part = all_pts[mid:]
+            low_d = sum(x[0] for x in low_part) / len(low_part)
+            high_d = sum(x[0] for x in high_part) / len(high_part)
+            if high_d - low_d < step_pp:
+                return None
+            low_u = sum(x[1] for x in low_part) / len(low_part)
+            high_u = sum(x[1] for x in high_part) / len(high_part)
+
+        dd = high_d - low_d
+        if dd < step_pp or low_u <= 0:
+            return None
+        pct_change = ((high_u - low_u) / low_u) * 100.0
+        norm_5pp = (pct_change / dd) * step_pp
+        if norm_5pp >= high_pct:
+            lbl = "Alta"
+        elif norm_5pp >= med_pct:
+            lbl = "Media"
+        else:
+            lbl = "Baja"
+        return {
+            "price_sensitivity": lbl,
+            "price_sensitivity_is_estimate": True,
+            "price_sensitivity_source": "estimacion",
+            "sensitivity_pct_per_5pp": round(norm_5pp, 1),
+            "discount_changes_count": len({round(p[0] / 5.0) * 5.0 for p in all_pts}) - 1,
+            "price_effect_pct": round(pct_change, 1),
+            "price_change_before_monthly": round(low_u, 1),
+            "price_change_after_monthly": round(high_u, 1),
+            "last_price_change_label": f"estimación ({int(round(low_d))}% vs {int(round(high_d))}%)",
+        }
 
     results: Dict[int, Dict[str, Any]] = {}
     for pid in products_by_id:
-        timeline = sorted(day_disc_floor.get(pid, {}).items())
+        timeline = sorted(day_disc_floor.get(pid, {}).items()) if has_3m_snapshots else []
         if not timeline:
-            results[pid] = {
-                "price_sensitivity": "Sin datos",
-                "sensitivity_pct_per_5pp": None,
-                "discount_changes_count": 0,
-                "price_effect_pct": None,
-                "price_change_before_monthly": None,
-                "price_change_after_monthly": None,
-                "last_price_change_label": None,
-            }
+            est = _estimate_from_monthly_history(pid)
+            if est is not None:
+                results[pid] = est
+            else:
+                results[pid] = {
+                    "price_sensitivity": "Sin datos",
+                    "price_sensitivity_is_estimate": False,
+                    "price_sensitivity_source": "sin_datos",
+                    "sensitivity_pct_per_5pp": None,
+                    "discount_changes_count": 0,
+                    "price_effect_pct": None,
+                    "price_change_before_monthly": None,
+                    "price_change_after_monthly": None,
+                    "last_price_change_label": None,
+                }
             continue
 
         # Detectar regímenes de descuento y conteo de cambios
@@ -195,15 +285,21 @@ def _compute_price_sensitivity_and_effect(
                 elasticities.append(high_pct)
 
         if changes_count < min_changes or not elasticities:
-            results[pid] = {
-                "price_sensitivity": "Sin datos",
-                "sensitivity_pct_per_5pp": None,
-                "discount_changes_count": changes_count,
-                "price_effect_pct": None,
-                "price_change_before_monthly": None,
-                "price_change_after_monthly": None,
-                "last_price_change_label": None,
-            }
+            est = _estimate_from_monthly_history(pid) if not has_3m_snapshots else None
+            if est is not None:
+                results[pid] = est
+            else:
+                results[pid] = {
+                    "price_sensitivity": "Sin datos",
+                    "price_sensitivity_is_estimate": False,
+                    "price_sensitivity_source": "sin_datos",
+                    "sensitivity_pct_per_5pp": None,
+                    "discount_changes_count": changes_count,
+                    "price_effect_pct": None,
+                    "price_change_before_monthly": None,
+                    "price_change_after_monthly": None,
+                    "last_price_change_label": None,
+                }
             continue
 
         avg_el = sum(elasticities) / len(elasticities)
@@ -232,6 +328,8 @@ def _compute_price_sensitivity_and_effect(
 
         results[pid] = {
             "price_sensitivity": sens_label,
+            "price_sensitivity_is_estimate": False,
+            "price_sensitivity_source": "foto_diaria",
             "sensitivity_pct_per_5pp": round(avg_el, 1),
             "discount_changes_count": changes_count,
             "price_effect_pct": round(eff_pct, 1),
@@ -557,6 +655,8 @@ def compute_discount_engine(
             "next_margin_supplier_pct": next_margin_sup,
             "next_margin_landed_pct": next_margin_landed,
             "price_sensitivity": sensitivity,
+            "price_sensitivity_is_estimate": bool(sens_info.get("price_sensitivity_is_estimate", False)),
+            "price_sensitivity_source": sens_info.get("price_sensitivity_source", "sin_datos"),
             "sensitivity_pct_per_5pp": sens_info.get("sensitivity_pct_per_5pp"),
             "price_effect_pct": sens_info.get("price_effect_pct"),
             "price_change_before_monthly": sens_info.get("price_change_before_monthly"),
@@ -576,8 +676,15 @@ def compute_discount_engine(
     # --- 5. Resultado de la promoción anterior contra venta base ---
     prev_promo_result = compute_previous_promotion_result(conn, products_by_id, params, as_of, shared_data=sd)
 
+    snap_days_avail = (
+        len({r["snapshot_date"] for r in sd["snap_rows"]})
+        if "snap_rows" in sd
+        else int(conn.execute("SELECT COUNT(DISTINCT snapshot_date) FROM daily_snapshots").fetchone()[0] or 0)
+    )
+
     return {
         "as_of": as_of.isoformat(),
+        "snapshot_days_available": snap_days_avail,
         "by_product": by_product,
         "dynamic_adjustments": dynamic_adjustments,
         "rezagado_clock": rezagado_clock_items,
@@ -650,15 +757,21 @@ def compute_previous_promotion_result(
         rows = [
             r
             for r in sd["sales_rows"]
-            if r["channel"] == "Tienda" and not r["is_return"] and r["sale_date"] >= base_start_d
+            if r["channel"] == "Tienda"
+            and not r["is_return"]
+            and r["sale_date"] >= base_start_d
+            and (r.get("order_status") or "").strip().lower() != "informativo"
+            and ((r.get("discount_valid") is None) or bool(r.get("discount_valid")))
         ]
     else:
         rows = rows_to_dicts(
             conn.execute(
                 """
-                SELECT product_id, sale_date, units, discount_pct, net_price_unit, unit_cost
+                SELECT product_id, sale_date, units, discount_pct, net_price_unit, unit_cost, price_includes_iva
                 FROM sales_history
                 WHERE channel = 'Tienda' AND is_return = 0 AND sale_date >= ?
+                  AND COALESCE(discount_valid, 1) = 1
+                  AND LOWER(COALESCE(order_status, '')) != 'informativo'
                 """,
                 (base_start_d,),
             ).fetchall()

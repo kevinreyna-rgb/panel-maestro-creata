@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import rows_to_dicts
-from engines import ParamResolver, get_as_of_date, json_list, parse_date
+from engines import ParamResolver, compute_product_costs, get_as_of_date, json_list, parse_date
 
 SEMAPHORE_ICONS = {
     "verde": "check_circle",
@@ -36,6 +36,7 @@ SEMAPHORE_SEVERITY = {
 }
 
 NO_EXHIBITION_STATUSES = {"Bajo pedido", "Baja", "Outlet", "Candidato", "Sin definir"}
+NO_UNEXHIBITED_COUNTER_STATUSES = {"Bajo pedido", "Baja", "Sustituto"}
 
 
 def compute_allowed_stores(
@@ -125,6 +126,29 @@ def compute_exhibition_state(
         if "reservations" in sd
         else rows_to_dicts(conn.execute("SELECT * FROM exhibition_reservations WHERE status = 'apartado'").fetchall())
     )
+    suppliers = (
+        sd["suppliers"]
+        if "suppliers" in sd
+        else {s["id"]: s for s in rows_to_dicts(conn.execute("SELECT * FROM suppliers").fetchall())}
+    )
+    set_memberships = (
+        sd["set_memberships"]
+        if "set_memberships" in sd
+        else rows_to_dicts(conn.execute("SELECT * FROM product_set_memberships").fetchall())
+    )
+    try:
+        floor_events = (
+            sd["floor_display_events"]
+            if "floor_display_events" in sd
+            else rows_to_dicts(
+                conn.execute(
+                    "SELECT product_id, store_id, event_type, event_date, qty_after "
+                    "FROM floor_display_events ORDER BY event_date DESC, id DESC"
+                ).fetchall()
+            )
+        )
+    except sqlite3.OperationalError:
+        floor_events = []
 
     # Órdenes abiertas destinadas a exhibición por tienda (respetando D2)
     exclude_90_enabled = bool(params("exclude_po_overdue_enabled"))
@@ -201,11 +225,12 @@ def compute_exhibition_state(
         (c["store_id"], c["category"]): int(c["capacity_pieces"] or 0) for c in cap_rows
     }
 
-    # Días en piso sin venta por producto y tienda (basado en snapshots y última venta en esa tienda)
+    # Última fecha en que estuvo en piso en snapshots (para detectar "Dejó de exhibirse" si no hay evento)
     snap_floor_days = rows_to_dicts(
         conn.execute(
             """
-            SELECT ds.product_id, l.store_id, MIN(ds.snapshot_date) AS first_snap, COUNT(*) AS snap_days
+            SELECT ds.product_id, l.store_id, MIN(ds.snapshot_date) AS first_snap,
+                   MAX(ds.snapshot_date) AS last_snap, COUNT(*) AS snap_days
             FROM daily_snapshots ds
             JOIN locations l ON l.id = ds.location_id
             WHERE l.location_type = 'store_floor' AND ds.qty_physical > 0
@@ -216,6 +241,82 @@ def compute_exhibition_state(
     snap_floor_info: Dict[Tuple[int, int], Dict[str, Any]] = {
         (r["product_id"], r["store_id"]): r for r in snap_floor_days
     }
+    last_snap_floor_by_prod: Dict[int, str] = {}
+    last_snap_floor_by_prod_store: Dict[Tuple[int, int], str] = {}
+    for r in snap_floor_days:
+        pid_r = r["product_id"]
+        sid_r = r["store_id"]
+        ls = r["last_snap"]
+        if ls:
+            if pid_r not in last_snap_floor_by_prod or ls > last_snap_floor_by_prod[pid_r]:
+                last_snap_floor_by_prod[pid_r] = ls
+            last_snap_floor_by_prod_store[(pid_r, sid_r)] = ls
+
+    # Primer snapshot en bodega de tienda por (product_id, store_id)
+    snap_wh_rows = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT ds.product_id, l.store_id, MIN(ds.snapshot_date) AS first_wh_snap
+            FROM daily_snapshots ds
+            JOIN locations l ON l.id = ds.location_id
+            WHERE l.location_type = 'store_warehouse' AND (ds.qty_physical - ds.qty_reserved) > 0
+            GROUP BY ds.product_id, l.store_id
+            """
+        ).fetchall()
+    )
+    first_wh_snap_by_prod_store: Dict[Tuple[int, int], str] = {
+        (r["product_id"], r["store_id"]): r["first_wh_snap"] for r in snap_wh_rows if r["first_wh_snap"]
+    }
+
+    # Indexar floor_display_events (última salida_piso y primera recepcion_inicial)
+    last_exit_event_by_prod: Dict[int, str] = {}
+    last_exit_event_by_prod_store: Dict[Tuple[int, int], str] = {}
+    first_recv_event_by_prod: Dict[int, str] = {}
+    for ev in floor_events:
+        epid = ev["product_id"]
+        esid = ev.get("store_id")
+        etype = ev["event_type"]
+        edate = ev["event_date"]
+        if not edate:
+            continue
+        if etype == "salida_piso":
+            if epid not in last_exit_event_by_prod or edate > last_exit_event_by_prod[epid]:
+                last_exit_event_by_prod[epid] = edate
+            if esid is not None:
+                k = (epid, esid)
+                if k not in last_exit_event_by_prod_store or edate > last_exit_event_by_prod_store[k]:
+                    last_exit_event_by_prod_store[k] = edate
+        elif etype == "recepcion_inicial":
+            if epid not in first_recv_event_by_prod or edate < first_recv_event_by_prod[epid]:
+                first_recv_event_by_prod[epid] = edate
+
+    # Mapa de sets para verificar exhibición completa de sets (Complemento Sec. 2 pág. 2)
+    sets_members_map: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    seen_sm = set()
+    for sm in set_memberships:
+        if sm["product_id"] in products_by_id:
+            sets_members_map[sm["set_number"]].append((sm["product_id"], max(1, int(sm["qty_per_set"] or 1))))
+            seen_sm.add((sm["set_number"], sm["product_id"]))
+    for p in products:
+        sn = (p.get("set_number") or "").strip()
+        if sn and (sn, p["id"]) not in seen_sm:
+            sets_members_map[sn].append((p["id"], max(1, int(p.get("set_qty_per_set") or 1))))
+    multi_sets = {sn: mems for sn, mems in sets_members_map.items() if len(mems) >= 2}
+    prod_to_sets: Dict[int, List[str]] = defaultdict(list)
+    for sn, mems in multi_sets.items():
+        for mpid, _ in mems:
+            prod_to_sets[mpid].append(sn)
+
+    # Precalcular si cada set tiene al menos 1 set completo en piso en alguna tienda
+    set_is_complete_on_floor: Dict[str, bool] = {}
+    for sn, mems in multi_sets.items():
+        complete_any_store = False
+        for st in stores:
+            sid_s = st["id"]
+            if all(floor_qty_by_prod_store[mpid].get(sid_s, 0.0) >= qps for mpid, qps in mems):
+                complete_any_store = True
+                break
+        set_is_complete_on_floor[sn] = complete_any_store
 
     # Días en reparación (desde primer snapshot en reparaciones)
     snap_repairs = rows_to_dicts(
@@ -286,6 +387,156 @@ def compute_exhibition_state(
             if dns > max_dns:
                 max_dns = dns
         max_days_no_sale_by_prod[pid] = max_dns
+
+    # 1B. "Días en almacén sin exhibirse" (Complemento 11 dic Sec. 2 y Sec. 5)
+    unexh_amber_days = int(params("unexhibited_amber_days"))
+    unexh_red_days = int(params("unexhibited_red_days"))
+    boot_date_param = parse_date(params("floor_counter_boot_date")) or as_of
+
+    unexhibited_by_prod: Dict[int, Dict[str, Any]] = {}
+    for p in products:
+        pid = p["id"]
+        status = p["status"]
+        sup = suppliers.get(p["supplier_id"], {"origin": "nacional", "name": ""})
+        landed_cost = compute_product_costs(p, sup, params)["landed_cost"]
+
+        # Existencia en CEDIS + bodega de tiendas (excluye Reparaciones, Garantías, Incompletos, Mermas, Consignas)
+        cedis_av = float(cedis_avail_by_prod.get(pid, 0.0))
+        store_wh_map = wh_qty_by_prod_store.get(pid, {})
+        wh_total_av = sum(float(q) for q in store_wh_map.values() if q > 0)
+        warehouse_qty_total = cedis_av + wh_total_av
+
+        # Por tienda: días en la bodega de ESA tienda sin pasar a su piso
+        store_bodega_unexh: Dict[int, Dict[str, Any]] = {}
+        if status not in NO_UNEXHIBITED_COUNTER_STATUSES:
+            for st in stores:
+                sid = st["id"]
+                wh_q = float(store_wh_map.get(sid, 0.0))
+                fl_q = float(floor_qty_by_prod_store[pid].get(sid, 0.0))
+                if wh_q > 0 and fl_q <= 0:
+                    st_exit = parse_date(last_exit_event_by_prod_store.get((pid, sid)))
+                    if st_exit is None:
+                        ls_st = parse_date(last_snap_floor_by_prod_store.get((pid, sid)))
+                        if ls_st and ls_st < as_of:
+                            st_exit = ls_st
+                    if st_exit:
+                        st_days = max(0, (as_of - st_exit).days)
+                        st_var = "Dejó de exhibirse"
+                    else:
+                        ref_d = (
+                            parse_date(p.get("first_received_date"))
+                            or parse_date(first_recv_event_by_prod.get(pid))
+                            or parse_date(first_wh_snap_by_prod_store.get((pid, sid)))
+                            or parse_date(p.get("floor_boot_date"))
+                            or boot_date_param
+                        )
+                        st_days = max(0, (as_of - ref_d).days)
+                        st_var = "Nunca exhibido" if (p.get("first_received_date") or first_recv_event_by_prod.get(pid)) else "sin historia previa"
+                    store_bodega_unexh[sid] = {
+                        "store_id": sid,
+                        "store_code": st["code"],
+                        "store_name": st["name"],
+                        "days": st_days,
+                        "variant": st_var,
+                        "qty": int(round(wh_q)),
+                        "money_stopped": round(wh_q * landed_cost, 2),
+                    }
+
+        # No aplica a Bajo pedido, Baja, Sustituto
+        if status in NO_UNEXHIBITED_COUNTER_STATUSES:
+            unexhibited_by_prod[pid] = {
+                "applies": False,
+                "days_without_display": None,
+                "unexhibited_variant": None,
+                "unexhibited_no_prior_history": False,
+                "unexhibited_qty": 0,
+                "unexhibited_money_stopped": 0.0,
+                "unexhibited_color": "gris",
+                "unexhibited_action": "Ninguna",
+                "store_bodega_unexhibited_days": {},
+            }
+            continue
+
+        # Determinar si está exhibido (para sets: solo si está completo en piso de alguna tienda)
+        p_sets = prod_to_sets.get(pid)
+        if p_sets:
+            is_exhibited_net = any(set_is_complete_on_floor.get(sn, False) for sn in p_sets)
+        else:
+            is_exhibited_net = sum(floor_qty_by_prod_store[pid].values()) > 0
+
+        if is_exhibited_net:
+            # Contador en cero y fuera de la vista "Sin exhibir"
+            unexhibited_by_prod[pid] = {
+                "applies": False,
+                "days_without_display": 0,
+                "unexhibited_variant": None,
+                "unexhibited_no_prior_history": False,
+                "unexhibited_qty": 0,
+                "unexhibited_money_stopped": 0.0,
+                "unexhibited_color": "verde",
+                "unexhibited_action": "Ninguna",
+                "store_bodega_unexhibited_days": store_bodega_unexh,
+            }
+            continue
+
+        if warehouse_qty_total <= 0:
+            unexhibited_by_prod[pid] = {
+                "applies": False,
+                "days_without_display": None,
+                "unexhibited_variant": None,
+                "unexhibited_no_prior_history": False,
+                "unexhibited_qty": 0,
+                "unexhibited_money_stopped": 0.0,
+                "unexhibited_color": "gris",
+                "unexhibited_action": "Ninguna",
+                "store_bodega_unexhibited_days": store_bodega_unexh,
+            }
+            continue
+
+        # Existencia > 0 en CEDIS/bodega y 0 en piso (o set incompleto en piso)
+        last_exit_dt = parse_date(p.get("last_floor_exit_date")) or parse_date(last_exit_event_by_prod.get(pid))
+        if last_exit_dt is None:
+            ls_snap = parse_date(last_snap_floor_by_prod.get(pid))
+            if ls_snap and ls_snap < as_of:
+                last_exit_dt = ls_snap
+
+        first_recv_dt = parse_date(p.get("first_received_date")) or parse_date(first_recv_event_by_prod.get(pid))
+        if last_exit_dt is not None:
+            d_unexh = max(0, (as_of - last_exit_dt).days)
+            variant = "Dejó de exhibirse"
+            no_prior = False
+        elif first_recv_dt is not None and not bool(p.get("unexhibited_since_boot")):
+            d_unexh = max(0, (as_of - first_recv_dt).days)
+            variant = "Nunca exhibido"
+            no_prior = False
+        else:
+            boot_dt = parse_date(p.get("floor_boot_date")) or boot_date_param
+            d_unexh = max(0, (as_of - boot_dt).days)
+            variant = "sin historia previa"
+            no_prior = True
+
+        money_stopped = round(warehouse_qty_total * landed_cost, 2)
+        if d_unexh >= unexh_red_days:
+            u_color = "rojo"
+            u_action = "Exhibir"
+        elif d_unexh >= unexh_amber_days:
+            u_color = "ámbar"
+            u_action = "Proponer en el siguiente intercambio"
+        else:
+            u_color = "verde"
+            u_action = "Ninguna"
+
+        unexhibited_by_prod[pid] = {
+            "applies": True,
+            "days_without_display": d_unexh,
+            "unexhibited_variant": variant,
+            "unexhibited_no_prior_history": no_prior,
+            "unexhibited_qty": int(round(warehouse_qty_total)),
+            "unexhibited_money_stopped": money_stopped,
+            "unexhibited_color": u_color,
+            "unexhibited_action": u_action,
+            "store_bodega_unexhibited_days": store_bodega_unexh,
+        }
 
     # 2. Ocupación vs capacidad por tienda y categoría
     store_occupation: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -381,11 +632,12 @@ def compute_exhibition_state(
             "proposed_maestra_exit": exit_candidate,
         }
 
-    # 4. Sugeridos semanales Sale y Entra por tienda (PM Sec. 9.6)
+    # 4. Sugeridos semanales Sale y Entra por tienda (PM Sec. 9.6 + Complemento 11 dic Sec. 2 pág. 3)
     rez_cand_days = int(params("rezagado_candidate_days"))
     suggested_out_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     suggested_in_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     top_missing_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    unattended_red_unexhibited_by_store: Dict[int, int] = defaultdict(int)
     exit_candidates_by_store_cat: Dict[Tuple[int, str], List[Dict[str, Any]]] = defaultdict(list)
 
     for st in stores:
@@ -502,32 +754,60 @@ def compute_exhibition_state(
                     ),
                 })
 
+            unexh = unexhibited_by_prod.get(pid, {})
+            d_unexh = unexh.get("days_without_display")
+            u_color = unexh.get("unexhibited_color", "gris")
+            if u_color == "rojo" and (cedis_qty > 0 or wh_qty > 0):
+                unattended_red_unexhibited_by_store[sid] += 1
+
             if cedis_qty > 0 or wh_qty > 0:
                 cat = p["category"]
                 has_sp = store_has_space.get((sid, cat), True)
                 has_exit = len(exit_candidates_by_store_cat.get((sid, cat), [])) > 0
                 if is_top or has_sp or has_exit:
-                    priority = 0 if is_top else (1 if ainfo["obligation"] == "obligatoria" else 2)
-                    reason = (
-                        f"Top de la categoría, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
-                        if is_top
-                        else f"Rota a {other_rate:.1f} pzas/mes exhibido en otras tiendas; {int(round(cedis_qty + wh_qty))} pzas disponibles."
-                    )
+                    # Orden exacto Complemento Sec. 2 pág. 3:
+                    # 0 = Top obligatorio, 1 = resto Maestra obligatoria, 2 = permitidos por days_without_display DESC
+                    if is_top and ainfo["obligation"] == "obligatoria":
+                        priority = 0
+                    elif ainfo["obligation"] == "obligatoria":
+                        priority = 1
+                    else:
+                        priority = 2
+                    d_sort = int(d_unexh) if d_unexh is not None else -1
+                    if priority == 0:
+                        reason = f"Top obligatorio, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
+                    elif priority == 1:
+                        reason = f"Exhibición Maestra obligatoria, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
+                    elif d_unexh is not None and d_unexh > 0:
+                        reason = (
+                            f"Lleva {d_unexh} días sin exhibirse ({unexh.get('unexhibited_variant') or 'en almacén'}); "
+                            f"{int(round(cedis_qty + wh_qty))} pzas disponibles."
+                        )
+                    else:
+                        reason = f"Rota a {other_rate:.1f} pzas/mes exhibido en otras tiendas; {int(round(cedis_qty + wh_qty))} pzas disponibles."
+                    st_bod = (unexh.get("store_bodega_unexhibited_days") or {}).get(sid)
                     enter_candidates.append({
                         "priority": priority,
+                        "days_sort": d_sort,
                         "other_rate": other_rate,
                         "product_id": pid,
                         "sku": p["sku"],
                         "name": p["name"],
                         "category": cat,
                         "is_top": is_top,
+                        "obligation": ainfo["obligation"],
                         "cedis_available": int(round(cedis_qty)),
                         "store_warehouse_available": int(round(wh_qty)),
+                        "days_without_display": d_unexh,
+                        "unexhibited_variant": unexh.get("unexhibited_variant"),
+                        "unexhibited_color": u_color,
+                        "unexhibited_money_stopped": unexh.get("unexhibited_money_stopped", 0.0),
+                        "store_bodega_unexhibited_days": st_bod["days"] if st_bod else 0,
                         "reason": reason,
                     })
 
-        enter_candidates.sort(key=lambda x: (x["priority"], -x["other_rate"]))
-        suggested_in_by_store[sid] = enter_candidates[:15]
+        enter_candidates.sort(key=lambda x: (x["priority"], -x["days_sort"], -x["other_rate"]))
+        suggested_in_by_store[sid] = enter_candidates[:30]
 
     # 5. Estado en cada tienda por producto (PM Sec. 16 p. 26: En piso, Falta, Sin espacio, En camino, No aplica)
     store_status_by_prod: Dict[int, Dict[int, Dict[str, Any]]] = {}
@@ -642,6 +922,8 @@ def compute_exhibition_state(
         "store_status_by_product": store_status_by_prod,
         "days_no_sale_by_product_store": dict(days_no_sale_by_prod_store),
         "max_days_no_sale_by_product": max_days_no_sale_by_prod,
+        "unexhibited_by_product": unexhibited_by_prod,
+        "unattended_red_unexhibited_by_store": dict(unattended_red_unexhibited_by_store),
         "repair_qty_by_product": dict(repair_qty_by_prod),
         "repair_days_by_product": repair_days_by_prod,
         "trial_eval_by_product": trial_eval_by_prod,
@@ -850,6 +1132,23 @@ def evaluate_semaphores_and_alerts(
     else:
         ind_rep = _sem("verde", "Sano", "Sin piezas detenidas en reparación.")
 
+    # 10. Días en almacén sin exhibirse (Complemento 11 dic Sec. 2)
+    unexh_info = exh_state.get("unexhibited_by_product", {}).get(pid, {})
+    d_unexh = unexh_info.get("days_without_display")
+    u_col = unexh_info.get("unexhibited_color", "gris")
+    u_act = unexh_info.get("unexhibited_action", "Ninguna")
+    u_var = unexh_info.get("unexhibited_variant")
+    if d_unexh is None:
+        ind_unexh = _sem("gris", "No aplica", "Sin contador de almacén sin exhibir.")
+    elif d_unexh == 0 and not unexh_info.get("applies"):
+        ind_unexh = _sem("verde", "En piso", "Exhibido en piso.")
+    else:
+        lbl_u = f"{d_unexh} días ({u_var})" if u_var else f"{d_unexh} días sin exhibirse"
+        det_u = f"{unexh_info.get('unexhibited_qty', 0)} pzas sin exhibirse ({u_var or 'almacén'})."
+        ind_unexh = _sem(u_col, lbl_u, det_u, u_act if u_col == "rojo" else None)
+        if u_col == "ámbar":
+            ind_unexh["action"] = u_act
+
     indicators = {
         "disponibilidad": ind_disp,
         "exceso": ind_exc,
@@ -862,12 +1161,15 @@ def evaluate_semaphores_and_alerts(
         "reparaciones": ind_rep,
     }
 
-    # Semáforo general del producto (el más grave entre los propios del producto; no cuenta presupuesto salvo que afecte)
+    # Semáforo general del producto (el más grave entre los propios del producto + sin exhibirse; no cuenta presupuesto)
     own_keys = [
         "disponibilidad", "exceso", "dias_sin_venta", "exhibicion",
         "margen_maestra", "prueba", "orden_proveedor", "reparaciones",
     ]
-    worst_ind = max((indicators[k] for k in own_keys), key=lambda x: SEMAPHORE_SEVERITY[x["color"]])
+    own_inds = [indicators[k] for k in own_keys]
+    if unexh_info.get("applies"):
+        own_inds.append(ind_unexh)
+    worst_ind = max(own_inds, key=lambda x: SEMAPHORE_SEVERITY[x["color"]])
     overall = dict(worst_ind)
 
     # Lista de alertas (PM Sec. 9.7 + Sec. 16 + D2)
@@ -959,6 +1261,7 @@ def evaluate_semaphores_and_alerts(
     return {
         "overall": overall,
         "indicators": indicators,
+        "unexhibited_semaphore": ind_unexh,
         "alerts": alerts,
         "alert_names": [a["name"] for a in alerts],
     }

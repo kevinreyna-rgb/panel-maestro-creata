@@ -236,6 +236,13 @@
       const analysis = data.commercial_analysis || null;
       const history = Array.isArray(data.history) ? data.history : [];
       const comments = Array.isArray(data.comments) ? data.comments : [];
+      const floorEvents = Array.isArray(data.floor_display_events) ? data.floor_display_events : [];
+      const rawHistPrices = data.historical_list_prices;
+      const histPricesMeta = rawHistPrices && !Array.isArray(rawHistPrices) && typeof rawHistPrices === 'object' ? rawHistPrices : null;
+      const histPrices = Array.isArray(rawHistPrices)
+        ? rawHistPrices
+        : (histPricesMeta && Array.isArray(histPricesMeta.series) ? histPricesMeta.series : []);
+      const listPriceChanged = Boolean(p.list_price_changed || (histPricesMeta && histPricesMeta.changed));
       const sellThrough = data.sell_through || p.sell_through || null;
       const sem = p.semaphore || {};
 
@@ -285,15 +292,23 @@
               <div class="kv-item"><div class="kv-label">Medidas</div><div class="kv-value">${window.UI.esc(p.dimensions || p.measures || '—')}</div></div>
               <div class="kv-item"><div class="kv-label">CBM</div><div class="kv-value num">${window.UI.num(p.cbm, 2)}</div></div>
               <div class="kv-item"><div class="kv-label">Set</div><div class="kv-value">${window.UI.esc(p.set_code || '—')}</div></div>
-              <div class="kv-item"><div class="kv-label">Etiqueta de desempeño</div><div class="kv-value">${window.UI.esc(p.performance_label || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Etiqueta de desempeño</div><div class="kv-value">${window.UI.esc(p.performance_label || 'Sin clasificar')}</div></div>
               <div class="kv-item"><div class="kv-label">Etiqueta de rotación</div><div class="kv-value">${window.UI.esc(p.rotation_label || '—')}</div></div>
+              <div class="kv-item"><div class="kv-label">Sensibilidad al precio</div><div class="kv-value">${window.UI.esc(p.price_sensitivity || 'Sin datos')}${p.price_sensitivity_is_estimate ? ' <span class="pill">estimación</span>' : ''}</div></div>
               <div class="kv-item"><div class="kv-label">Descuento vigente</div><div class="kv-value num">${window.UI.pct(p.current_discount_pct)}</div></div>
+              ${
+                p.days_without_display !== null && p.days_without_display !== undefined
+                  ? `<div class="kv-item"><div class="kv-label">Días en almacén sin exhibirse</div><div class="kv-value">${window.UI.num(p.days_without_display, 0)} días${p.unexhibited_variant ? ` · ${window.UI.esc(p.unexhibited_variant)}` : ''}${!isStore && p.unexhibited_money_stopped !== undefined ? ` · ${window.UI.moneyInline(p.unexhibited_money_stopped, 'costo')}` : ''}</div></div>`
+                  : ''
+              }
               ${
                 !isStore
                   ? `<div class="kv-item"><div class="kv-label">Costo proveedor sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.supplier_cost)}</div></div>
                      <div class="kv-item"><div class="kv-label">Costo puesto sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.landed_cost)}</div></div>
                      <div class="kv-item"><div class="kv-label">Precio de lista sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.list_price)}</div></div>
-                     <div class="kv-item"><div class="kv-label">Margen</div><div class="kv-value num">${window.UI.pct(p.margin_pct, 1)}</div></div>`
+                     <div class="kv-item"><div class="kv-label">Margen</div><div class="kv-value num">${window.UI.pct(p.margin_pct, 1)}</div></div>
+                     <div class="kv-item"><div class="kv-label">Margen real (costo registrado)</div><div class="kv-value num">${window.UI.pct(p.real_margin_after_discount_pct, 1)}</div></div>
+                     <div class="kv-item"><div class="kv-label">Margen real (costo puesto CEDIS)</div><div class="kv-value num">${window.UI.pct(p.real_margin_landed_pct, 1)}</div></div>`
                   : `<div class="kv-item"><div class="kv-label">Precio de lista sin IVA</div><div class="kv-value num">${window.UI.moneyInline(p.list_price)}</div></div>`
               }
             </div>
@@ -428,6 +443,69 @@
                 : ''
             }
           </div>
+
+          <!-- Historial de entradas y salidas de piso (Complemento 11 dic Sec. 2) -->
+          <div class="drawer-section">
+            <h4>Historial de entradas y salidas de piso</h4>
+            ${
+              floorEvents.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Fecha</th><th>Tienda</th><th>Evento</th><th class="num">Piezas después</th></tr></thead>
+                    <tbody>${floorEvents
+                      .map((ev) => {
+                        const evMap = {
+                          entrada_piso: 'Entrada a piso',
+                          salida_piso: 'Salida de piso',
+                          recepcion_inicial: 'Recepción inicial',
+                          arranque_sin_historia: 'Arranque sin historia previa',
+                        };
+                        return `<tr>
+                          <td style="white-space:nowrap;">${window.UI.esc(ev.event_date || '')}</td>
+                          <td>${window.UI.esc(ev.store_name || 'Red / CEDIS')}</td>
+                          <td><span class="pill">${window.UI.esc(evMap[ev.event_type] || ev.event_type || '—')}</span></td>
+                          <td class="num">${window.UI.num(ev.qty_after, 0)}</td>
+                        </tr>`;
+                      })
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="muted">Sin movimientos de piso registrados.</div>'
+            }
+          </div>
+
+          <!-- Precio de lista histórico (Complemento 11 dic Sec. 3) -->
+          ${
+            histPrices.length
+              ? `<div class="drawer-section">
+                  <div class="row-between" style="margin-bottom:8px;">
+                    <h4 style="margin:0;">Precio de lista histórico</h4>
+                    ${listPriceChanged ? `<span class="pill pill-accent">Cambio de precio de lista${histPricesMeta && histPricesMeta.change_pct !== undefined && histPricesMeta.change_pct !== null ? ' (' + window.UI.pct(histPricesMeta.change_pct, 1) + ')' : ''}</span>` : ''}
+                  </div>
+                  ${
+                    histPricesMeta
+                      ? `<div class="kv-grid" style="margin-bottom:10px;">
+                          <div class="kv-item"><div class="kv-label">Primero</div><div class="kv-value num">${window.UI.moneyInline(histPricesMeta.first_price, 'precio')}</div></div>
+                          <div class="kv-item"><div class="kv-label">Último</div><div class="kv-value num">${window.UI.moneyInline(histPricesMeta.latest_price, 'precio')}</div></div>
+                          <div class="kv-item"><div class="kv-label">Mínimo</div><div class="kv-value num">${window.UI.moneyInline(histPricesMeta.min_price, 'precio')}</div></div>
+                          <div class="kv-item"><div class="kv-label">Máximo</div><div class="kv-value num">${window.UI.moneyInline(histPricesMeta.max_price, 'precio')}</div></div>
+                        </div>`
+                      : ''
+                  }
+                  <div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Periodo / Fecha</th><th class="money">Precio de lista sin IVA</th><th class="num">Descuento promedio</th></tr></thead>
+                    <tbody>${histPrices
+                      .slice(0, 12)
+                      .map(
+                        (hp) => `<tr>
+                          <td>${window.UI.esc(hp.month || hp.date || hp.period || '—')}</td>
+                          <td class="money">${window.UI.money(hp.list_price ?? hp.list_price_unit, 'precio')}</td>
+                          <td class="num">${hp.avg_discount_pct !== undefined ? window.UI.pct(hp.avg_discount_pct, 1) : '—'}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>
+                </div>`
+              : ''
+          }
 
           <!-- Comparativa contra sustituto -->
           ${

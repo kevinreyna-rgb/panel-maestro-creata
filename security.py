@@ -1393,6 +1393,24 @@ FORBIDDEN_KEYS_GERENTE_TIENDA: Set[str] = {
     "total_inventory_cost",
     "total_order_cost",
     "out_of_budget_top_cost",
+    # Paso 2 (Complemento 11 dic): dinero detenido, costos/márgenes reales y ventas bajo costo
+    "unexhibited_money_stopped",
+    "money_stopped",
+    "store_bodega_unexhibited_money_stopped",
+    "unexhibited_60d_cost_mxn",
+    "unexhibited_60d_cost",
+    "real_margin_after_discount_pct",
+    "real_margin_landed_pct",
+    "margin_landed_pct",
+    "next_margin_pct",
+    "below_cost_loss_mxn_12m",
+    "below_cost_units_12m",
+    "below_cost_lines_12m",
+    "below_cost_sales",
+    "line_total_cost",
+    "merchandise_cost",
+    "order_cost_supplier",
+    "order_cost_freight",
 }
 
 FORBIDDEN_KEY_SUBSTRINGS: Tuple[str, ...] = (
@@ -1407,6 +1425,10 @@ FORBIDDEN_KEY_SUBSTRINGS: Tuple[str, ...] = (
     "budget",
     "markup",
     "gmroi",
+    "money_stopped",
+    "dinero detenido",
+    "dinero_detenido",
+    "below_cost",
 )
 
 PER_STORE_DICT_KEYS: Set[str] = {
@@ -1424,6 +1446,7 @@ PER_STORE_DICT_KEYS: Set[str] = {
     "store_states",
     "per_store",
     "stores_status",
+    "store_bodega_unexhibited_days",
 }
 
 PER_STORE_LIST_KEYS: Set[str] = PER_STORE_DICT_KEYS.union(
@@ -1439,6 +1462,10 @@ PER_STORE_LIST_KEYS: Set[str] = PER_STORE_DICT_KEYS.union(
         "missing_stores",
         "new_stores_rotating",
         "old_stores_rotating",
+        "eligible_display_stores",
+        "eligible_stores",
+        "floor_display_events",
+        "store_bodega_unexhibited",
     }
 )
 

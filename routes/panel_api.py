@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from flask import Blueprint, Response, abort, current_app, g, request, send_file
 
 from connectors.odoo_adapter import get_odoo_adapter
-from db import now_iso, today_iso
+from db import get_param, load_parameters_map, now_iso, today_iso
 from engines.pipeline import (
     get_product_detail as engine_get_product_detail,
     load_cached_budgets,
@@ -136,6 +136,8 @@ PANEL_COLUMNS_CATALOG: List[Dict[str, Any]] = [
     {"key": "exhibition_stores_on_floor", "label": "Tiendas en piso", "block": "Exhibición", "default_visible": False, "type": "text"},
     {"key": "status", "label": "Estatus", "block": "Exhibición", "default_visible": True, "type": "text", "security_field": "status"},
     {"key": "days_on_floor_no_sale", "label": "Días en piso sin venta", "block": "Exhibición", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "days_without_display", "label": "Días en almacén sin exhibirse", "block": "Exhibición", "default_visible": True, "type": "number", "align": "right"},
+    {"key": "unexhibited_money_stopped", "label": "Dinero detenido sin exhibir (sin IVA)", "block": "Exhibición", "default_visible": False, "type": "currency", "align": "right", "hide_for_store": True},
     {"key": "format", "label": "Formato de tienda", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "allowed_formats_json"},
     {"key": "city", "label": "Ciudad", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "allowed_cities_json"},
     {"key": "replaces_product_sku", "label": "Sustituye a", "block": "Exhibición", "default_visible": False, "type": "text", "security_field": "replaces_product_id"},
@@ -186,6 +188,8 @@ PANEL_COLUMNS_CATALOG: List[Dict[str, Any]] = [
     # Bloque Precio
     {"key": "current_discount_pct", "label": "Descuento vigente", "block": "Precio", "default_visible": True, "type": "percent", "align": "right"},
     {"key": "margin_pct", "label": "Margen", "block": "Precio", "default_visible": True, "type": "percent", "align": "right", "hide_for_store": True},
+    {"key": "real_margin_after_discount_pct", "label": "Margen real tras descuento", "block": "Precio", "default_visible": False, "type": "percent", "align": "right", "hide_for_store": True},
+    {"key": "real_margin_landed_pct", "label": "Margen real puesto en CEDIS", "block": "Precio", "default_visible": False, "type": "percent", "align": "right", "hide_for_store": True},
     {"key": "next_discount_pct", "label": "Nuevo descuento", "block": "Precio", "default_visible": True, "type": "percent", "align": "right", "security_field": "manual_discount_pct"},
     {"key": "supplier_cost", "label": "Costo proveedor (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right", "security_field": "cost", "hide_for_store": True},
     {"key": "landed_cost", "label": "Costo puesto (sin IVA)", "block": "Precio", "default_visible": False, "type": "currency", "align": "right", "hide_for_store": True},
@@ -233,6 +237,9 @@ PANEL_DETAIL_ONLY_KEYS = frozenset(
         "substitute_comparison",
         "exhibition_lines",
         "sell_through",
+        "historical_list_prices",
+        "floor_display_events",
+        "eligible_display_stores",
     }
 )
 
@@ -430,6 +437,8 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
     subst_f = (args.get("has_substitute") or "").strip().lower()
     edited_f = (args.get("edited_only") or "").strip().lower()
     set_f = (args.get("is_set") or "").strip().lower()
+    unexh_only_arg = str(args.get("unexhibited_only") or "").strip().lower() in ("1", "true", "si", "sí")
+    unexh_color_f = (args.get("unexhibited_color") or "").strip().lower()
 
     extra_filters: Dict[str, Any] = {}
     raw_filters = args.get("filters")
@@ -438,6 +447,18 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
             extra_filters = json.loads(raw_filters) if isinstance(raw_filters, str) else dict(raw_filters)
         except Exception:
             extra_filters = {}
+
+    if not unexh_only_arg and extra_filters.get("unexhibited_only") in (True, 1, "1", "true", "si", "sí"):
+        unexh_only_arg = True
+    if not unexh_color_f and extra_filters.get("unexhibited_color"):
+        unexh_color_f = str(extra_filters.get("unexhibited_color")).strip().lower()
+    norm_ucol = (
+        {"red": "rojo", "amber": "ámbar", "ambar": "ámbar", "green": "verde", "gray": "gris", "grey": "gris"}.get(
+            unexh_color_f, unexh_color_f
+        )
+        if unexh_color_f
+        else ""
+    )
 
     out: List[Dict[str, Any]] = []
     for r in rows:
@@ -498,6 +519,22 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
             continue
         if set_f in ("0", "false", "no") and (r.get("is_set") or r.get("set_code")):
             continue
+        is_unexh = (
+            bool(r.get("unexhibited_applies"))
+            if "unexhibited_applies" in r
+            else (r.get("days_without_display") is not None and int(r.get("unexhibited_qty") or 0) > 0)
+        )
+        if unexh_only_arg and not is_unexh:
+            continue
+        if norm_ucol:
+            row_ucol = str(
+                r.get("unexhibited_color") or (r.get("unexhibited_semaphore") or {}).get("color") or ""
+            ).strip().lower()
+            row_ucol_norm = {"ambar": "ámbar", "amber": "ámbar", "red": "rojo", "green": "verde", "gray": "gris"}.get(
+                row_ucol, row_ucol
+            )
+            if not is_unexh or row_ucol_norm != norm_ucol:
+                continue
         if store_f and store_f.isdigit():
             sid = int(store_f)
             if user["role"] == "gerente_tienda" and user.get("store_id") and sid != int(user["store_id"]):
@@ -520,6 +557,8 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
         if extra_filters:
             matched = True
             for col_k, needle in extra_filters.items():
+                if col_k in ("unexhibited_only", "unexhibited_color"):
+                    continue
                 if needle is None or str(needle).strip() == "":
                     continue
                 val = r.get(col_k)
@@ -531,23 +570,29 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
 
         out.append(r)
 
-    # Orden: Top en rojo primero por defecto (PM Sec. 8)
+    # Orden: Top en rojo primero por defecto (PM Sec. 8).
+    # Cuando se ordena por columna (`sort_by`), los valores `None` SIEMPRE van al final (tanto asc como desc).
     sort_by = (args.get("sort_by") or "").strip()
     sort_dir = (args.get("sort_dir") or "asc").strip().lower()
     if sort_by:
         rev = sort_dir == "desc"
 
-        def _sort_key(item: Dict[str, Any]):
+        def _extract_sort_val(item: Dict[str, Any]):
             val = item.get(sort_by)
             if isinstance(val, dict):
-                val = val.get("label") or val.get("color") or ""
-            if val is None:
-                return (1, 0, "")
+                val = val.get("label") or val.get("color")
+            return val
+
+        def _sort_key_non_null(item: Dict[str, Any]):
+            val = _extract_sort_val(item)
             if isinstance(val, (int, float)):
                 return (0, float(val), "")
-            return (0, 0.0, str(val).lower())
+            return (1, 0.0, str(val).lower())
 
-        out.sort(key=_sort_key, reverse=rev)
+        non_null = [r for r in out if _extract_sort_val(r) is not None]
+        nulls = [r for r in out if _extract_sort_val(r) is None]
+        non_null.sort(key=_sort_key_non_null, reverse=rev)
+        out = non_null + nulls
     else:
         sem_rank = {"rojo": 0, "ámbar": 1, "gris": 2, "verde": 3}
         out.sort(
@@ -602,6 +647,7 @@ def _build_groups(rows: List[Dict[str, Any]], group_by: str) -> List[Dict[str, A
 # ---------------------------------------------------------------------------
 
 @panel_bp.route("/api/inicio", methods=["GET"])
+@panel_bp.route("/api/home", methods=["GET"])
 @auth_required("inicio")
 def get_inicio():
     conn = get_db()
@@ -613,6 +659,13 @@ def get_inicio():
         rows = pipe["panel_rows"]
         panel_by_id = pipe["panel_by_product"]
         kpis = dict(pipe["summary_kpis"])
+        params_map = load_parameters_map(conn)
+        unexh_amber_days = int(get_param(params_map, "unexhibited_amber_days", default=30) or 30)
+        unexh_red_days = int(get_param(params_map, "unexhibited_red_days", default=60) or 60)
+        kpis["unexhibited_amber_days"] = unexh_amber_days
+        kpis["unexhibited_red_days"] = unexh_red_days
+        kpis["unexhibited_60d_count"] = int(kpis.get("unexhibited_60d_count") or 0)
+        kpis["unexhibited_60d_cost_mxn"] = round(float(kpis.get("unexhibited_60d_cost_mxn") or 0.0), 2)
         raw_overdue = pipe["overdue_orders"] or []
         overdue_orders = []
         overdue_cost_total = 0.0
@@ -700,15 +753,16 @@ def get_inicio():
             _card("pruebas_evaluar", "Productos en prueba por evaluar", trial_due, "ámbar", "Cumplieron 60 días de prueba en piso", "panel_maestro", {"tab": "candidatos", "status": "Prueba"}),
             _card("sobrestock", "Exceso de inventario (>240 días)", overstock_count, "ámbar", "Productos con sobrestock severo o sin venta en 12 meses", "panel_maestro", {"only_red": 1}),
             _card("llegadas_15d", "Llegadas próximas (15 días)", upcoming_15d, "verde", "Mercancía programada para arribo en las próximas 2 semanas", "promociones", {"tab": "calendario"}),
+            _card("sin_exhibir_60d", f"Sin exhibirse ({unexh_red_days} días o más)", kpis["unexhibited_60d_count"], "rojo", "Productos con existencia en almacén sin exhibirse en piso", "panel_maestro", {"unexhibited_only": 1, "sort_by": "days_without_display", "sort_dir": "desc"}),
             _card("sin_certificar", "Datos pendientes / Sin certificar", uncertified_prods, "gris", "Productos con CBM, costo o días de producción sin certificar", "configuracion", {"tab": "pendientes"}),
         ]
 
         role_card_ids = {
-            "direccion": ["pedidos_aprobar", "fuera_presupuesto", "categorias_excedidas", "top_quiebre", "ordenes_vencidas", "sobrestock", "pruebas_evaluar", "picos_clasificar", "sin_certificar", "llegadas_15d"],
-            "compras": ["top_quiebre", "ordenes_vencidas", "fuera_presupuesto", "categorias_excedidas", "llegadas_15d", "sin_certificar", "sobrestock", "pedidos_aprobar", "pruebas_evaluar", "picos_clasificar"],
-            "gerente_comercial": ["top_quiebre", "picos_clasificar", "ajustes_dinamicos", "reloj_rezagados", "intercambios_pendientes", "pruebas_evaluar", "sobrestock", "categorias_excedidas", "sin_certificar", "llegadas_15d"],
-            "almacen": ["llegadas_15d", "ordenes_vencidas", "intercambios_pendientes", "top_quiebre", "sobrestock", "sin_certificar"],
-            "administrador": ["sin_certificar", "ordenes_vencidas", "pedidos_aprobar", "picos_clasificar", "top_quiebre"],
+            "direccion": ["pedidos_aprobar", "fuera_presupuesto", "categorias_excedidas", "top_quiebre", "sin_exhibir_60d", "ordenes_vencidas", "sobrestock", "pruebas_evaluar", "picos_clasificar", "sin_certificar", "llegadas_15d"],
+            "compras": ["top_quiebre", "ordenes_vencidas", "fuera_presupuesto", "categorias_excedidas", "llegadas_15d", "sin_exhibir_60d", "sin_certificar", "sobrestock", "pedidos_aprobar", "pruebas_evaluar", "picos_clasificar"],
+            "gerente_comercial": ["top_quiebre", "sin_exhibir_60d", "picos_clasificar", "ajustes_dinamicos", "reloj_rezagados", "intercambios_pendientes", "pruebas_evaluar", "sobrestock", "categorias_excedidas", "sin_certificar", "llegadas_15d"],
+            "almacen": ["llegadas_15d", "sin_exhibir_60d", "ordenes_vencidas", "intercambios_pendientes", "top_quiebre", "sobrestock", "sin_certificar"],
+            "administrador": ["sin_certificar", "sin_exhibir_60d", "ordenes_vencidas", "pedidos_aprobar", "picos_clasificar", "top_quiebre"],
         }
 
         store_home = None
@@ -737,10 +791,20 @@ def get_inicio():
                 ORDER BY db.id DESC LIMIT 8
                 """
             ).fetchall()
+            store_unexh_60d_count = sum(
+                1
+                for r in rows
+                if r.get("days_without_display") is not None
+                and int(r.get("days_without_display") or 0) >= unexh_red_days
+                and ((r.get("exhibition_status_by_store_id") or {}).get(sid) or {}).get("allowed")
+            )
+            kpis["unexhibited_60d_count"] = store_unexh_60d_count
+            kpis.pop("unexhibited_60d_cost_mxn", None)
             store_home = {
                 "store_id": sid,
                 "store_name": store_obj["name"] if store_obj else user.get("store_name"),
                 "on_floor_count": len(on_floor_rows),
+                "unexhibited_60d_count": store_unexh_60d_count,
                 "entering_this_week": sug_in[:6],
                 "leaving_this_week": sug_out[:6],
                 "without_backup": without_backup[:8],
@@ -764,10 +828,14 @@ def get_inicio():
             "role": role,
             "as_of_date": pipe["as_of"],
             "kpis": kpis,
+            "unexhibited_60d_count": kpis["unexhibited_60d_count"],
+            "unexhibited_red_days": unexh_red_days,
             "overdue_orders": [] if role == "gerente_tienda" else overdue_orders,
             "cards": cards,
             "store_home": store_home,
         }
+        if role != "gerente_tienda":
+            out_inicio["unexhibited_60d_cost_mxn"] = kpis.get("unexhibited_60d_cost_mxn", 0.0)
         if is_system_owner(user):
             out_inicio["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
         return out_inicio
@@ -976,6 +1044,8 @@ def get_product_detail(product_id: int):
         if user["role"] == "gerente_tienda" and user.get("store_id") and sid != int(user["store_id"]):
             continue
         s_sales = sales_by_st.get(sid) or sales_by_st.get(str(sid)) or {}
+        st_bod_map = prod.get("store_bodega_unexhibited_days") or {}
+        st_bod_info = st_bod_map.get(sid) or st_bod_map.get(str(sid)) or {}
         st_perf.append(
             {
                 "store_id": sid,
@@ -985,6 +1055,7 @@ def get_product_detail(product_id: int):
                 "allowed": st_info.get("allowed"),
                 "floor_qty": st_info.get("floor_qty", 0),
                 "warehouse_qty": st_info.get("warehouse_qty", 0),
+                "store_bodega_unexhibited_days": st_bod_info.get("days", 0) if isinstance(st_bod_info, dict) else 0,
                 "units_6m": s_sales.get("units_6m", 0),
                 "avg_monthly": s_sales.get("avg_monthly", 0),
                 "days_on_floor": st_info.get("days_on_floor_no_sale", 0),
@@ -1006,10 +1077,56 @@ def get_product_detail(product_id: int):
             "sell_through": sell_through,
             "substitute_comparison": prod.get("substitute_comparison"),
             "commercial_analysis": prod.get("commercial_analysis") or {},
+            "floor_display_events": prod.get("floor_display_events") or [],
+            "eligible_display_stores": prod.get("eligible_display_stores") or [],
+            "historical_list_prices": prod.get("historical_list_prices"),
             "history": history,
             "comments": comments,
             "prev_id": prev_id,
             "next_id": next_id,
+        },
+        user,
+    )
+
+
+@panel_bp.route("/api/products/<int:product_id>/exhibir-options", methods=["GET"])
+@auth_required("panel_maestro")
+def get_product_exhibir_options(product_id: int):
+    """Devuelve las tiendas elegibles (obligatorias o permitidas con espacio) para el botón 'Exhibir'."""
+    conn = get_db()
+    user = g.current_user
+
+    raw_prod = engine_get_product_detail(conn, product_id)
+    if raw_prod is None:
+        return json_ok({"error": "Producto no encontrado.", "code": "not_found"}, user, status=404)
+
+    elig_raw = list(raw_prod.get("eligible_display_stores") or [])
+    if user["role"] == "gerente_tienda" and user.get("store_id"):
+        own_sid = int(user["store_id"])
+        elig_raw = [s for s in elig_raw if int(s.get("store_id") or -1) == own_sid]
+
+    def _elig_sort_key(s: Dict[str, Any]):
+        ob = str(s.get("obligation") or "").lower()
+        ob_rank = 0 if "obligator" in ob or "top" in ob else (1 if "permitid" in ob else 2)
+        free = int(s.get("free_slots") or 0)
+        return (0 if free > 0 else 1, ob_rank, -free, str(s.get("store_name") or ""))
+
+    elig_raw.sort(key=_elig_sort_key)
+
+    return json_ok(
+        {
+            "product_id": int(raw_prod["id"]),
+            "sku": raw_prod.get("sku"),
+            "name": raw_prod.get("name"),
+            "category": raw_prod.get("category"),
+            "status": raw_prod.get("status"),
+            "days_without_display": raw_prod.get("days_without_display"),
+            "unexhibited_variant": raw_prod.get("unexhibited_variant"),
+            "unexhibited_color": raw_prod.get("unexhibited_color"),
+            "unexhibited_action": raw_prod.get("unexhibited_action"),
+            "unexhibited_qty": int(raw_prod.get("unexhibited_qty") or 0),
+            "unexhibited_money_stopped": raw_prod.get("unexhibited_money_stopped", 0.0),
+            "eligible_stores": elig_raw,
         },
         user,
     )
@@ -1341,6 +1458,21 @@ def list_saved_views():
                 **cfg,
             }
         )
+    if not any((v.get("name") or "").strip().lower() == "sin exhibir" for v in views):
+        views.append(
+            {
+                "id": "sin_exhibir",
+                "name": "Sin exhibir",
+                "scope": "role",
+                "role_scope": None,
+                "is_default": False,
+                "can_delete": False,
+                "blocks": ["producto", "exhibicion", "inventario"],
+                "filters": {"unexhibited_only": True},
+                "sort_by": "days_without_display",
+                "sort_dir": "desc",
+            }
+        )
     return json_ok({"views": views}, user)
 
 
@@ -1369,6 +1501,10 @@ def save_view():
         "sort": data.get("sort") or [],
         "group_by": data.get("group_by") or "",
     }
+    if data.get("sort_by"):
+        cfg["sort_by"] = str(data["sort_by"])
+    if data.get("sort_dir"):
+        cfg["sort_dir"] = str(data["sort_dir"])
     now = now_iso()
     cur = conn.execute(
         """
@@ -1610,9 +1746,16 @@ def export_panel_excel():
         wanted = {c.strip() for c in req_cols.split(",") if c.strip()}
         export_cols = [c for c in columns if c["key"] in wanted]
     else:
-        export_cols = [c for c in columns if c["default_visible"]]
+        export_cols = []
+        for c in columns:
+            if c["default_visible"]:
+                export_cols.append(c)
+            elif c["key"] == "unexhibited_money_stopped" and user["role"] != "gerente_tienda":
+                export_cols.append(c)
     if not export_cols:
         export_cols = [c for c in columns if c["default_visible"]]
+    if user["role"] == "gerente_tienda":
+        export_cols = [c for c in export_cols if c["key"] != "unexhibited_money_stopped"]
 
     include_photos = request.args.get("include_photos", "1").strip().lower() not in ("0", "false", "no")
     # Resolver local/Drive en RAM para URLs `/api/photos/local/<rel>` y `/api/photos/drive/<file_id>` (cero copias en disco)

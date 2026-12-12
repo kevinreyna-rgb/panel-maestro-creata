@@ -47,6 +47,9 @@
         const certPct = kpis.certified_data_pct;
         const overdueCount = kpis.overdue_orders_count ?? overdue.length;
         const overdue90 = kpis.overdue_90_orders_count ?? overdue.filter((o) => o.over_90_days).length;
+        const unexRedDays = kpis.unexhibited_red_days ?? 60;
+        const unexCount = kpis.unexhibited_60d_count ?? 0;
+        const unexCost = kpis.unexhibited_60d_cost_mxn;
 
         sections.push(`
           <section class="kpi-grid" aria-label="Indicadores de salud">
@@ -58,7 +61,7 @@
             <div class="kpi-card">
               <div class="kpi-label">Días de inventario</div>
               <div class="kpi-value num">${kpis.inventory_days !== undefined ? window.UI.num(kpis.inventory_days, 0) + ' días' : (kpis.products_in_red !== undefined ? window.UI.num(kpis.products_in_red, 0) + ' en rojo' : '—')}</div>
-              <div class="kpi-sub">${kpis.products_in_red !== undefined ? `${window.UI.num(kpis.products_in_red, 0)} productos en rojo` : 'Cobertura de red'}</div>
+              <div class="kpi-sub">${kpis.products_in_red !== undefined ? `${window.UI.num(kpis.products_in_red, 0)} en rojo` : ''}</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Presupuesto usado</div>
@@ -73,7 +76,6 @@
             <div class="kpi-card">
               <div class="kpi-label">Datos certificados</div>
               <div class="kpi-value num">${window.UI.pct(certPct, 1)}</div>
-              <div class="kpi-sub">Catálogo verificado</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Órdenes vencidas</div>
@@ -83,6 +85,11 @@
                 ${overdue90 > 0 ? `${window.UI.num(overdue90, 0)} vencidas más de 90 días · Meta: 0` : 'Meta: 0'}
               </div>
             </div>
+            <button type="button" class="kpi-card" id="kpi-unexhibited-60d" style="text-align:left;cursor:pointer;font-family:var(--font-sans);">
+              <div class="kpi-label">Sin exhibirse (${window.UI.num(unexRedDays, 0)} días o más)</div>
+              <div class="kpi-value num" style="${unexCount > 0 ? 'color:var(--red);' : ''}">${window.UI.num(unexCount, 0)}</div>
+              <div class="kpi-sub">${unexCost !== undefined && unexCost !== null ? window.UI.moneyInline(unexCost, 'costo') : ''}</div>
+            </button>
           </section>
         `);
       }
@@ -229,6 +236,17 @@
 
       const goTiendas = container.querySelector('#btn-go-tiendas');
       if (goTiendas) goTiendas.addEventListener('click', () => window.App.navigate('tiendas', {}));
+
+      const kpiUnex = container.querySelector('#kpi-unexhibited-60d');
+      if (kpiUnex) {
+        kpiUnex.addEventListener('click', () => {
+          window.App.navigate('panel_maestro', {
+            unexhibited_only: 1,
+            sort_by: 'days_without_display',
+            sort_dir: 'desc',
+          });
+        });
+      }
 
       container.querySelectorAll('.js-open-product').forEach((btn) => {
         btn.addEventListener('click', () => {

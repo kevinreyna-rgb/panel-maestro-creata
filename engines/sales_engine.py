@@ -104,6 +104,8 @@ def detect_unlinked_peaks(
     for row in sales_rows:
         if row["channel"] != "Tienda" or row["is_return"]:
             continue
+        if (row.get("order_status") or "").strip().lower() == "informativo":
+            continue
         if row.get("peak_id"):
             continue
         folio = row["folio"]
@@ -113,13 +115,16 @@ def detect_unlinked_peaks(
         prod = products_by_id.get(row["product_id"], {})
         model = _model_group_key(prod) if prod else str(row["product_id"])
         iva_rate = float(params("iva_rate"))
-        folio_totals[folio] += units * float(row["net_price_unit"] or 0.0) * (1.0 + iva_rate)
+        price_mult = 1.0 if row.get("price_includes_iva") else (1.0 + iva_rate)
+        folio_totals[folio] += units * float(row["net_price_unit"] or 0.0) * price_mult
         folio_model_units[(folio, model)] += units
         folio_model_chair[(folio, model)] = _is_chair_or_stool(prod)
 
     detected: Dict[int, str] = {}
     for row in sales_rows:
         if row["channel"] != "Tienda" or row["is_return"] or row.get("peak_id"):
+            continue
+        if (row.get("order_status") or "").strip().lower() == "informativo":
             continue
         folio = row["folio"]
         prod = products_by_id.get(row["product_id"], {})
@@ -146,10 +151,11 @@ def build_single_product_chart_24m(
     prod = conn.execute("SELECT current_discount_pct FROM products WHERE id = ?", (product_id,)).fetchone()
     default_disc = float(prod["current_discount_pct"] or 20.0) if prod else 20.0
 
-    # Ventas del producto
+    # Ventas del producto (excluyendo Informativo)
     sales = conn.execute(
         """
-        SELECT sh.sale_date, sh.units, sh.discount_pct, sh.channel, sh.is_return,
+        SELECT sh.sale_date, sh.units, sh.discount_pct, sh.discount_valid,
+               sh.channel, sh.is_return, sh.order_status, sh.store_id, sh.source,
                sp.classification AS peak_class
         FROM sales_history sh
         LEFT JOIN sales_peaks sp ON sp.id = sh.peak_id
@@ -168,9 +174,11 @@ def build_single_product_chart_24m(
         ym = str(r["sale_date"])[:7]
         if ym not in months_set:
             continue
+        if (r["order_status"] or "").strip().lower() == "informativo":
+            continue
         raw_u = float(r["units"] or 0.0)
         u = -abs(raw_u) if (r["is_return"] and raw_u > 0) else raw_u
-        if r["channel"] == "Proyecto":
+        if r["channel"] == "Proyecto" or (r["source"] == "paso2_ventas" and r["store_id"] is None):
             m_excl[ym] += max(0.0, u)
             continue
         pcls = r["peak_class"]
@@ -180,7 +188,8 @@ def build_single_product_chart_24m(
             m_excl[ym] += max(0.0, u)
             continue
         m_clean[ym] += u
-        if u > 0:
+        disc_ok = (r["discount_valid"] is None) or bool(r["discount_valid"])
+        if u > 0 and disc_ok:
             m_dwsum[ym] += float(r["discount_pct"] or 0.0) * u
             m_dunits[ym] += u
 
@@ -428,10 +437,14 @@ def compute_sales_engine(
     # Ventanas rodantes y desgloses
     units_6m_all: Dict[int, float] = defaultdict(float)
     units_6m_base: Dict[int, float] = defaultdict(float)
+    units_6m_mid: Dict[int, float] = defaultdict(float)
     units_6m_agg: Dict[int, float] = defaultdict(float)
+    units_6m_disc_valid: Dict[int, float] = defaultdict(float)
     units_12m_all: Dict[int, float] = defaultdict(float)
     units_12m_base: Dict[int, float] = defaultdict(float)
+    units_12m_mid: Dict[int, float] = defaultdict(float)
     units_12m_agg: Dict[int, float] = defaultdict(float)
+    units_12m_disc_valid: Dict[int, float] = defaultdict(float)
     units_30d_demand: Dict[int, float] = defaultdict(float)
     units_90d_demand: Dict[int, float] = defaultdict(float)
     units_3m_store: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
@@ -442,6 +455,7 @@ def compute_sales_engine(
     rev_6m: Dict[int, float] = defaultdict(float)
     cost_6m: Dict[int, float] = defaultdict(float)
     rev_12m: Dict[int, float] = defaultdict(float)
+    rev_margin_12m: Dict[int, float] = defaultdict(float)
     cost_12m: Dict[int, float] = defaultdict(float)
     disc_wsum_6m: Dict[int, float] = defaultdict(float)
     disc_units_6m: Dict[int, float] = defaultdict(float)
@@ -452,6 +466,18 @@ def compute_sales_engine(
     last_sale_date_by_prod_store: Dict[int, Dict[int, str]] = defaultdict(dict)
     b2b_units_12m: Dict[int, float] = defaultdict(float)
     b2b_rev_12m: Dict[int, float] = defaultdict(float)
+    below_cost_units_12m: Dict[int, float] = defaultdict(float)
+    below_cost_lines_12m: Dict[int, int] = defaultdict(int)
+    below_cost_loss_12m: Dict[int, float] = defaultdict(float)
+    list_price_history_by_prod: Dict[int, Dict[str, float]] = defaultdict(dict)
+
+    # Proveedores (para calcular margen real sobre costo puesto en CEDIS)
+    suppliers = (
+        sd["suppliers"]
+        if "suppliers" in sd
+        else {s["id"]: s for s in rows_to_dicts(conn.execute("SELECT * FROM suppliers").fetchall())}
+    )
+    iva_rate = float(params("iva_rate"))
 
     # Para estacionalidad 24m (overall y por categoría)
     cat_month_rev: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
@@ -471,23 +497,38 @@ def compute_sales_engine(
         pid = row["product_id"]
         if pid not in products_by_id:
             continue
+        # Complemento 11 dic Sec. 3: excluir partidas Informativo de ventas limpias
+        if (row.get("order_status") or "").strip().lower() == "informativo":
+            continue
         prod = products_by_id[pid]
         cat = prod["category"]
         sdate = row["sale_date"]
         ym = sdate[:7]
-        sid = row["store_id"]
+        sid = row.get("store_id")
         raw_units = float(row["units"] or 0.0)
         units = -abs(raw_units) if (row["is_return"] and raw_units > 0) else raw_units
-        net_price = float(row["net_price_unit"] or 0.0)
-        unit_cost = float(row["unit_cost"] or 0.0)
+
+        # En Paso 2 (`price_includes_iva=1`), Precio y Costo vienen con IVA: normalizar montos a sin IVA
+        iva_div = (1.0 + iva_rate) if row.get("price_includes_iva") else 1.0
+        net_price = float(row["net_price_unit"] or 0.0) / iva_div
+        list_price_u = float(row.get("list_price_unit") or 0.0) / iva_div
+        unit_cost = float(row["unit_cost"] or 0.0) / iva_div
         disc = float(row["discount_pct"] or 0.0)
         is_special = bool(row["is_special_order"])
+        disc_valid = (row.get("discount_valid") is None) or bool(row.get("discount_valid"))
+        margin_valid = ((row.get("margin_valid") is None) or bool(row.get("margin_valid"))) and unit_cost > min_cost_perf
+        sold_below = bool(row.get("sold_below_cost"))
 
         if row["channel"] == "Proyecto":
             monthly_excluded[pid][ym] += max(0.0, units)
             if ym in months_12_set or sdate >= d_365_ago:
                 b2b_units_12m[pid] += units
                 b2b_rev_12m[pid] += units * net_price
+            continue
+
+        # Sucursales válidas fuera de las 4 tiendas físicas (ej. OUTLET COLOSIO, ADMINISTRACION, REZAGADOS)
+        if row.get("source") == "paso2_ventas" and (sid is None or sid not in stores_by_id):
+            monthly_excluded[pid][ym] += max(0.0, units)
             continue
 
         # Clasificación de pico
@@ -504,10 +545,10 @@ def compute_sales_engine(
             monthly_excluded[pid][ym] += max(0.0, units)
             continue
 
-        # Venta limpia
+        # Venta limpia (4 tiendas físicas)
         if pid not in first_sale_date or sdate < first_sale_date[pid]:
             first_sale_date[pid] = sdate
-        if units > 0:
+        if units > 0 and sid is not None and sid in stores_by_id:
             prev_ls = last_sale_date_by_prod_store[pid].get(sid)
             if not prev_ls or sdate > prev_ls:
                 last_sale_date_by_prod_store[pid][sid] = sdate
@@ -515,14 +556,18 @@ def compute_sales_engine(
         if row.get("discount_estimated"):
             has_est_disc[pid] = True
 
+        # Precio de lista histórico por mes (sin IVA) para detectar cambios de precio (solo discount_valid=1)
+        if list_price_u > 0 and units > 0 and disc_valid:
+            list_price_history_by_prod[pid][ym] = round(list_price_u, 2)
+
         monthly_clean_all[pid][ym] += units
         if not is_special:
             monthly_clean_demand[pid][ym] += units
-            # La proyección usa venta sin descuento agresivo y excluyendo picos clasificados como Promoción
-            if disc < agg_disc_min and peak_class != "Promoción":
+            # La proyección usa venta sin descuento agresivo (si descuento es válido) y excluye picos Promoción
+            if (not disc_valid or disc < agg_disc_min) and peak_class != "Promoción":
                 monthly_clean_base_demand[pid][ym] += units
 
-        if units > 0:
+        if units > 0 and disc_valid:
             monthly_discount_wsum[pid][ym] += disc * units
             monthly_discount_units[pid][ym] += units
 
@@ -530,37 +575,51 @@ def compute_sales_engine(
         if ym in months_24_set:
             cat_month_rev[cat][ym] += units * net_price
             all_month_rev[ym] += units * net_price
-        if unit_cost > min_cost_perf:
+        if margin_valid:
             cat_month_cogs[cat][ym] += units * unit_cost
-            cat_store_month_cogs[cat][sid][ym] += units * unit_cost
+            if sid is not None and sid in stores_by_id:
+                cat_store_month_cogs[cat][sid][ym] += units * unit_cost
 
         # Ventana 6 meses
         if ym in months_6_set:
             units_6m_all[pid] += units
-            if disc <= base_disc_max:
-                units_6m_base[pid] += units
-            elif disc >= agg_disc_min:
-                units_6m_agg[pid] += units
+            if disc_valid:
+                units_6m_disc_valid[pid] += max(0.0, units)
+                if disc <= base_disc_max:
+                    units_6m_base[pid] += units
+                elif disc >= agg_disc_min:
+                    units_6m_agg[pid] += units
+                else:
+                    units_6m_mid[pid] += units
+                if units > 0:
+                    disc_wsum_6m[pid] += disc * units
+                    disc_units_6m[pid] += units
             rev_6m[pid] += units * net_price
-            if unit_cost > min_cost_perf:
+            if margin_valid:
                 cost_6m[pid] += units * unit_cost
-            if units > 0:
-                disc_wsum_6m[pid] += disc * units
-                disc_units_6m[pid] += units
 
         # Ventana 12 meses
         if ym in months_12_set:
             units_12m_all[pid] += units
-            if disc <= base_disc_max:
-                units_12m_base[pid] += units
-            elif disc >= agg_disc_min:
-                units_12m_agg[pid] += units
+            if disc_valid:
+                units_12m_disc_valid[pid] += max(0.0, units)
+                if disc <= base_disc_max:
+                    units_12m_base[pid] += units
+                elif disc >= agg_disc_min:
+                    units_12m_agg[pid] += units
+                else:
+                    units_12m_mid[pid] += units
+                if units > 0:
+                    disc_wsum_12m[pid] += disc * units
+                    disc_units_12m[pid] += units
             rev_12m[pid] += units * net_price
-            if unit_cost > min_cost_perf:
+            if margin_valid:
+                rev_margin_12m[pid] += units * net_price
                 cost_12m[pid] += units * unit_cost
-            if units > 0:
-                disc_wsum_12m[pid] += disc * units
-                disc_units_12m[pid] += units
+            if sold_below and margin_valid and units > 0:
+                below_cost_units_12m[pid] += units
+                below_cost_lines_12m[pid] += 1
+                below_cost_loss_12m[pid] += max(0.0, (unit_cost - net_price) * units)
 
         # Ventanas rodantes por fecha
         if not is_special:
@@ -569,14 +628,15 @@ def compute_sales_engine(
             if sdate >= d_90_ago:
                 units_90d_demand[pid] += units
 
-        if sdate >= d_180_ago:
-            units_6m_store[pid][sid] += units
-        if sdate >= d_365_ago:
-            units_12m_store[pid][sid] += units
-        if sdate >= d_90_ago:
-            units_3m_store[pid][sid] += units
-        elif sdate >= d_180_ago:
-            units_prev3m_store[pid][sid] += units
+        if sid is not None and sid in stores_by_id:
+            if sdate >= d_180_ago:
+                units_6m_store[pid][sid] += units
+            if sdate >= d_365_ago:
+                units_12m_store[pid][sid] += units
+            if sdate >= d_90_ago:
+                units_3m_store[pid][sid] += units
+            elif sdate >= d_180_ago:
+                units_prev3m_store[pid][sid] += units
 
     # Detección de mes atípico (> 2.5x promedio 6 meses) para marcarlo en chart_24m
     unclassified_peak_prods: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -810,21 +870,38 @@ def compute_sales_engine(
     margin_gen_12m: Dict[int, float] = {}
     margin_gen_6m: Dict[int, float] = {}
     real_margin_pct_12m: Dict[int, float] = {}
+    real_margin_landed_pct_12m: Dict[int, float] = {}
     base_share_by_prod: Dict[int, float] = {}
     agg_share_by_prod: Dict[int, float] = {}
 
     for p in products:
         pid = p["id"]
-        m12 = rev_12m[pid] - cost_12m[pid] if cost_12m[pid] > 0 else 0.0
+        sup = suppliers.get(p["supplier_id"], {"origin": "nacional", "name": ""})
+        sup_origin = sup.get("origin") or "nacional"
+        if sup.get("supplier_type") == "Servicio":
+            fpct = 0.0
+        elif sup.get("freight_pct") is not None:
+            fpct = float(sup["freight_pct"])
+        elif sup_origin == "importado":
+            fpct = float(params("default_freight_pct_importado", category=p["category"], supplier=sup.get("name")))
+        else:
+            fpct = float(params("default_freight_pct_nacional", category=p["category"], supplier=sup.get("name")))
+
+        rm12 = rev_margin_12m[pid]
+        c12 = cost_12m[pid]
+        m12 = rm12 - c12 if c12 > 0 else 0.0
         m6 = rev_6m[pid] - cost_6m[pid] if cost_6m[pid] > 0 else 0.0
         margin_gen_12m[pid] = round(m12, 2)
         margin_gen_6m[pid] = round(m6, 2)
-        real_margin_pct_12m[pid] = round((m12 / rev_12m[pid] * 100.0), 1) if rev_12m[pid] > 0 and cost_12m[pid] > 0 else 0.0
+        real_margin_pct_12m[pid] = round((m12 / rm12 * 100.0), 1) if rm12 > 0 and c12 > 0 else 0.0
+        # Margen sobre costo puesto en CEDIS (Complemento p. 5: nacional suma % traída; importado ya la incluye)
+        landed_c12 = c12 if sup_origin == "importado" else c12 * (1.0 + fpct / 100.0)
+        real_margin_landed_pct_12m[pid] = round(((rm12 - landed_c12) / rm12 * 100.0), 1) if rm12 > 0 and c12 > 0 else 0.0
 
-        u12 = max(0.0, units_12m_all[pid])
-        if u12 > 0:
-            base_share_by_prod[pid] = round(max(0.0, units_12m_base[pid]) / u12 * 100.0, 1)
-            agg_share_by_prod[pid] = round(max(0.0, units_12m_agg[pid]) / u12 * 100.0, 1)
+        u12_dv = max(0.0, units_12m_disc_valid[pid])
+        if u12_dv > 0:
+            base_share_by_prod[pid] = round(max(0.0, units_12m_base[pid]) / u12_dv * 100.0, 1)
+            agg_share_by_prod[pid] = round(max(0.0, units_12m_agg[pid]) / u12_dv * 100.0, 1)
         else:
             base_share_by_prod[pid] = 0.0
             agg_share_by_prod[pid] = 0.0
@@ -1068,7 +1145,11 @@ def compute_sales_engine(
         else:
             model_margin_12m = real_margin_pct_12m[pid]
 
-        if cost <= min_cost_perf:
+        has_valid_margin_data = cost > min_cost_perf or cost_12m[pid] > 0
+        if not has_valid_margin_data or (units_12m_all[pid] > 0 and cost_12m[pid] <= 0 and cost <= min_cost_perf):
+            perf_label = "Sin clasificar"
+        elif units_12m_all[pid] > 0 and cost_12m[pid] <= 0:
+            # Todas sus ventas 12m tuvieron Costo <= $1 (margin_valid = 0, Complemento p. 5)
             perf_label = "Sin clasificar"
         elif p["status"] == "Prueba" or history_months < min_months_promesa:
             perf_label = "Promesa"
@@ -1154,6 +1235,36 @@ def compute_sales_engine(
         lost_u = sd_6m * internal_daily + notice_units_by_prod.get(pid, 0.0)
         lost_mxn = lost_u * avg_net_price_6m
 
+        # Resumen de historial de precio de lista (Complemento Sec. 3 pág. 4)
+        lp_hist_map = list_price_history_by_prod.get(pid, {})
+        lp_ordered = [lp_hist_map[k] for k in sorted(lp_hist_map.keys())]
+        if lp_ordered:
+            lp_min, lp_max = min(lp_ordered), max(lp_ordered)
+            lp_first, lp_latest = lp_ordered[0], lp_ordered[-1]
+            lp_changed = abs(lp_max - lp_min) > 1.0
+            lp_change_pct = round(((lp_latest - lp_first) / lp_first) * 100.0, 1) if lp_first > 0 else 0.0
+            historical_list_prices = {
+                "min_price": lp_min,
+                "max_price": lp_max,
+                "first_price": lp_first,
+                "latest_price": lp_latest,
+                "changed": lp_changed,
+                "change_pct": lp_change_pct,
+                "points_count": len(lp_ordered),
+                "series": [{"month": m, "list_price": lp_hist_map[m]} for m in sorted(lp_hist_map.keys())[-12:]],
+            }
+        else:
+            historical_list_prices = {
+                "min_price": None,
+                "max_price": None,
+                "first_price": None,
+                "latest_price": None,
+                "changed": False,
+                "change_pct": 0.0,
+                "points_count": 0,
+                "series": [],
+            }
+
         sales_by_product[pid] = {
             "product_id": pid,
             "sales_6m": sku_raw_monthly[pid]["sales_6m"],
@@ -1164,9 +1275,11 @@ def compute_sales_engine(
             "model_demand_share": round(sku_model_share[pid], 4),
             "units_6m_clean": round(max(0.0, units_6m_all[pid]), 2),
             "units_6m_base_discount": round(max(0.0, units_6m_base[pid]), 2),
+            "units_6m_mid_discount": round(max(0.0, units_6m_mid[pid]), 2),
             "units_6m_aggressive_discount": round(max(0.0, units_6m_agg[pid]), 2),
             "units_12m_clean": round(max(0.0, units_12m_all[pid]), 2),
             "units_12m_base_discount": round(max(0.0, units_12m_base[pid]), 2),
+            "units_12m_mid_discount": round(max(0.0, units_12m_mid[pid]), 2),
             "units_12m_aggressive_discount": round(max(0.0, units_12m_agg[pid]), 2),
             "units_30d_demand": round(max(0.0, units_30d_demand[pid]), 2),
             "units_90d_demand": round(max(0.0, units_90d_demand[pid]), 2),
@@ -1180,6 +1293,12 @@ def compute_sales_engine(
             "margin_generated_6m": margin_gen_6m[pid],
             "margin_generated_12m": margin_gen_12m[pid],
             "real_margin_pct_12m": real_margin_pct_12m[pid],
+            "real_margin_landed_pct_12m": real_margin_landed_pct_12m[pid],
+            "below_cost_units_12m": round(below_cost_units_12m[pid], 2),
+            "below_cost_lines_12m": below_cost_lines_12m[pid],
+            "below_cost_loss_mxn_12m": round(below_cost_loss_12m[pid], 2),
+            "historical_list_prices": historical_list_prices,
+            "list_price_changed": historical_list_prices["changed"],
             "base_discount_share_pct": base_share_by_prod[pid],
             "aggressive_discount_share_pct": agg_share_by_prod[pid],
             "has_estimated_discount": has_est_disc[pid],

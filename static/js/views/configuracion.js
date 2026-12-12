@@ -35,6 +35,7 @@
           <button type="button" class="tab-btn ${this.state.tab === 'bitacora' ? 'active' : ''}" data-tab="bitacora">Bitácora</button>
           <button type="button" class="tab-btn ${this.state.tab === 'carga' ? 'active' : ''}" data-tab="carga">Carga masiva</button>
           <button type="button" class="tab-btn ${this.state.tab === 'pendientes' ? 'active' : ''}" data-tab="pendientes">Datos pendientes / Sin certificar</button>
+          <button type="button" class="tab-btn ${this.state.tab === 'proveedores' ? 'active' : ''}" data-tab="proveedores">Proveedores</button>
           <button type="button" class="tab-btn ${this.state.tab === 'catalogos' ? 'active' : ''}" data-tab="catalogos">Catálogos y comunicados</button>
           ${isOwner ? `<button type="button" class="tab-btn ${this.state.tab === 'sandbox' ? 'active' : ''}" data-tab="sandbox">Modo sandbox y fotos</button>` : ''}
         </div>
@@ -59,6 +60,7 @@
         else if (this.state.tab === 'bitacora') await this.renderBitacora(body);
         else if (this.state.tab === 'carga') this.renderCargaMasiva(body);
         else if (this.state.tab === 'pendientes') await this.renderPendientes(body);
+        else if (this.state.tab === 'proveedores') await this.renderProveedores(body);
         else if (this.state.tab === 'catalogos') await this.renderCatalogos(body);
         else if (this.state.tab === 'sandbox') await this.renderSandbox(body);
       } catch (err) {
@@ -925,6 +927,160 @@
             window.App.toast(err.message, 'error');
           }
         });
+      });
+    },
+
+    /* ---- 5a. Proveedores y condiciones comerciales (Paso 2 — 69 proveedores reales) ---- */
+    async renderProveedores(el) {
+      const res = await window.API.getSuppliers('cfg_sup');
+      const suppliers = Array.isArray(res) ? res : (res && res.suppliers) || [];
+      const canEdit = Boolean((res && res.can_edit) || window.App.isSystemOwner() || window.App.hasRole(['compras', 'direccion']));
+      const dash = (v) => (v === null || v === undefined || v === '' ? '<span class="muted">—</span>' : window.UI.esc(v));
+      const pctOrDash = (v) => (v === null || v === undefined || v === '' ? '<span class="muted">—</span>' : window.UI.pct(v, 0));
+      const numOrDash = (v) => (v === null || v === undefined || v === '' ? '<span class="muted">—</span>' : window.UI.num(v, 0));
+      const supById = new Map(suppliers.map((s) => [String(s.id), s]));
+
+      el.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Proveedores y condiciones comerciales</h3>
+            <span class="pill">${window.UI.num(suppliers.length, 0)} proveedores</span>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Proveedor</th>
+                  <th>Tipo</th>
+                  <th>Origen</th>
+                  <th class="num">% Anticipo</th>
+                  <th class="num">% Liquidación</th>
+                  <th class="num">% Crédito</th>
+                  <th class="num">Días crédito</th>
+                  <th>Evento</th>
+                  <th class="num">Días prod. respaldo</th>
+                  <th class="num">% Gastos traída</th>
+                  <th class="num">Días flete</th>
+                  <th>Flete certificado</th>
+                  <th>Moneda</th>
+                  <th>Validación</th>
+                  ${canEdit ? '<th>Acción</th>' : ''}
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  suppliers.length
+                    ? suppliers
+                        .map((s) => {
+                          const isOk = String(s.conditions_status || '').toUpperCase() === 'OK';
+                          return `<tr>
+                            <td>
+                              <strong>${window.UI.esc(s.name)}</strong>
+                              ${s.sales_system_name && s.sales_system_name !== s.name ? `<div class="prod-sku">${window.UI.esc(s.sales_system_name)}</div>` : ''}
+                            </td>
+                            <td>${dash(s.supplier_type)}</td>
+                            <td>${dash(s.origin)}</td>
+                            <td class="num">${pctOrDash(s.payment_advance_pct)}</td>
+                            <td class="num">${pctOrDash(s.payment_delivery_pct)}</td>
+                            <td class="num">${pctOrDash(s.payment_credit_pct)}</td>
+                            <td class="num">${numOrDash(s.credit_days)}</td>
+                            <td>${dash(s.credit_event_label)}</td>
+                            <td class="num">${numOrDash(s.production_days_backup)}</td>
+                            <td class="num">${pctOrDash(s.freight_pct)}</td>
+                            <td class="num">${numOrDash(s.freight_days)}</td>
+                            <td>${s.freight_certified ? window.UI.semBadge('verde', 'Sí') : window.UI.semBadge('gris', 'No')}</td>
+                            <td>${dash(s.currency)}</td>
+                            <td>${isOk ? window.UI.semBadge('verde', 'OK') : window.UI.semBadge('ambar', s.conditions_status || 'Pendiente')}</td>
+                            ${canEdit ? `<td><button type="button" class="btn btn-xs js-edit-sup" data-sid="${window.UI.esc(s.id)}">Editar</button></td>` : ''}
+                          </tr>`;
+                        })
+                        .join('')
+                    : `<tr><td colspan="${canEdit ? 15 : 14}" class="muted">Sin proveedores registrados.</td></tr>`
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+
+      el.querySelectorAll('.js-edit-sup').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const s = supById.get(String(btn.getAttribute('data-sid')));
+          if (s) this.openEditSupplierModal(s, () => this.renderProveedores(el));
+        });
+      });
+    },
+
+    openEditSupplierModal(s, onDone) {
+      const valOrEmpty = (v) => (v === null || v === undefined ? '' : String(v));
+      const events = ['', 'Factura emitida', 'Entregada a la fletera', 'Recibida en CEDIS', 'Producción terminada', 'Día 28 del mes de la operación'];
+      window.App.openModal({
+        title: `Proveedor · ${s.name}`,
+        wide: true,
+        bodyHtml: `
+          <div class="two-col-grid" style="grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="field-group"><label for="sp-origin">Origen</label><select id="sp-origin"><option value="">—</option><option value="nacional" ${s.origin === 'nacional' ? 'selected' : ''}>Nacional</option><option value="importado" ${s.origin === 'importado' ? 'selected' : ''}>Importado</option></select></div>
+            <div class="field-group"><label for="sp-curr">Moneda</label><select id="sp-curr"><option value="">—</option><option value="MXN" ${s.currency === 'MXN' ? 'selected' : ''}>MXN</option><option value="USD" ${s.currency === 'USD' ? 'selected' : ''}>USD</option></select></div>
+            <div class="field-group"><label for="sp-adv">% Anticipo</label><input type="number" id="sp-adv" min="0" max="100" step="1" value="${window.UI.esc(valOrEmpty(s.payment_advance_pct))}"></div>
+            <div class="field-group"><label for="sp-del">% Liquidación</label><input type="number" id="sp-del" min="0" max="100" step="1" value="${window.UI.esc(valOrEmpty(s.payment_delivery_pct))}"></div>
+            <div class="field-group"><label for="sp-cred">% Crédito</label><input type="number" id="sp-cred" min="0" max="100" step="1" value="${window.UI.esc(valOrEmpty(s.payment_credit_pct))}"></div>
+            <div class="field-group"><label for="sp-cdays">Días de crédito</label><input type="number" id="sp-cdays" min="0" step="1" value="${window.UI.esc(valOrEmpty(s.credit_days))}"></div>
+            <div class="field-group"><label for="sp-evt">Evento</label><select id="sp-evt">${events.map((ev) => `<option value="${window.UI.esc(ev)}" ${s.credit_event_label === ev ? 'selected' : ''}>${window.UI.esc(ev || '—')}</option>`).join('')}</select></div>
+            <div class="field-group"><label for="sp-pdays">Días prod. respaldo</label><input type="number" id="sp-pdays" min="0" step="1" value="${window.UI.esc(valOrEmpty(s.production_days_backup))}"></div>
+            <div class="field-group"><label for="sp-fpct">% Gastos de traída</label><input type="number" id="sp-fpct" min="0" max="200" step="0.5" value="${window.UI.esc(valOrEmpty(s.freight_pct))}"></div>
+            <div class="field-group"><label for="sp-fdays">Días flete</label><input type="number" id="sp-fdays" min="0" step="1" value="${window.UI.esc(valOrEmpty(s.freight_days))}"></div>
+            <div class="field-group"><label for="sp-status">Validación</label><select id="sp-status"><option value="OK" ${s.conditions_status === 'OK' ? 'selected' : ''}>OK</option><option value="Pendiente" ${s.conditions_status !== 'OK' ? 'selected' : ''}>Pendiente</option></select></div>
+            <div class="field-group"><label style="margin-top:22px;display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="sp-fcert" ${s.freight_certified ? 'checked' : ''}> Flete certificado</label></div>
+          </div>
+          <div class="field-group"><label for="sp-reason">Motivo (una línea, obligatorio)</label><input type="text" id="sp-reason" required></div>
+          <div class="field-group"><label for="sp-pass">Contraseña personal</label>${window.UI.passwordInput('sp-pass', 'autocomplete="current-password" required')}</div>
+          <div id="sp-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="sp-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="sp-save">Guardar</button>
+        `,
+        onBind: (d) => {
+          d.querySelector('#sp-cancel').addEventListener('click', () => window.App.closeModal());
+          d.querySelector('#sp-save').addEventListener('click', async () => {
+            const numOrNull = (id) => {
+              const raw = d.querySelector(id).value.trim();
+              return raw === '' ? null : Number(raw);
+            };
+            const payload = {
+              id: Number(s.id),
+              origin: d.querySelector('#sp-origin').value || null,
+              currency: d.querySelector('#sp-curr').value || null,
+              payment_advance_pct: numOrNull('#sp-adv'),
+              payment_delivery_pct: numOrNull('#sp-del'),
+              payment_credit_pct: numOrNull('#sp-cred'),
+              credit_days: numOrNull('#sp-cdays'),
+              credit_event_label: d.querySelector('#sp-evt').value || null,
+              production_days_backup: numOrNull('#sp-pdays'),
+              freight_pct: numOrNull('#sp-fpct'),
+              freight_days: numOrNull('#sp-fdays'),
+              freight_certified: d.querySelector('#sp-fcert').checked,
+              conditions_status: d.querySelector('#sp-status').value,
+              reason: d.querySelector('#sp-reason').value.trim(),
+              password: d.querySelector('#sp-pass').value,
+            };
+            const errEl = d.querySelector('#sp-err');
+            if (!payload.reason || !payload.password) {
+              errEl.textContent = 'Captura motivo y contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            try {
+              await window.API.saveSupplier(payload);
+              window.App.closeModal();
+              window.App.toast('Proveedor actualizado.', 'success');
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message;
+              errEl.classList.remove('hidden');
+            }
+          });
+        },
       });
     },
 

@@ -131,6 +131,12 @@ def compute_commercial_signals(
     displaced_by = product_metrics.get("displaced_by_product")
     displacement_drop_pct = float(product_metrics.get("displacement_drop_pct", 0) or 0)
 
+    # 9. Días en almacén sin exhibirse (Complemento 11 dic Sec. 2 pág. 2)
+    days_without_display = product_metrics.get("days_without_display")
+    unexhibited_qty = int(product_metrics.get("unexhibited_qty") or 0)
+    unexhibited_variant = product_metrics.get("unexhibited_variant")
+    cedis_available = int(product_metrics.get("cedis_available") or 0)
+
     has_estimated_discount = bool(product_metrics.get("has_estimated_discount", False))
     monthly_avg = float(product_metrics.get("monthly_avg_clean", 0) or 0)
 
@@ -163,6 +169,10 @@ def compute_commercial_signals(
         "base_share_pct": round(base_share_pct, 1),
         "displaced_by": displaced_by,
         "displacement_drop_pct": round(displacement_drop_pct, 1),
+        "days_without_display": days_without_display,
+        "unexhibited_qty": unexhibited_qty,
+        "unexhibited_variant": unexhibited_variant,
+        "cedis_available": cedis_available,
         "has_estimated_discount": has_estimated_discount,
     }
 
@@ -185,6 +195,18 @@ def classify_commercial_label(
     price_effect_min = float(params("analysis_price_effect_pct", category=category))
 
     days_on_floor = signals["days_on_floor"]
+    d_unexh = signals.get("days_without_display")
+    unexh_red = int(params("unexhibited_red_days", category=category))
+
+    # Señal "Días en almacén sin exhibirse" (Complemento 11 dic pág. 2): aplica incluso si aún no suma 60d en piso
+    if d_unexh is not None and d_unexh >= unexh_red and int(signals.get("unexhibited_qty") or 0) > 0:
+        return "Limitado por exhibición", "exhibir en otra tienda", "alta" if days_on_floor >= high_confidence_days else "media"
+
+    # Señal "Depende del descuento" disponible desde día 1 con historia de descuentos válidos (Complemento pág. 4)
+    if signals["aggressive_share_pct"] >= aggressive_dep_pct and signals["monthly_avg_clean"] > 0:
+        conf_d = "baja" if signals.get("has_estimated_discount") else ("alta" if days_on_floor >= high_confidence_days else "media")
+        return "Depende del descuento", "ajustar descuento", conf_d
+
     if days_on_floor < min_floor_days:
         return "Sin datos suficientes", "mantener", "baja"
 
@@ -514,17 +536,43 @@ class NarrativeAdapter:
                 f"Acción sugerida: ajustar descuento y moderar el resurtido."
             )
         elif label == "Limitado por exhibición":
-            missing_txt = ", ".join(missing[:2])
-            short_raw = (
-                f"Rota {best_rate:.1f}/mes en {best_store} y falta exhibir en {missing_txt}."
-            )
-            full_raw = (
-                f"Exhibido alcanza {exh_rate:.1f} piezas por mes exhibido (destacando {best_store} con "
-                f"{best_rate:.1f}/mes), pero solo está en piso en {signals['exhibited_stores_count']} de "
-                f"{signals['allowed_stores_count']} tiendas permitidas. "
-                f"Falta exhibirlo en {', '.join(missing)}. "
-                f"Acción sugerida: exhibir en otra tienda antes de modificar precio."
-            )
+            d_unexh = signals.get("days_without_display")
+            unexh_qty = int(signals.get("unexhibited_qty") or 0)
+            cedis_qty = int(signals.get("cedis_available") or unexh_qty)
+            if d_unexh is not None and unexh_qty > 0 and signals["exhibited_stores_count"] == 0:
+                loc_lbl = "en CEDIS" if cedis_qty > 0 else "en almacén"
+                qty_show = cedis_qty if cedis_qty > 0 else unexh_qty
+                hist_rate = exh_rate if exh_rate > 0 else signals["monthly_avg_clean"]
+                if hist_rate > 0:
+                    short_raw = (
+                        f"Tiene {qty_show} piezas {loc_lbl} y lleva {d_unexh} días sin exhibirse; "
+                        f"en piso vendió {hist_rate:.1f}/mes."
+                    )
+                    full_raw = (
+                        f"Tiene {qty_show} piezas {loc_lbl} y lleva {d_unexh} días sin exhibirse "
+                        f"({signals.get('unexhibited_variant') or 'en almacén'}). "
+                        f"Cuando estuvo en piso vendió {hist_rate:.1f} al mes. "
+                        f"Acción sugerida: exhibir en una tienda con espacio disponible."
+                    )
+                else:
+                    short_raw = f"Tiene {qty_show} piezas {loc_lbl} y lleva {d_unexh} días sin exhibirse."
+                    full_raw = (
+                        f"Tiene {qty_show} piezas {loc_lbl} y lleva {d_unexh} días sin exhibirse "
+                        f"({signals.get('unexhibited_variant') or 'en almacén'}). "
+                        f"Acción sugerida: exhibir en una tienda permitida con espacio disponible."
+                    )
+            else:
+                missing_txt = ", ".join(missing[:2])
+                short_raw = (
+                    f"Rota {best_rate:.1f}/mes en {best_store} y falta exhibir en {missing_txt}."
+                )
+                full_raw = (
+                    f"Exhibido alcanza {exh_rate:.1f} piezas por mes exhibido (destacando {best_store} con "
+                    f"{best_rate:.1f}/mes), pero solo está en piso en {signals['exhibited_stores_count']} de "
+                    f"{signals['allowed_stores_count']} tiendas permitidas. "
+                    f"Falta exhibirlo en {', '.join(missing)}. "
+                    f"Acción sugerida: exhibir en otra tienda antes de modificar precio."
+                )
         elif label == "Sensible al precio":
             before_m = signals.get("price_before_monthly")
             after_m = signals.get("price_after_monthly")

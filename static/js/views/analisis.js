@@ -106,14 +106,18 @@
           <section class="card" id="an-report-card">
             <div class="card-header">
               <div>
-                <h3 class="card-title">${window.UI.esc(curRep.title || curMeta.label)}</h3>
-                ${curRep.question ? `<div class="muted" style="">${window.UI.esc(curRep.question)}</div>` : ''}
+                <div class="row-gap">
+                  <h3 class="card-title">${window.UI.esc(curRep.title || curMeta.label)}</h3>
+                  ${this.state.activeReport === 'sensibilidad_precio' && curRep.has_estimated_sensitivity ? '<span class="pill">estimación</span>' : ''}
+                </div>
+                ${curRep.question ? `<div class="muted">${window.UI.esc(curRep.question)}</div>` : ''}
               </div>
               <button type="button" class="btn btn-sm btn-primary" id="an-open-panel">Abrir en Panel maestro</button>
             </div>
 
             ${curRep.recommendation ? `<div class="card" style="background:var(--accent-soft);border-color:var(--accent-border);padding:10px 14px;margin-bottom:14px;"><strong>Recomendación:</strong> ${window.UI.esc(curRep.recommendation)}</div>` : ''}
 
+            ${this.renderReportExtra(this.state.activeReport, curRep)}
             ${this.renderReportBody(curRep)}
 
             ${this.state.activeReport === 'picos_proyectos' ? this.renderPeaksClassifier() : ''}
@@ -162,6 +166,61 @@
           }
         });
       });
+    },
+
+    renderReportExtra(repKey, rep) {
+      if (!rep || typeof rep !== 'object') return '';
+      const blocks = [];
+
+      // Distribución real de descuentos (Complemento 11 dic Sec. 3)
+      if (repKey === 'efecto_descuento' && rep.discount_distribution) {
+        const dist = rep.discount_distribution;
+        const ov = dist.overall || {};
+        blocks.push(`
+          <div class="stack-md" style="margin-bottom:16px;">
+            <div class="kv-grid">
+              <div class="kv-item"><div class="kv-label">Descuento promedio ponderado</div><div class="kv-value num">${window.UI.pct(dist.weighted_avg_discount_pct ?? ov.weighted_avg_discount_pct ?? ov.avg_discount_pct, 1)}</div></div>
+              <div class="kv-item"><div class="kv-label">Sin descuento</div><div class="kv-value num">${window.UI.pct(ov.sin_descuento_pct ?? ov.no_discount_pct ?? ov.pct_zero, 1)}</div></div>
+              <div class="kv-item"><div class="kv-label">Hasta 25%</div><div class="kv-value num">${window.UI.pct(ov.hasta_25_pct ?? ov.up_to_25_pct ?? ov.pct_base, 1)}</div></div>
+              <div class="kv-item"><div class="kv-label">Mayor a 25% y menor a 35%</div><div class="kv-value num">${window.UI.pct(ov.entre_25_y_35_pct ?? ov.mid_25_35_pct ?? ov.pct_mid, 1)}</div></div>
+              <div class="kv-item"><div class="kv-label">35% o más</div><div class="kv-value num">${window.UI.pct(ov.desde_35_pct ?? ov.aggressive_35_plus_pct ?? ov.pct_aggressive, 1)}</div></div>
+            </div>
+          </div>
+        `);
+      }
+
+      // Ventas bajo costo con costo válido (Complemento 11 dic Sec. 3)
+      if (repKey === 'rentabilidad_gmroi' && rep.below_cost_sales) {
+        const bc = rep.below_cost_sales;
+        const bcRows = Array.isArray(bc.items) ? bc.items : Array.isArray(bc.rows) ? bc.rows : [];
+        blocks.push(`
+          <div class="card" style="background:var(--bg-canvas);margin-bottom:16px;padding:14px;">
+            <div class="row-between" style="margin-bottom:8px;">
+              <strong>Vendidas bajo costo (costo válido)</strong>
+              <span class="pill">${window.UI.num(bc.total_lines ?? bc.lines_count ?? bcRows.length, 0)} partidas${bc.total_loss_mxn !== undefined ? ' · ' + window.UI.moneyInline(bc.total_loss_mxn, 'costo') : ''}</span>
+            </div>
+            ${
+              bcRows.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Clave</th><th>Producto</th><th class="num">Partidas</th><th class="num">Unidades</th><th class="money">Diferencia (sin IVA)</th></tr></thead>
+                    <tbody>${bcRows
+                      .slice(0, 15)
+                      .map((r) => `<tr>
+                        <td>${window.UI.esc(r.sku || '')}</td>
+                        <td><strong>${window.UI.esc(r.name || r.product_name || '')}</strong></td>
+                        <td class="num">${window.UI.num(r.lines_12m ?? r.lines ?? r.lines_count, 0)}</td>
+                        <td class="num">${window.UI.num(r.units_12m ?? r.units, 0)}</td>
+                        <td class="money">${window.UI.money(r.loss_mxn_12m ?? r.loss_mxn ?? r.below_cost_loss_mxn, 'costo')}</td>
+                      </tr>`)
+                      .join('')}</tbody>
+                  </table></div>`
+                : ''
+            }
+          </div>
+        `);
+      }
+
+      return blocks.join('');
     },
 
     formatReportValue(val, col) {
@@ -219,7 +278,10 @@
                     .map((col) => {
                       const val = r[col.key];
                       const isNum = typeof val === 'number';
-                      const disp = this.formatReportValue(val, col);
+                      let disp = this.formatReportValue(val, col);
+                      if (col.key === 'sensitivity' && r.is_estimate) {
+                        disp = `${disp} <span class="pill">estimación</span>`;
+                      }
                       return `<td class="${col.align === 'right' || isNum || col.type === 'currency' ? 'num' : ''}">${disp}</td>`;
                     })
                     .join('')}</tr>`

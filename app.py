@@ -49,6 +49,37 @@ COMPRESSIBLE_MIMETYPES = {
 }
 MIN_GZIP_BYTES = 512
 
+_EXPAND_USER_ENV_VARS = (
+    "GOOGLE_SERVICE_ACCOUNT_PATH",
+    "PANEL_MAESTRO_DB_PATH",
+    "SMUEBLERIA_ENV_PATH",
+    "PANEL_MAESTRO_LPPT_CSV_PATH",
+    "PANEL_MAESTRO_LOCAL_PHOTOS_DIR",
+)
+
+
+def load_project_dotenv(env_path: Optional[Path] = None) -> bool:
+    """Carga `panel_maestro/.env` si existe y `python-dotenv` está instalado (`override=False`).
+
+    Las variables de entorno ya definidas (Codespaces, Render, shell) siempre tienen prioridad.
+    También expande `~` en variables de ruta para compatibilidad con Linux / PythonAnywhere.
+    """
+    target = Path(env_path) if env_path is not None else (BASE_DIR / ".env")
+    loaded = False
+    try:
+        if target.is_file():
+            from dotenv import load_dotenv
+
+            loaded = bool(load_dotenv(target, override=False))
+    except Exception:
+        loaded = False
+
+    for var in _EXPAND_USER_ENV_VARS:
+        val = (os.environ.get(var) or "").strip()
+        if val.startswith("~"):
+            os.environ[var] = os.path.expanduser(val)
+    return loaded
+
 
 class _DynamicSecureSessionInterface(SecureCookieSessionInterface):
     """Activa el flag Secure en la cookie de sesión cuando llega por HTTPS (o proxy HTTPS)."""
@@ -294,6 +325,8 @@ def create_app(
     testing: bool = False,
 ) -> Flask:
     """Fábrica de aplicación Flask para Panel Maestro CREATA."""
+    load_project_dotenv()
+
     app = Flask(
         __name__,
         template_folder=str(BASE_DIR / "templates"),

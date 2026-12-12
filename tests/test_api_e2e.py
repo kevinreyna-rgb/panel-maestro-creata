@@ -2066,6 +2066,158 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertEqual(wsgi_proc.returncode, 0, f"Error importando wsgi.py: {wsgi_proc.stderr}")
         self.assertIn("ProxyFix", wsgi_proc.stdout)
 
+    def test_pythonanywhere_wsgi_sync_cli_dotenv_and_deploy_guide(self) -> None:
+        """Verifica #140/#141: despliegue PythonAnywhere (dotenv override=False, pythonanywhere_wsgi, sync_cli y guía sin secretos)."""
+        import json
+        from unittest.mock import patch
+        import sync_cli
+
+        # 1. Archivos nuevos existen en LF limpio (CR=0) y sin secretos literales
+        pa_wsgi = PANEL_ROOT / "pythonanywhere_wsgi.py"
+        pa_cli = PANEL_ROOT / "sync_cli.py"
+        pa_guide = PANEL_ROOT / "DEPLOY_PYTHONANYWHERE.md"
+        for p in (pa_wsgi, pa_cli, pa_guide):
+            self.assertTrue(p.is_file(), f"Falta archivo PythonAnywhere: {p.name}")
+            self.assertEqual(p.read_bytes().count(b"\r"), 0, f"{p.name} debe usar LF limpio (sin CRLF)")
+            txt = p.read_text(encoding="utf-8")
+            for secret_pat in ("BEGIN PRIVATE KEY", "gserviceaccount.com", "ghp_", "github_pat_", "client_secret"):
+                self.assertNotIn(secret_pat, txt, f"Patrón sensible '{secret_pat}' en {p.name}")
+
+        guide_txt = pa_guide.read_text(encoding="utf-8")
+        self.assertIn("https://github.com/kevinreyna-rgb/panel-maestro-creata.git", guide_txt)
+        self.assertIn("SMUEBLERIA_URL=https://sistema.smuebleria.com/Login.aspx", guide_txt)
+        self.assertNotIn("SMUEBLERIA_URL=https://sistema.smuebleria.com/smuebleriaservice.svc", guide_txt)
+        self.assertIn("pythonanywhere_wsgi", guide_txt)
+        self.assertIn("sync_cli.py", guide_txt)
+        self.assertIn("GOOGLE_SERVICE_ACCOUNT_PATH=", guide_txt)
+
+        # 2. load_project_dotenv: override=False y expansión de ~ en variables de ruta
+        dotenv_path = Path(self.tmp_dir) / "pa_test.env"
+        dotenv_path.write_text(
+            "PA_UNIT_LOADED=valor_dotenv\n"
+            "PA_UNIT_PRIORITY=no_sobrescribir\n"
+            "GOOGLE_SERVICE_ACCOUNT_PATH=~/panel-maestro-creata/service_account.json\n",
+            encoding="utf-8",
+        )
+        dotenv_env = os.environ.copy()
+        dotenv_env["PA_UNIT_PRIORITY"] = "valor_entorno"
+        dotenv_env.pop("PA_UNIT_LOADED", None)
+        dotenv_env.pop("GOOGLE_SERVICE_ACCOUNT_PATH", None)
+        dotenv_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os; from app import load_project_dotenv; "
+                    f"assert load_project_dotenv(r'{dotenv_path}') is True; "
+                    "assert os.environ['PA_UNIT_LOADED'] == 'valor_dotenv'; "
+                    "assert os.environ['PA_UNIT_PRIORITY'] == 'valor_entorno'; "
+                    "assert not os.environ['GOOGLE_SERVICE_ACCOUNT_PATH'].startswith('~'); "
+                    "assert os.environ['GOOGLE_SERVICE_ACCOUNT_PATH'].endswith('service_account.json'); "
+                    "print('DOTENV_OK')"
+                ),
+            ],
+            cwd=str(PANEL_ROOT),
+            env=dotenv_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(dotenv_proc.returncode, 0, f"Fallo load_project_dotenv: {dotenv_proc.stderr}")
+        self.assertIn("DOTENV_OK", dotenv_proc.stdout)
+
+        # 3. pythonanywhere_wsgi.py: ProxyFix, /api/health 200, 0 seed demo en BD nueva y AUTO_CLOUD_SYNC=0
+        pa_db = os.path.join(self.tmp_dir, "pa_wsgi_fresh.db")
+        pa_env = os.environ.copy()
+        pa_env["PANEL_MAESTRO_DB_PATH"] = pa_db
+        pa_env.pop("PANEL_MAESTRO_AUTO_CLOUD_SYNC", None)
+        pa_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os, sqlite3; import pythonanywhere_wsgi as pw; "
+                    "from werkzeug.middleware.proxy_fix import ProxyFix; "
+                    "assert pw.application is pw.app; "
+                    "assert os.environ.get('PANEL_MAESTRO_AUTO_CLOUD_SYNC') == '0'; "
+                    "assert isinstance(pw.application.wsgi_app, ProxyFix); "
+                    "c = pw.application.test_client(); "
+                    "r = c.get('/api/health'); "
+                    "assert r.status_code == 200 and r.get_json().get('ok') is True; "
+                    f"conn = sqlite3.connect(r'{pa_db}'); "
+                    "assert conn.execute('SELECT COUNT(*) FROM products').fetchone()[0] == 0; "
+                    "assert conn.execute('SELECT COUNT(*) FROM users').fetchone()[0] == 0; "
+                    "conn.close(); print('PA_WSGI_OK')"
+                ),
+            ],
+            cwd=str(PANEL_ROOT),
+            env=pa_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(pa_proc.returncode, 0, f"Fallo pythonanywhere_wsgi.py: {pa_proc.stderr}")
+        self.assertIn("PA_WSGI_OK", pa_proc.stdout)
+
+        # 4. sync_cli.py: flags, exit 2 sin argumentos, --recompute --no-photos --json y manejo proxy Beginner sin pérdida
+        h_proc = subprocess.run([sys.executable, str(pa_cli), "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(h_proc.returncode, 0)
+        for fl in ("--users", "--sources", "--mcp-only", "--photos", "--recompute", "--all"):
+            self.assertIn(fl, h_proc.stdout)
+
+        noargs_proc = subprocess.run([sys.executable, str(pa_cli)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(noargs_proc.returncode, 2)
+
+        cli_db = os.path.join(self.tmp_dir, "pa_cli_recompute.db")
+        rec_proc = subprocess.run(
+            [sys.executable, str(pa_cli), "--db", cli_db, "--recompute", "--no-photos", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(rec_proc.returncode, 0, f"Fallo sync_cli --recompute: {rec_proc.stderr}")
+        rec_data = json.loads(rec_proc.stdout)
+        self.assertTrue(rec_data["ok"])
+        self.assertTrue(rec_data["readonly_external_extraction"])
+        self.assertFalse(rec_data["external_writes_allowed"])
+
+        self.assertTrue(
+            sync_cli._looks_like_smuebleria_proxy_or_timeout(
+                [{"source": "smuebleria_inventory", "error": "ProxyError: Tunnel connection failed: 403 Forbidden"}]
+            )
+        )
+        self.assertTrue(
+            sync_cli._looks_like_smuebleria_proxy_or_timeout(
+                [{"source": "smuebleria_inventory", "error": "ReadTimeout: timed out"}]
+            )
+        )
+        self.assertFalse(
+            sync_cli._looks_like_smuebleria_proxy_or_timeout(
+                [{"source": "lppt", "error": "ProxyError: 403 Forbidden"}]
+            )
+        )
+
+        buf = io.StringIO()
+        stub_partial_summary = {
+            "status": "partial",
+            "active_products_in_db": 7154,
+            "preserved_existing_smuebleria_snapshot": True,
+            "sources": {"smuebleria": {"connected": False}, "mcp_repositorio": {"connected": True}},
+            "errors": [{"source": "smuebleria_inventory", "error": "ProxyError: Tunnel connection failed: 403 Forbidden"}],
+        }
+        with (
+            patch("connectors.live_sync.sync_all_sources", return_value=stub_partial_summary),
+            patch("sys.stdout", buf),
+        ):
+            rc = sync_cli.main(["--db", cli_db, "--sources", "--json"])
+        self.assertEqual(rc, 0)
+        proxy_rep = json.loads(buf.getvalue())
+        self.assertTrue(proxy_rep["ok"])
+        self.assertTrue(proxy_rep["steps"]["sources"]["preserved_existing_smuebleria_snapshot"])
+        self.assertTrue(proxy_rep["steps"]["sources"]["smuebleria_proxy_or_timeout"])
+        self.assertEqual(len(proxy_rep["warnings"]), 1)
+        self.assertIn("Beginner", proxy_rep["warnings"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

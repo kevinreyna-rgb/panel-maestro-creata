@@ -31,36 +31,76 @@ class OdooReadOnlyClient:
             "db": os.getenv("ODOO_DB", "").strip(),
             "user": os.getenv("ODOO_USER", "").strip(),
             "api_key": os.getenv("ODOO_API_KEY", "").strip(),
+            "data_enabled": os.getenv("ODOO_DATA_ENABLED", "0").strip().lower() in ("1", "true", "yes", "si"),
         }
 
     def is_configured(self) -> bool:
         cfg = self._get_config()
         return all(bool(cfg[k]) for k in ("url", "db", "user", "api_key"))
 
+    def is_data_enabled(self) -> bool:
+        return bool(self._get_config().get("data_enabled", False))
+
     def get_status(self) -> Dict[str, Any]:
         """Devuelve el estado de conexión sin exponer credenciales ni tokens."""
         cfg = self._get_config()
         if not self.is_configured():
+            missing = [k.upper() for k in ("url", "db", "user", "api_key") if not cfg[k]]
             return {
                 "source": "odoo19",
                 "mode": "solo_lectura",
                 "status": "sin_credenciales",
                 "connected": False,
                 "configured": False,
+                "data_enabled": False,
                 "readonly_only": True,
                 "allowed_methods": sorted(ALLOWED_READONLY_ORM_METHODS),
-                "message": "Sin credenciales configuradas (define ODOO_URL, ODOO_DB, ODOO_USER y ODOO_API_KEY para activar extracción de solo lectura).",
+                "missing_vars": [f"ODOO_{m}" for m in missing],
+                "message": "Sin credenciales completas (define ODOO_URL, ODOO_DB, ODOO_USER y ODOO_API_KEY).",
             }
+        data_enabled = bool(cfg["data_enabled"])
+        status_label = "conectado" if self._uid is not None else "listo"
+        msg = (
+            f"BD {cfg['db']} · conexión solo lectura activa."
+            if data_enabled
+            else f"BD {cfg['db']} · conexión configurada en solo lectura (información deshabilitada)."
+        )
         return {
             "source": "odoo19",
             "mode": "solo_lectura",
-            "status": "configurado",
+            "status": status_label,
             "connected": self._uid is not None,
             "configured": True,
+            "data_enabled": data_enabled,
             "readonly_only": True,
             "allowed_methods": sorted(ALLOWED_READONLY_ORM_METHODS),
             "db_name": cfg["db"],
-            "message": "Credenciales configuradas para lectura JSON-RPC en Odoo 19.",
+            "message": msg,
+        }
+
+    def test_connection(self, timeout: float = 15.0) -> Dict[str, Any]:
+        """Prueba únicamente versión y autenticación (sin leer ni modificar datos de negocio)."""
+        cfg = self._get_config()
+        if not self.is_configured():
+            return self.get_status()
+        ver = self._jsonrpc("common", "version", [], timeout=timeout)
+        uid = self.authenticate()
+        return {
+            "source": "odoo19",
+            "mode": "solo_lectura",
+            "status": "conectado",
+            "connected": True,
+            "configured": True,
+            "data_enabled": bool(cfg["data_enabled"]),
+            "readonly_only": True,
+            "db_name": cfg["db"],
+            "uid": uid,
+            "server_version": (ver or {}).get("server_version") if isinstance(ver, dict) else str(ver or ""),
+            "message": (
+                f"BD {cfg['db']} · conexión verificada en solo lectura (información deshabilitada)."
+                if not cfg["data_enabled"]
+                else f"BD {cfg['db']} · conexión verificada en solo lectura."
+            ),
         }
 
     def _jsonrpc(self, service: str, method: str, args: List[Any], timeout: float = 20.0) -> Any:
@@ -128,11 +168,23 @@ class OdooReadOnlyClient:
         return self.execute_readonly(model, "fields_get", args=[], kwargs={"attributes": ["string", "type"]})
 
     def fetch_readonly_snapshot(self) -> Dict[str, Any]:
-        """Extrae catálogo y líneas de venta si Odoo 19 está configurado; si no, retorna `sin_credenciales`."""
+        """Si Odoo 19 está configurado y `ODOO_DATA_ENABLED=1`, extrae catálogo en solo lectura.
+        Si `ODOO_DATA_ENABLED=0` (por defecto), solo verifica la conexión sin cargar ni habilitar información."""
         if not self.is_configured():
             return {
                 "status": "sin_credenciales",
                 "connected": False,
+                "data_enabled": False,
+                "products": [],
+                "sales_lines": [],
+            }
+        if not self.is_data_enabled():
+            conn_info = self.test_connection()
+            return {
+                "status": conn_info.get("status", "conectado"),
+                "connected": bool(conn_info.get("connected")),
+                "data_enabled": False,
+                "server_version": conn_info.get("server_version"),
                 "products": [],
                 "sales_lines": [],
             }
@@ -145,6 +197,7 @@ class OdooReadOnlyClient:
         return {
             "status": "conectado",
             "connected": True,
+            "data_enabled": True,
             "products": products,
             "sales_lines": [],
         }

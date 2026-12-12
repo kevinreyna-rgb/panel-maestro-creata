@@ -11,3 +11,4 @@ google-auth>=2.29
 google-auth-httplib2>=0.2
 google-api-python-client>=2.125
 httplib2>=0.22
+PySocks>=1.7.1

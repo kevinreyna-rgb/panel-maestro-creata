@@ -1505,10 +1505,12 @@ def sync_all_sources(
             conn.execute("DELETE FROM sales_history")
             conn.execute("DELETE FROM sales_peaks")
 
-        sup_cache: Dict[str, int] = {
-            r["name"].lower(): int(r["id"])
-            for r in conn.execute("SELECT id, name FROM suppliers").fetchall()
-        }
+        sup_cache: Dict[str, int] = {}
+        for r in conn.execute("SELECT id, name, sales_system_name, active FROM suppliers ORDER BY active DESC, id ASC").fetchall():
+            sid = int(r["id"])
+            for nm in (r["name"], r["sales_system_name"]):
+                if nm and str(nm).strip():
+                    sup_cache.setdefault(" ".join(str(nm).strip().split()).lower(), sid)
         subcat_cache: Dict[str, int] = {
             r["name"].lower(): int(r["id"])
             for r in conn.execute("SELECT id, name FROM top_subcategories").fetchall()
@@ -1678,7 +1680,7 @@ def sync_all_sources(
                 or (s_sample["supplier_name"] if s_sample and s_sample.get("supplier_name") else "")
                 or "Sin proveedor"
             )
-            supplier_id = _ensure_supplier(conn, sup_raw, now, sup_cache)
+            supplier_id = _resolve_supplier_id_paso2_safe(conn, sup_raw, now, sup_cache)
 
             # Costo SIN IVA (÷ 1.16 per PM Sec. 16 p. 24); si no existe en SMueblería/LPPT -> respaldo MCP si tiene `cost` explícito
             raw_cost_iva = 0.0
@@ -1877,7 +1879,7 @@ def sync_all_sources(
 
         for po_num, lines in po_groups.items():
             first = lines[0]
-            sup_id = _ensure_supplier(conn, first["supplier_name"], now, sup_cache)
+            sup_id = _resolve_supplier_id_paso2_safe(conn, first["supplier_name"], now, sup_cache)
             order_date = first.get("order_date") or ""
             promised = first.get("promised_date") or ""  # Sin inventar fecha compromiso si falta en LPPT
             all_cust = 1 if all(l["is_for_customer_order"] for l in lines) else 0

@@ -34,13 +34,10 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote
 
-import httplib2
 import requests
 from dotenv import dotenv_values
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
-from google_auth_httplib2 import AuthorizedHttp
-from googleapiclient.discovery import build
 from PIL import Image, ImageOps
 from requests.adapters import HTTPAdapter
 
@@ -812,15 +809,45 @@ class GitHubPhotoIndex:
                 creds.refresh(GoogleAuthRequest(session=self._http_session))
             return creds.token
 
-    def _get_drive_service(self):
-        if self._drive_service is not None:
-            return self._drive_service
-        creds = self._load_drive_creds()
-        if creds is None:
-            return None
-        authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=25))
-        self._drive_service = build("drive", "v3", http=authed_http, cache_discovery=False)
-        return self._drive_service
+    def _drive_list_files_rest(
+        self,
+        *,
+        folder_id: str,
+        page_token: Optional[str] = None,
+        timeout: float = 25.0,
+    ) -> Dict[str, Any]:
+        """Lista archivos de Google Drive v3 en SOLO LECTURA vía `requests` (compatible con proxies HTTP/HTTPS)."""
+        token = self._get_drive_bearer_token()
+        if not token:
+            return {}
+        params: Dict[str, str] = {
+            "q": f"'{folder_id}' in parents and trashed = false",
+            "fields": "nextPageToken, files(id, name, mimeType, size, thumbnailLink, imageMediaMetadata(width,height))",
+            "pageSize": "1000",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        url = "https://www.googleapis.com/drive/v3/files"
+        resp = self._http_session.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            params=params,
+            timeout=timeout,
+        )
+        if resp.status_code == 401:
+            token = self._get_drive_bearer_token(force_refresh=True)
+            if not token:
+                return {}
+            resp = self._http_session.get(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                timeout=timeout,
+            )
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
 
     def sync_drive_index(self, *, force: bool = False) -> Dict[str, Any]:
         """Indexa recursivamente en RAM `COTIZACION_DRIVE_FOLDER_ID` con scope `drive.readonly`."""
@@ -847,8 +874,7 @@ class GitHubPhotoIndex:
             return self.get_status()
 
         try:
-            drive = self._get_drive_service()
-            if drive is None:
+            if not self._get_drive_bearer_token():
                 return self.get_status()
 
             by_file_id: Dict[str, DrivePhotoEntry] = {}
@@ -871,17 +897,10 @@ class GitHubPhotoIndex:
 
                 page_token = None
                 while True:
-                    res = (
-                        drive.files()
-                        .list(
-                            q=f"'{current_folder}' in parents and trashed = false",
-                            fields="nextPageToken, files(id, name, mimeType, size, thumbnailLink, imageMediaMetadata(width,height))",
-                            pageSize=1000,
-                            pageToken=page_token,
-                            supportsAllDrives=True,
-                            includeItemsFromAllDrives=True,
-                        )
-                        .execute()
+                    res = self._drive_list_files_rest(
+                        folder_id=current_folder,
+                        page_token=page_token,
+                        timeout=25.0,
                     )
                     for f in res.get("files", []):
                         mime = f.get("mimeType", "")

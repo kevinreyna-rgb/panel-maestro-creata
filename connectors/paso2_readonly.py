@@ -739,11 +739,10 @@ def _iter_sales_rows_from_google_sheet(
     *,
     chunk_size: int = SHEETS_CHUNK_SIZE,
 ) -> Tuple[List[str], Iterator[Tuple[Any, ...]]]:
-    """Lee Google Sheets 100% SOLO LECTURA (`spreadsheets.readonly`) en bloques de 10,000 filas."""
-    import httplib2
+    """Lee Google Sheets 100% SOLO LECTURA (`spreadsheets.readonly`) vía `requests` en bloques de 10,000 filas."""
+    from urllib.parse import quote
+    from google.auth.transport.requests import AuthorizedSession
     from google.oauth2 import service_account
-    from google_auth_httplib2 import AuthorizedHttp
-    from googleapiclient.discovery import build
 
     sa_json, sa_path = _resolve_google_creds_readonly()
     if sa_json:
@@ -759,25 +758,25 @@ def _iter_sales_rows_from_google_sheet(
     else:
         raise RuntimeError("Faltan credenciales Google de solo lectura para consultar Paso 2 en Google Sheets.")
 
-    authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=45))
-    service = build("sheets", "v4", http=authed_http, cache_discovery=False)
+    session = AuthorizedSession(creds)
 
-    meta = (
-        service.spreadsheets()
-        .get(spreadsheetId=spreadsheet_id, fields="sheets(properties(title))")
-        .execute()
+    meta_resp = session.get(
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}",
+        params={"fields": "sheets(properties(title))"},
+        timeout=45.0,
     )
+    meta_resp.raise_for_status()
+    meta = meta_resp.json()
     sheet_title = meta["sheets"][0]["properties"]["title"]
-    hdr_resp = (
-        service.spreadsheets()
-        .values()
-        .get(
-            spreadsheetId=spreadsheet_id,
-            range=f"'{sheet_title}'!A1:AH1",
-            valueRenderOption="UNFORMATTED_VALUE",
-        )
-        .execute()
+
+    hdr_range = quote(f"'{sheet_title}'!A1:AH1", safe="")
+    hdr_http = session.get(
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{hdr_range}",
+        params={"valueRenderOption": "UNFORMATTED_VALUE"},
+        timeout=45.0,
     )
+    hdr_http.raise_for_status()
+    hdr_resp = hdr_http.json()
     hdr_vals = (hdr_resp.get("values") or [[]])[0]
     headers = [str(h or "").strip() for h in hdr_vals]
 
@@ -785,16 +784,14 @@ def _iter_sales_rows_from_google_sheet(
         start_row = 2
         while True:
             end_row = start_row + chunk_size - 1
-            resp = (
-                service.spreadsheets()
-                .values()
-                .get(
-                    spreadsheetId=spreadsheet_id,
-                    range=f"'{sheet_title}'!A{start_row}:AH{end_row}",
-                    valueRenderOption="UNFORMATTED_VALUE",
-                )
-                .execute()
+            rng = quote(f"'{sheet_title}'!A{start_row}:AH{end_row}", safe="")
+            batch_http = session.get(
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+                params={"valueRenderOption": "UNFORMATTED_VALUE"},
+                timeout=45.0,
             )
+            batch_http.raise_for_status()
+            resp = batch_http.json()
             batch = resp.get("values") or []
             if not batch:
                 break

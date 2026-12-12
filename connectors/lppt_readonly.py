@@ -17,12 +17,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-import httplib2
 from dotenv import dotenv_values
+from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
-from google_auth_httplib2 import AuthorizedHttp
-from googleapiclient.discovery import build
 
 SHEETS_READONLY_SCOPE = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 DEFAULT_SPREADSHEET_ID = "1t78KDg_DMbGfauNWRrjUc3ULh-SzrxO9XwOHPrtJtWE"
@@ -117,7 +116,7 @@ class LPPTReadOnlyClient:
         cfg = self._resolve_config()
         return bool(cfg["sa_json"] or (cfg["sa_path"] and os.path.isfile(cfg["sa_path"])))
 
-    def _get_service(self):
+    def _get_session(self) -> AuthorizedSession:
         with self._lock:
             if self._service is not None:
                 return self._service
@@ -135,21 +134,23 @@ class LPPTReadOnlyClient:
             else:
                 raise RuntimeError("Faltan credenciales de Google Sheets (solo lectura) para LPPT.")
 
-            authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
-            self._service = build("sheets", "v4", http=authed_http, cache_discovery=False)
+            self._service = AuthorizedSession(creds)
             return self._service
+
+    def _sheets_get_values(self, spreadsheet_id: str, cell_range: str, timeout: float = 30.0) -> Dict[str, Any]:
+        """Consulta Google Sheets API v4 en SOLO LECTURA vía `requests` (compatible con proxies HTTP/HTTPS)."""
+        session = self._get_session()
+        encoded_range = quote(cell_range, safe="")
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded_range}"
+        resp = session.get(url, timeout=timeout)
+        resp.raise_for_status()
+        return resp.json() if resp.content else {}
 
     def fetch_open_purchase_orders(self) -> Dict[str, Any]:
         """Lee la hoja `Principal` de LPPT PROVEDORES (solo lectura) con todas las columnas de OC."""
         t0 = time.monotonic()
         cfg = self._resolve_config()
-        service = self._get_service()
-        resp = (
-            service.spreadsheets()
-            .values()
-            .get(spreadsheetId=cfg["spreadsheet_id"], range=f"'{cfg['sheet_name']}'!A1:Z")
-            .execute()
-        )
+        resp = self._sheets_get_values(cfg["spreadsheet_id"], f"'{cfg['sheet_name']}'!A1:Z", timeout=30.0)
         rows = resp.get("values", [])
         if len(rows) < 3:
             return {"orders": [], "rows_count": 0, "distinct_skus": 0, "elapsed_sec": round(time.monotonic() - t0, 2)}
@@ -254,13 +255,7 @@ class LPPTReadOnlyClient:
     def fetch_price_list(self) -> Dict[str, Dict[str, Any]]:
         """Lee la pestaña `Lista de precio` de LPPT PROVEDORES (solo lectura)."""
         cfg = self._resolve_config()
-        service = self._get_service()
-        resp = (
-            service.spreadsheets()
-            .values()
-            .get(spreadsheetId=cfg["spreadsheet_id"], range=f"'{DEFAULT_PRICELIST_SHEET}'!A1:G")
-            .execute()
-        )
+        resp = self._sheets_get_values(cfg["spreadsheet_id"], f"'{DEFAULT_PRICELIST_SHEET}'!A1:G", timeout=30.0)
         rows = resp.get("values", [])
         if len(rows) < 2:
             return {}

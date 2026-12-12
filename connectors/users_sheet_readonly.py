@@ -17,12 +17,11 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
-import httplib2
 from dotenv import dotenv_values
+from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
-from google_auth_httplib2 import AuthorizedHttp
-from googleapiclient.discovery import build
 
 from db import get_connection, init_db, now_iso
 from security import hash_password, record_audit
@@ -157,7 +156,7 @@ class UsersSheetReadOnlyClient:
         resolved_range = cell_range or f"'{resolved_name}'!A1:K72"
         return resolved_id, resolved_name, resolved_range
 
-    def _get_service(self):
+    def _get_session(self) -> AuthorizedSession:
         sa_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
         sa_path = os.getenv("GOOGLE_SERVICE_ACCOUNT_PATH", "").strip()
         if not (sa_json or sa_path) and ROOT_PROMOCION_ENV is not None and ROOT_PROMOCION_ENV.is_file():
@@ -178,8 +177,7 @@ class UsersSheetReadOnlyClient:
         else:
             raise RuntimeError("Faltan credenciales de Google Sheets (solo lectura) para leer usuarios.")
 
-        authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=20))
-        return build("sheets", "v4", http=authed_http, cache_discovery=False)
+        return AuthorizedSession(creds)
 
     def fetch_parsed_users(
         self,
@@ -188,13 +186,12 @@ class UsersSheetReadOnlyClient:
     ) -> Dict[str, Any]:
         """Lee y parsea en solo lectura los usuarios reales de 'LINCENCIAS ODOO'."""
         resolved_id, resolved_name, resolved_range = self._resolve_sheet_target(spreadsheet_id, cell_range)
-        service = self._get_service()
-        resp = (
-            service.spreadsheets()
-            .values()
-            .get(spreadsheetId=resolved_id, range=resolved_range)
-            .execute()
-        )
+        session = self._get_session()
+        encoded_range = quote(resolved_range, safe="")
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{resolved_id}/values/{encoded_range}"
+        r_http = session.get(url, timeout=20.0)
+        r_http.raise_for_status()
+        resp = r_http.json() if r_http.content else {}
         rows = resp.get("values", [])
 
         current_section_store: Optional[str] = None

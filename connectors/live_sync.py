@@ -945,7 +945,13 @@ def sync_all_sources(
                 "stats": mcp_partial_counts,
                 "sources": {
                     "smuebleria": {"connected": False},
-                    "lppt": {"connected": lppt_data is not None},
+                    "lppt": {
+                        "connected": lppt_data is not None,
+                        "principal_rows": ((lppt_data or {}).get("purchase_orders") or {}).get("rows_count", 0),
+                        "price_list_skus": (lppt_data or {}).get("price_list_count", 0),
+                        "csv_metadata_skus": (lppt_data or {}).get("csv_metadata_count", 0),
+                        "elapsed_sec": (lppt_data or {}).get("elapsed_sec", 0),
+                    },
                     "mcp_repositorio": {
                         "connected": mcp_data is not None,
                         "readonly": True,
@@ -1950,14 +1956,20 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
                 "name": "Google Drive Cotizacipón (fuente principal RAM)",
                 "mode": "solo_lectura",
                 "primary": True,
-                "folder_id": drive_info.get("folder_id", "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"),
+                "folder_id": drive_info.get("folder_id")
+                or (last_sources.get("photos") or {}).get("drive_folder_id")
+                or "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg",
                 "scope": drive_info.get("scope", "https://www.googleapis.com/auth/drive.readonly"),
                 "configured": bool(drive_info.get("configured")),
-                "indexed_files": int(drive_info.get("indexed_files", 0)),
-                "indexed_skus": int(drive_info.get("indexed_skus", 0)),
-                "finish_files": int(drive_info.get("finish_files", 0)),
-                "last_scan_at": drive_info.get("last_scan_at"),
-                "status": drive_info.get("status", "sin_credenciales"),
+                "indexed_files": int(drive_info.get("indexed_files") or (last_sources.get("photos") or {}).get("drive_files") or 0),
+                "indexed_skus": int(drive_info.get("indexed_skus") or (last_sources.get("photos") or {}).get("drive_skus") or 0),
+                "finish_files": int(drive_info.get("finish_files") or (last_sources.get("photos") or {}).get("drive_finish_files") or 0),
+                "last_scan_at": drive_info.get("last_scan_at") or last_finished,
+                "status": (
+                    "conectado"
+                    if int(drive_info.get("indexed_files") or (last_sources.get("photos") or {}).get("drive_files") or 0) > 0
+                    else drive_info.get("status", "sin_credenciales")
+                ),
                 "writes_blocked": True,
             },
             "cotizacion_photos": {

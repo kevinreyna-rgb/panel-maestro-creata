@@ -532,6 +532,23 @@ def recompute_all(
 
     # 7. Redacción determinista "por qué" + Semáforo (9 indicadores) + Alertas
     photo_idx = _get_photo_index_safe(auto_sync=auto_sync_photos)
+    cached_photos_by_pid: Dict[int, Dict[str, Any]] = {}
+    try:
+        p_st = photo_idx.get_status() if photo_idx is not None and hasattr(photo_idx, "get_status") else {}
+        if int(p_st.get("drive_indexed_files", 0) or 0) == 0 and int(p_st.get("local_indexed_files", 0) or 0) == 0:
+            for crow in conn.execute("SELECT product_id, metrics_json FROM panel_cache").fetchall():
+                try:
+                    cm = json.loads(crow["metrics_json"])
+                    if cm.get("photo_product_url") or cm.get("photo_finish_url"):
+                        cached_photos_by_pid[int(crow["product_id"])] = {
+                            "product": cm.get("photo_product_url"),
+                            "finish": cm.get("photo_finish_url"),
+                            "gallery": cm.get("photo_gallery") or [],
+                        }
+                except Exception:
+                    continue
+    except Exception:
+        cached_photos_by_pid = {}
     comments_counts = {
         r["product_id"]: int(r["c"])
         for r in conn.execute(
@@ -595,16 +612,20 @@ def recompute_all(
         d_info["why_discount"] = why_disc
 
         photos_info = _lookup_product_photos(photo_idx, p)
+        cached_ph = cached_photos_by_pid.get(pid) or {}
         prod_photo_url = (
             photos_info.get("product_photo_url")
             or photos_info.get("product_url")
             or photos_info.get("photo_product_url")
+            or cached_ph.get("product")
         )
         finish_photo_url = (
             photos_info.get("finish_photo_url")
             or photos_info.get("finish_url")
             or photos_info.get("photo_finish_url")
+            or cached_ph.get("finish")
         )
+        photo_gallery_list = photos_info.get("gallery") or cached_ph.get("gallery") or []
         has_photos = {"product": bool(prod_photo_url), "finish": bool(finish_photo_url)}
 
         sem_data = evaluate_semaphores_and_alerts(
@@ -697,7 +718,7 @@ def recompute_all(
             "baja_date": p.get("baja_date"),
             "photo_product_url": prod_photo_url,
             "photo_finish_url": finish_photo_url,
-            "photo_gallery": photos_info.get("gallery") or [],
+            "photo_gallery": photo_gallery_list,
             # Semáforo y alertas
             "semaphore": sem_data["overall"],
             "indicators": sem_data["indicators"],

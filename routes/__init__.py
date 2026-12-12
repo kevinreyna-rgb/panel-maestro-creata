@@ -310,7 +310,7 @@ def get_cached_pipeline(conn: sqlite3.Connection, db_path: Optional[str] = None)
     final_stamp = get_db_state_stamp(conn, db_path=db_path)
     with _CACHE_LOCK:
         _PIPELINE_MEM_CACHE[db_k] = {"stamp": final_stamp, "data": data}
-        if not _PANEL_LIST_CACHE.get(db_k) or _PANEL_LIST_CACHE[db_k]["stamp"] != final_stamp:
+        if stamp[3] == 0 and (not _PANEL_LIST_CACHE.get(db_k) or _PANEL_LIST_CACHE[db_k]["stamp"] != final_stamp):
             rows = data.get("panel_rows") or []
             _PANEL_LIST_CACHE[db_k] = {
                 "stamp": final_stamp,

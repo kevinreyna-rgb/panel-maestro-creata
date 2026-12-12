@@ -446,7 +446,7 @@
 
       return `<div class="dual-photos"${pidAttr}>
         <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto del producto">${imgProd}</div>
-        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto de la tela o acabado">${imgFinish}<span class="thumb-tag">Tela</span></div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto de la tela o acabado">${imgFinish}${finishUrl ? '<span class="thumb-tag">Tela</span>' : ''}</div>
       </div>`;
     },
 

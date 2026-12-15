@@ -25,6 +25,7 @@ Implementa de forma 100% determinista, local y parametrizable:
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
@@ -116,14 +117,21 @@ INSPECTION_CHECKLIST_KEYS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def _norm(text: Any) -> str:
-    raw = str(text or "").strip().lower()
-    nfd = unicodedata.normalize("NFD", raw)
+@functools.lru_cache(maxsize=4096)
+def _norm_str(raw_str: str) -> str:
+    nfd = unicodedata.normalize("NFD", raw_str.strip().lower())
     return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
-def _broad_category(category: Any) -> str:
-    n = _norm(category)
+def _norm(text: Any) -> str:
+    if not text:
+        return ""
+    return _norm_str(str(text))
+
+
+@functools.lru_cache(maxsize=2048)
+def _broad_category_cached(cat_str: str) -> str:
+    n = _norm_str(cat_str)
     if n in BROAD_CATEGORY_CANON:
         return BROAD_CATEGORY_CANON[n]
     if "sala" in n and "mesa" not in n:
@@ -147,6 +155,12 @@ def _broad_category(category: Any) -> str:
     if "espejo" in n:
         return "Espejos"
     return "Decoración"
+
+
+def _broad_category(category: Any) -> str:
+    if not category:
+        return "Decoración"
+    return _broad_category_cached(str(category))
 
 
 def _furniture_type(product: Dict[str, Any]) -> str:
@@ -280,15 +294,19 @@ def compute_inventory_analysis(
     top_product_ids: Set[int] = set()
     photo_by_prod: Dict[int, Tuple[Optional[str], Optional[str]]] = {}
     try:
-        for pc in conn.execute("SELECT product_id, is_top, metrics_json FROM panel_cache").fetchall():
+        for pc in conn.execute(
+            """
+            SELECT product_id, is_top,
+                   json_extract(metrics_json, '$.photo_product_url') AS ppu,
+                   json_extract(metrics_json, '$.photo_finish_url') AS pfu
+            FROM panel_cache
+            """
+        ).fetchall():
             pid_c = int(pc["product_id"])
             if int(pc["is_top"] or 0) == 1:
                 top_product_ids.add(pid_c)
-            try:
-                mj = json.loads(pc["metrics_json"] or "{}")
-                photo_by_prod[pid_c] = (mj.get("photo_product_url"), mj.get("photo_finish_url"))
-            except Exception:
-                pass
+            if pc["ppu"] or pc["pfu"]:
+                photo_by_prod[pid_c] = (pc["ppu"], pc["pfu"])
     except sqlite3.OperationalError:
         pass
     for p in products:

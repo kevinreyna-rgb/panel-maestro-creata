@@ -45,6 +45,7 @@ from engines.inventory_analysis_engine import (
 )
 from routes import (
     auth_required,
+    cached_json_ok,
     get_db,
     invalidate_caches,
     json_ok,
@@ -503,15 +504,27 @@ def get_inventory_analysis():
     if is_rotation_cut and not has_action_permission(conn, user, "inventory_analysis_rotation_cut"):
         raise PermissionDeniedError("Solo Dirección puede previsualizar un corte de rotación sin piso de margen.")
 
-    result = compute_inventory_analysis(
-        conn,
-        store_filter=store_filter,
-        category_filter=category_filter,
-        supplier_filter=supplier_filter,
-        is_rotation_cut=is_rotation_cut,
+    allow_keys = STORE_MANAGER_ALLOW_KEYS if user["role"] == "gerente_tienda" else None
+
+    def _build():
+        result = compute_inventory_analysis(
+            conn,
+            store_filter=store_filter,
+            category_filter=category_filter,
+            supplier_filter=supplier_filter,
+            is_rotation_cut=is_rotation_cut,
+        )
+        payload, _ = _scope_analysis_for_role(conn, user, result)
+        return payload
+
+    return cached_json_ok(
+        "inventory_analysis_main",
+        _build,
+        user,
+        conn=conn,
+        extra_stamp=(store_filter, category_filter, supplier_filter, is_rotation_cut),
+        allow_keys=allow_keys,
     )
-    payload, allow_keys = _scope_analysis_for_role(conn, user, result)
-    return json_ok(payload, user, allow_keys=allow_keys)
 
 
 @inventory_analysis_bp.route("/api/inventory-analysis/preview", methods=["POST"])

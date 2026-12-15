@@ -1,5 +1,5 @@
 /* ==========================================================================
-   app.js — Router de los 7 espacios con carga diferida de vistas JS,
+   app.js — Router de los 8 espacios con carga diferida de vistas JS,
    navegación instantánea, AbortController y modales globales
    ========================================================================== */
 
@@ -13,6 +13,7 @@
     promociones: { title: 'Promociones', script: '/static/js/views/promociones.js', skeleton: 'table', getView: () => window.PromocionesView },
     tiendas: { title: 'Tiendas', script: '/static/js/views/tiendas.js', skeleton: 'cards', getView: () => window.TiendasView },
     analisis: { title: 'Análisis', script: '/static/js/views/analisis.js', skeleton: 'cards', getView: () => window.AnalisisView },
+    analisis_inventario: { title: 'Análisis de inventario', script: '/static/js/views/analisis_inventario.js', skeleton: 'cards', getView: () => window.AnalisisInventarioView },
     configuracion: { title: 'Configuración', script: '/static/js/views/configuracion.js', skeleton: 'table', getView: () => window.ConfiguracionView },
   };
 

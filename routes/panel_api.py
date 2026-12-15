@@ -17,7 +17,7 @@ from flask import Blueprint, Response, abort, current_app, g, request, send_file
 from connectors.odoo_adapter import get_odoo_adapter
 from db import get_param, load_parameters_map, now_iso, today_iso
 from engines import load_param_resolver
-from engines.discount_engine import validate_discount_assignment
+from engines.discount_engine import DiscountOverrideRequired, validate_discount_assignment
 from engines.pipeline import (
     get_product_detail as engine_get_product_detail,
     load_cached_budgets,
@@ -1100,6 +1100,24 @@ def get_product_detail(product_id: int):
             }
         )
 
+    exh_return_flags: List[Dict[str, Any]] = []
+    try:
+        rf_rows = conn.execute(
+            """
+            SELECT uef.id, uef.qty, uef.floor_days, uef.flag_label, uef.returned_date,
+                   s.name AS origin_store_name, l.name AS location_name
+            FROM unit_exhibition_flags uef
+            LEFT JOIN stores s ON s.id = uef.origin_store_id
+            LEFT JOIN locations l ON l.id = uef.location_id
+            WHERE uef.product_id = ? AND uef.active = 1
+            ORDER BY uef.id DESC
+            """,
+            (product_id,),
+        ).fetchall()
+        exh_return_flags = [dict(r) for r in rf_rows]
+    except Exception:
+        exh_return_flags = []
+
     return json_ok(
         {
             "product": prod,
@@ -1114,6 +1132,7 @@ def get_product_detail(product_id: int):
             "floor_display_events": prod.get("floor_display_events") or [],
             "eligible_display_stores": prod.get("eligible_display_stores") or [],
             "historical_list_prices": prod.get("historical_list_prices"),
+            "exhibition_return_flags": exh_return_flags,
             "history": history,
             "set_siblings": set_siblings,
             "comments": comments,
@@ -1276,6 +1295,30 @@ def edit_panel_cells():
             if new_val is not None:
                 try:
                     validate_discount_assignment(dict(prod), float(new_val), params_resolver)
+                except DiscountOverrideRequired as exc:
+                    if password and reason and reason.strip():
+                        ov_auth = authorize_action(
+                            conn,
+                            user,
+                            "discount_off_ladder",
+                            password=password,
+                            reason=reason,
+                        )
+                        any_protected = True
+                        cleaned_reason = ov_auth["reason"]
+                        if ov_auth.get("on_behalf_of"):
+                            on_behalf_of = ov_auth["on_behalf_of"]
+                        try:
+                            validate_discount_assignment(
+                                dict(prod),
+                                float(new_val),
+                                params_resolver,
+                                override_authorized=True,
+                            )
+                        except ValueError as exc2:
+                            raise ValidationSecurityError(str(exc2)) from exc2
+                    else:
+                        raise ValidationSecurityError(str(exc)) from exc
                 except ValueError as exc:
                     raise ValidationSecurityError(str(exc)) from exc
             if raw_old_val is None:

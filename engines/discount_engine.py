@@ -19,8 +19,19 @@ from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from db import rows_to_dicts
-from engines import ParamResolver, compute_margin_pct, get_as_of_date, parse_date
+from db import now_iso, rows_to_dicts
+from engines import (
+    ParamResolver,
+    compute_margin_pct,
+    get_as_of_date,
+    is_multiple_of_5,
+    parse_date,
+    round_discount_to_multiple_of_5,
+)
+
+
+class DiscountOverrideRequired(ValueError):
+    """Indica que el descuento no es múltiplo de 5 y exige contraseña + motivo (Sec. 6)."""
 
 
 def _step_ladder(current: float, delta_steps: int, ladder: List[float]) -> float:
@@ -66,24 +77,24 @@ def validate_discount_assignment(
     params: ParamResolver,
     *,
     enforce_ladder: bool = True,
+    override_authorized: bool = False,
+    margin_floor_waived: bool = False,
 ) -> Dict[str, Any]:
-    """Valida una asignación manual o de lote de descuento contra rango, escalera y Regla 17.6 de Maestra.
-
-    Lanza `ValueError` con mensaje claro en español si se viola alguna regla.
-    Rezagado, Outlet y Baja mantienen prioridad de recuperación de capital (sin piso de margen).
-    """
+    """Valida una asignación manual o de lote de descuento contra múltiplos de 5 (Sec. 6) y Regla 17.6 de Maestra."""
     if new_disc < 0.0 or new_disc > 100.0:
         raise ValueError("El descuento debe estar entre 0% y 100%.")
 
     cat = prod.get("category")
-    ladder = [float(x) for x in (params("discount_ladder_steps") or [20, 25, 30, 35, 40, 45, 50, 55, 60])]
-    if enforce_ladder and ladder:
-        allowed_steps = sorted({0.0, *ladder})
-        if not any(abs(new_disc - step) < 1e-6 for step in allowed_steps):
-            steps_lbl = ", ".join(f"{int(s)}%" if float(s).is_integer() else f"{s}%" for s in ladder)
-            raise ValueError(
-                f"{prod.get('sku', 'Producto')}: el descuento ({new_disc:.0f}%) debe pertenecer a la escalera permitida ({steps_lbl}) o ser 0%."
-            )
+    mult = int(params("inv_analysis_discount_multiple", default=5) or 5)
+    max_disc_cap = float(params("inv_analysis_max_discount_pct", default=60.0) or 60.0)
+    is_std_multiple = (
+        abs(new_disc) < 1e-6
+        or (10.0 <= new_disc <= max_disc_cap and is_multiple_of_5(new_disc, step=mult))
+    )
+    if enforce_ladder and not is_std_multiple and not override_authorized:
+        raise DiscountOverrideRequired(
+            f"{prod.get('sku', 'Producto')}: el descuento ({new_disc:g}%) debe ser 0% o múltiplo de {mult} entre 10% y {int(max_disc_cap)}%. Otro valor requiere contraseña y motivo."
+        )
 
     list_price = float(prod.get("list_price") or 0.0)
     supplier_cost = float(prod.get("cost") or 0.0)
@@ -93,10 +104,10 @@ def validate_discount_assignment(
 
     maestra_max = float(params("maestra_max_discount_pct", category=cat))
     maestra_min_m = float(params("maestra_min_margin_pct", category=cat))
-    if status == "Maestra":
+    if status == "Maestra" and not margin_floor_waived:
         if new_disc > maestra_max:
             raise ValueError(
-                f"{prod.get('sku', 'Producto')} está en Exhibición Maestra: el descuento ({new_disc:.0f}%) supera el tope de {maestra_max:.0f}%."
+                f"{prod.get('sku', 'Producto')} está en Exhibición Maestra: el descuento ({new_disc:g}%) supera el tope de {maestra_max:.0f}%."
             )
         if supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m:
             raise ValueError(
@@ -108,6 +119,87 @@ def validate_discount_assignment(
         "margin_after_pct": margin_after,
         "maestra_discount_violation": status == "Maestra" and new_disc > maestra_max,
         "maestra_margin_violation": status == "Maestra" and supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m,
+        "off_multiple_5": not is_std_multiple,
+    }
+
+
+def migrate_discounts_to_multiples_of_5(
+    conn: sqlite3.Connection,
+    *,
+    actor: str = "sistema",
+    user: Optional[Dict[str, Any]] = None,
+    max_cap: float = 60.0,
+) -> Dict[str, Any]:
+    """Migra de forma idempotente descuentos vigentes que no sean múltiplos de 5 (Sec. 6)."""
+    rows = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT id, sku, name, current_discount_pct, manual_discount_pct
+            FROM products
+            WHERE archived = 0
+            ORDER BY id
+            """
+        ).fetchall()
+    )
+    now = now_iso()
+    migrated: List[Dict[str, Any]] = []
+    for r in rows:
+        pid = int(r["id"])
+        curr = float(r["current_discount_pct"] or 0.0)
+        new_curr = round_discount_to_multiple_of_5(curr, step=5, max_cap=max_cap) if curr > 0 else 0.0
+        curr_changed = abs(new_curr - curr) > 1e-6
+
+        man_raw = r.get("manual_discount_pct")
+        man_changed = False
+        new_man = man_raw
+        if man_raw is not None:
+            man_f = float(man_raw)
+            new_man = round_discount_to_multiple_of_5(man_f, step=5, max_cap=max_cap) if man_f > 0 else 0.0
+            man_changed = abs(new_man - man_f) > 1e-6
+
+        if curr_changed or man_changed:
+            conn.execute(
+                "UPDATE products SET current_discount_pct = ?, manual_discount_pct = ? WHERE id = ?",
+                (new_curr, new_man, pid),
+            )
+            if curr_changed:
+                conn.execute(
+                    """
+                    INSERT INTO discount_migration_log (
+                        product_id, sku, product_name, old_discount_pct, new_discount_pct,
+                        migrated_by, migrated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, r["sku"], r["name"] or "", curr, new_curr, actor, now),
+                )
+                migrated.append(
+                    {
+                        "product_id": pid,
+                        "sku": r["sku"],
+                        "product_name": r["name"] or "",
+                        "old_discount_pct": curr,
+                        "new_discount_pct": new_curr,
+                    }
+                )
+            if user is not None:
+                from security import record_audit
+
+                record_audit(
+                    conn,
+                    user=user,
+                    entity_type="discount_migration",
+                    entity_id=pid,
+                    product_id=pid,
+                    field_name="current_discount_pct",
+                    old_value=curr,
+                    new_value=new_curr,
+                    reason="Migración de descuentos a múltiplos de 5 (Complemento 15 dic Sec. 6)",
+                )
+
+    return {
+        "migrated_count": len(migrated),
+        "items": migrated,
+        "migrated_at": now,
     }
 
 

@@ -19,7 +19,14 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import rows_to_dicts
-from engines import ParamResolver, compute_product_costs, get_as_of_date, json_list, parse_date
+from engines import (
+    ParamResolver,
+    compute_product_costs,
+    get_as_of_date,
+    is_store_warehouse_reliable,
+    json_list,
+    parse_date,
+)
 
 SEMAPHORE_ICONS = {
     "verde": "check_circle",
@@ -267,6 +274,12 @@ def compute_exhibition_state(
     repair_qty_by_prod: Dict[int, float] = defaultdict(float)
     occ_by_store_cat: Dict[Tuple[int, str], float] = defaultdict(float)
 
+    # Parámetro por tienda "Bodega de tienda confiable" (Complemento 15 dic Sec. 2):
+    # Mientras esté en No, piso y bodega de la tienda se suman (sin apartados) y todo cuenta como exhibido.
+    store_wh_reliable: Dict[int, bool] = {
+        st["id"]: is_store_warehouse_reliable(params, st.get("code")) for st in stores
+    }
+
     for inv in inv_rows:
         pid = inv["product_id"]
         if pid not in products_by_id:
@@ -278,11 +291,16 @@ def compute_exhibition_state(
         cat = products_by_id[pid]["category"]
         if lid in floor_loc_to_store:
             sid = floor_loc_to_store[lid]
-            floor_qty_by_prod_store[pid][sid] += phys
-            occ_by_store_cat[(sid, cat)] += phys
+            exh_q = avail
+            floor_qty_by_prod_store[pid][sid] += exh_q
+            occ_by_store_cat[(sid, cat)] += exh_q
         elif lid in wh_loc_to_store:
             sid = wh_loc_to_store[lid]
-            wh_qty_by_prod_store[pid][sid] += avail
+            if store_wh_reliable.get(sid, False):
+                wh_qty_by_prod_store[pid][sid] += avail
+            else:
+                floor_qty_by_prod_store[pid][sid] += avail
+                occ_by_store_cat[(sid, cat)] += avail
         elif lid in cedis_loc_ids:
             cedis_avail_by_prod[pid] += avail
         elif lid in repair_loc_ids:
@@ -488,17 +506,21 @@ def compute_exhibition_state(
         sup = suppliers.get(p["supplier_id"], {"origin": "nacional", "name": ""})
         landed_cost = compute_product_costs(p, sup, params)["landed_cost"]
 
-        # Existencia en CEDIS + bodega de tiendas (excluye Reparaciones, Garantías, Incompletos, Mermas, Consignas)
+        # Existencia en CEDIS (+ bodegas de tiendas confiables; cuando confiable=No, mide solo CEDIS — Sec. 2)
         cedis_av = float(cedis_avail_by_prod.get(pid, 0.0))
         store_wh_map = wh_qty_by_prod_store.get(pid, {})
-        wh_total_av = sum(float(q) for q in store_wh_map.values() if q > 0)
+        wh_total_av = sum(
+            float(q) for sid_w, q in store_wh_map.items() if q > 0 and store_wh_reliable.get(sid_w, False)
+        )
         warehouse_qty_total = cedis_av + wh_total_av
 
-        # Por tienda: días en la bodega de ESA tienda sin pasar a su piso
+        # Por tienda: días en la bodega de ESA tienda sin pasar a su piso (solo si esa tienda tiene bodega confiable = Sí)
         store_bodega_unexh: Dict[int, Dict[str, Any]] = {}
         if status not in NO_UNEXHIBITED_COUNTER_STATUSES:
             for st in stores:
                 sid = st["id"]
+                if not store_wh_reliable.get(sid, False):
+                    continue
                 wh_q = float(store_wh_map.get(sid, 0.0))
                 fl_q = float(floor_qty_by_prod_store[pid].get(sid, 0.0))
                 if wh_q > 0 and fl_q <= 0:

@@ -36,6 +36,7 @@ from engines import (
     _is_field_certified,
     compute_product_costs,
     get_as_of_date,
+    is_store_warehouse_reliable,
     json_dict,
     parse_date,
 )
@@ -384,12 +385,17 @@ def compute_replenishment_engine(
         if not _is_field_certified(p.get("certified_fields_json"), "min_order_qty"):
             uncertified_fields.append("mínimo de compra")
 
-        # Regla por categoría "se vende desde tienda" (PM Sec. 16 p. 25)
+        # Regla por categoría "se vende desde tienda" + parámetro por tienda "Bodega de tienda confiable" (Sec. 2)
         sell_from_store = bool(params("sell_from_store", category=cat))
+        reliable_wh_avail = sum(
+            float(q)
+            for sid_w, q in inv_b["by_store_warehouse_avail"].items()
+            if q > 0 and is_store_warehouse_reliable(params, (stores.get(sid_w) or {}).get("code"))
+        )
         if sell_from_store:
             available_today = inv_b["cedis_available"] + inv_b["store_warehouse_avail_total"] + inv_b["store_floor_avail_total"]
         else:
-            available_today = inv_b["cedis_available"] + inv_b["store_warehouse_avail_total"]
+            available_today = inv_b["cedis_available"] + reliable_wh_avail
 
         incoming_inv = po_b["incoming_for_inventory"]
         total_to_sell = available_today + incoming_inv
@@ -523,6 +529,8 @@ def compute_replenishment_engine(
             for sid, wh_avail in inv_b["by_store_warehouse_avail"].items():
                 if wh_avail <= 0:
                     continue
+                if not is_store_warehouse_reliable(params, (stores.get(sid) or {}).get("code")):
+                    continue
                 st_u6 = float((per_store_sales.get(sid) or {}).get("units_6m") or 0.0)
                 st_daily = (st_u6 / 6.0) / days_per_month if days_per_month > 0 else 0.0
                 st_30d_need = st_daily * surplus_days
@@ -579,7 +587,12 @@ def compute_replenishment_engine(
                 "detail": f"Estatus {status}: no se resurtirá.",
             })
         elif status == "Sustituto" and rep_id and rep_id in inv_breakdown:
-            prev_inv = inv_breakdown[rep_id]["cedis_available"] + inv_breakdown[rep_id]["store_warehouse_avail_total"]
+            prev_rel_wh = sum(
+                float(q)
+                for sid_w, q in inv_breakdown[rep_id]["by_store_warehouse_avail"].items()
+                if q > 0 and is_store_warehouse_reliable(params, (stores.get(sid_w) or {}).get("code"))
+            )
+            prev_inv = inv_breakdown[rep_id]["cedis_available"] + prev_rel_wh
             substituted_stock = int(round(prev_inv))
             if prev_inv > 0:
                 qty = 0
@@ -857,7 +870,11 @@ def compute_replenishment_engine(
                 "sell_from_store_rule": (
                     "Sí (existencia en piso y bodega de tiendas suma a Disponible hoy)"
                     if r["sell_from_store"]
-                    else "No (se entrega desde CEDIS; piso de tienda es exhibición y no suma a Disponible hoy)"
+                    else (
+                        "No (se entrega desde CEDIS; bodegas de tienda confiables suman y piso es exhibición)"
+                        if any(is_store_warehouse_reliable(params, st.get("code")) for st in stores.values())
+                        else "No (bodega de tienda confiable en No: solo CEDIS menos apartado cuenta en Disponible hoy; nada en tienda suma)"
+                    )
                 ),
                 "demand": {
                     "sales_6m_monthly": s_info.get("sales_6m", []),

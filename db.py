@@ -199,6 +199,8 @@ CREATE TABLE IF NOT EXISTS stores (
     name TEXT NOT NULL UNIQUE,
     format TEXT NOT NULL CHECK (format IN ('Creata', 'Living', 'Casa')),
     city TEXT NOT NULL,
+    opened_date TEXT,
+    reference_store_id INTEGER REFERENCES stores(id),
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -213,7 +215,7 @@ CREATE TABLE IF NOT EXISTS locations (
     name TEXT NOT NULL,
     location_type TEXT NOT NULL CHECK (
         location_type IN (
-            'cedis', 'store_floor', 'store_warehouse',
+            'cedis', 'cedis_revision', 'store_floor', 'store_warehouse',
             'rezagados', 'reparaciones', 'outlet',
             'incompletos', 'garantias', 'mermas', 'consignas'
         )
@@ -681,13 +683,14 @@ CREATE TABLE IF NOT EXISTS discount_batch_lines (
         CHECK (line_status IN ('activo', 'cancelado'))
 );
 
--- 21. Solicitudes de intercambio de exhibición (flujo 10.3)
+-- 21. Solicitudes de intercambio de exhibición (flujo 10.3 + Complemento 15 dic Sec. 12 y 14)
 CREATE TABLE IF NOT EXISTS exchange_requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     store_id INTEGER NOT NULL REFERENCES stores(id),
     cut_date TEXT NOT NULL,
+    cut_id INTEGER,
     status TEXT NOT NULL DEFAULT 'enviada'
-        CHECK (status IN ('enviada', 'aprobada', 'programada', 'realizada', 'rechazada')),
+        CHECK (status IN ('enviada', 'aprobada', 'programada', 'en_revision', 'realizada', 'rechazada')),
     created_by TEXT NOT NULL,
     approved_by TEXT,
     on_behalf_of TEXT,
@@ -706,9 +709,12 @@ CREATE TABLE IF NOT EXISTS exchange_request_lines (
     from_location_id INTEGER REFERENCES locations(id),
     to_location_id INTEGER REFERENCES locations(id),
     paired_product_id INTEGER REFERENCES products(id),
+    movement_kind TEXT NOT NULL DEFAULT '',
+    set_group_key TEXT,
+    is_approximate_set INTEGER NOT NULL DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '',
     line_status TEXT NOT NULL DEFAULT 'pendiente'
-        CHECK (line_status IN ('pendiente', 'aprobada', 'realizada', 'rechazada'))
+        CHECK (line_status IN ('pendiente', 'aprobada', 'en_revision', 'realizada', 'rechazada'))
 );
 
 -- 22. Apartados de lugar de exhibición (PM p. 27)
@@ -912,6 +918,171 @@ CREATE TABLE IF NOT EXISTS floor_tenure (
 );
 CREATE INDEX IF NOT EXISTS ix_floor_tenure_prod ON floor_tenure(product_id);
 
+-- 35. Capas / renglones de costo por inventario (Complemento 2 pág. 8: valuación por renglón; respaldo a products.cost)
+CREATE TABLE IF NOT EXISTS inventory_lots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    location_id INTEGER NOT NULL REFERENCES locations(id),
+    qty REAL NOT NULL DEFAULT 0.0,
+    unit_cost REAL NOT NULL DEFAULT 0.0,
+    line_total_cost REAL NOT NULL DEFAULT 0.0,
+    received_date TEXT,
+    source_ref TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_inv_lots_prod_loc ON inventory_lots(product_id, location_id);
+
+-- 36. Órdenes marcadas como apuesta por Dirección (Complemento 15 dic Sec. 3, 8, 11)
+CREATE TABLE IF NOT EXISTS purchase_order_bets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    po_id INTEGER REFERENCES purchase_orders(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    reason TEXT NOT NULL,
+    review_date TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    on_behalf_of TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_po_bets_prod_active ON purchase_order_bets(product_id, active, review_date);
+
+-- 37. Cortes guardados inmutables de Análisis de inventario (Complemento 15 dic Sec. 5, 10)
+CREATE TABLE IF NOT EXISTS inventory_analysis_cuts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cut_date TEXT NOT NULL,
+    cut_type TEXT NOT NULL CHECK (cut_type IN ('quincenal', 'mensual', 'manual')),
+    is_rotation_cut INTEGER NOT NULL DEFAULT 0,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    header_json TEXT NOT NULL DEFAULT '{}',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    summary_text TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_by TEXT NOT NULL,
+    on_behalf_of TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_inv_cuts_date ON inventory_analysis_cuts(cut_date DESC, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_inv_cuts_no_update
+BEFORE UPDATE ON inventory_analysis_cuts
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_analysis_cuts es inalterable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_inv_cuts_no_delete
+BEFORE DELETE ON inventory_analysis_cuts
+BEGIN
+    SELECT RAISE(ABORT, 'inventory_analysis_cuts es inalterable');
+END;
+
+-- 38. Filas de sugerencia y seguimiento por corte (pendiente / aceptada / rechazada / ejecutada local)
+CREATE TABLE IF NOT EXISTS inventory_analysis_cut_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cut_id INTEGER NOT NULL REFERENCES inventory_analysis_cuts(id),
+    block_key TEXT NOT NULL,
+    product_id INTEGER REFERENCES products(id),
+    store_id INTEGER REFERENCES stores(id),
+    target_store_id INTEGER REFERENCES stores(id),
+    paired_product_id INTEGER REFERENCES products(id),
+    movement TEXT NOT NULL DEFAULT '',
+    days_no_sale INTEGER,
+    suggested_discount_pct REAL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pendiente' CHECK (status IN ('pendiente', 'aceptada', 'rechazada', 'ejecutada')),
+    status_reason TEXT NOT NULL DEFAULT '',
+    decided_by TEXT,
+    decided_at TEXT,
+    executed_at TEXT,
+    linked_entity_type TEXT,
+    linked_entity_id INTEGER,
+    sales_30d_after REAL,
+    sales_60d_after REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_inv_cut_items_cut ON inventory_analysis_cut_items(cut_id, block_key);
+CREATE INDEX IF NOT EXISTS ix_inv_cut_items_store ON inventory_analysis_cut_items(cut_id, store_id, status);
+
+-- 39. Revisiones obligatorias de regreso a CEDIS en 2 momentos (Tienda + Almacén CEDIS local — Sec. 14)
+CREATE TABLE IF NOT EXISTS return_inspections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exchange_request_id INTEGER REFERENCES exchange_requests(id),
+    exchange_line_id INTEGER REFERENCES exchange_request_lines(id),
+    cut_id INTEGER REFERENCES inventory_analysis_cuts(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    origin_store_id INTEGER NOT NULL REFERENCES stores(id),
+    qty INTEGER NOT NULL DEFAULT 1,
+    floor_days_at_return INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL CHECK (stage IN ('tienda', 'cedis')),
+    checklist_json TEXT NOT NULL DEFAULT '{}',
+    matches_store_declaration INTEGER,
+    verdict TEXT NOT NULL DEFAULT 'pendiente'
+        CHECK (verdict IN ('pendiente', 'buen_estado', 'detalle_reparable', 'no_apta')),
+    destination_location_type TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    inspected_by TEXT NOT NULL,
+    inspected_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ret_insp_prod_stage ON return_inspections(product_id, stage, verdict);
+CREATE INDEX IF NOT EXISTS ix_ret_insp_req ON return_inspections(exchange_request_id, exchange_line_id);
+
+-- 40. Fotos de revisión en tienda (mínimo 2 fotos obligatorias antes de salir — Sec. 14)
+CREATE TABLE IF NOT EXISTS return_inspection_photos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inspection_id INTEGER NOT NULL REFERENCES return_inspections(id),
+    filename TEXT NOT NULL,
+    file_key TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    uploaded_by TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ret_insp_photos_insp ON return_inspection_photos(inspection_id);
+
+-- 41. Marca por unidad/lote "estuvo en exhibición" tras regreso en buen estado a CEDIS (Sec. 14)
+CREATE TABLE IF NOT EXISTS unit_exhibition_flags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    location_id INTEGER REFERENCES locations(id),
+    origin_store_id INTEGER REFERENCES stores(id),
+    source_inspection_id INTEGER REFERENCES return_inspections(id),
+    qty INTEGER NOT NULL DEFAULT 1,
+    floor_days INTEGER NOT NULL DEFAULT 0,
+    flag_label TEXT NOT NULL DEFAULT 'estuvo en exhibición',
+    returned_date TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_unit_exh_flags_prod ON unit_exhibition_flags(product_id, active);
+
+-- 42. Reglas anti ida-y-vuelta: cooldown 90 días misma tienda / 60 días Almacén sin exhibir (Sec. 14)
+CREATE TABLE IF NOT EXISTS movement_cooldowns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    store_id INTEGER REFERENCES stores(id),
+    cooldown_kind TEXT NOT NULL CHECK (cooldown_kind IN ('resuggest_store_90d', 'almacen_sin_exhibir_60d')),
+    started_date TEXT NOT NULL,
+    until_date TEXT NOT NULL,
+    source_entity_type TEXT NOT NULL DEFAULT '',
+    source_entity_id INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_cooldowns_lookup ON movement_cooldowns(product_id, cooldown_kind, until_date);
+
+-- 43. Reporte de migración de descuentos a múltiplos de 5 (Complemento 15 dic Sec. 6)
+CREATE TABLE IF NOT EXISTS discount_migration_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    sku TEXT NOT NULL,
+    product_name TEXT NOT NULL DEFAULT '',
+    old_discount_pct REAL NOT NULL,
+    new_discount_pct REAL NOT NULL,
+    migrated_by TEXT NOT NULL,
+    migrated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_disc_mig_prod ON discount_migration_log(product_id, migrated_at DESC);
+
 -- Índices compuestos para filtros, joins y lecturas rápidas sobre catálogo real (4,258+ SKUs)
 CREATE INDEX IF NOT EXISTS ix_products_archived_id ON products(archived, id);
 CREATE INDEX IF NOT EXISTS ix_products_archived_cat ON products(archived, category);
@@ -940,7 +1111,7 @@ CREATE INDEX IF NOT EXISTS ix_users_lower_username ON users(LOWER(username));
 
 DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
     "direccion": {
-        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": [
                 "comments",
@@ -959,7 +1130,17 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "discount_batch_apply",
                 "discount_batch_cancel",
                 "discount_batch_schedule",
+                "discount_margin_cut",
+                "discount_off_ladder",
                 "import_excel",
+                "inventory_analysis_approve",
+                "inventory_analysis_convert",
+                "inventory_analysis_inspect_cedis",
+                "inventory_analysis_inspect_store",
+                "inventory_analysis_po_action",
+                "inventory_analysis_po_bet",
+                "inventory_analysis_rotation_cut",
+                "inventory_analysis_store_accept",
                 "po_cancel",
                 "po_request_date",
                 "product_create",
@@ -974,7 +1155,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         },
     },
     "compras": {
-        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": [
                 "cbm",
@@ -998,6 +1179,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
             ],
             "actions": [
                 "import_excel",
+                "inventory_analysis_po_action",
                 "po_cancel",
                 "po_request_date",
                 "product_create",
@@ -1009,7 +1191,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         },
     },
     "gerente_comercial": {
-        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": [
                 "allowed_cities_json",
@@ -1033,8 +1215,12 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "discount_batch_apply",
                 "discount_batch_cancel",
                 "discount_batch_schedule",
+                "discount_off_ladder",
                 "exchange_approve",
                 "exchange_submit",
+                "inventory_analysis_convert",
+                "inventory_analysis_inspect_store",
+                "inventory_analysis_store_accept",
                 "product_create",
                 "rezagado_clock_control",
                 "stockout_notice",
@@ -1047,11 +1233,13 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         },
     },
     "gerente_tienda": {
-        "spaces": ["inicio", "panel_maestro", "promociones", "tiendas"],
+        "spaces": ["analisis_inventario", "inicio", "panel_maestro", "promociones", "tiendas"],
         "capabilities": {
             "fields": ["comments"],
             "actions": [
                 "exchange_submit",
+                "inventory_analysis_inspect_store",
+                "inventory_analysis_store_accept",
                 "stockout_notice",
                 "store_capacity_edit",
                 "store_move_floor",
@@ -1062,17 +1250,17 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         },
     },
     "almacen": {
-        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": ["comments"],
-            "actions": ["store_move_floor"],
+            "actions": ["inventory_analysis_inspect_cedis", "store_move_floor"],
             "can_access_panel": True,
             "hide_financials": False,
             "own_store_only": False,
         },
     },
     "administrador": {
-        "spaces": ["analisis", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
+        "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": [],
             "actions": ["admin_manage_delegates", "import_excel"],
@@ -1180,6 +1368,238 @@ def ensure_santiago_full_permissions(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+def _migrate_inventory_analysis_permissions(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente el 8.º espacio `analisis_inventario` y sus acciones (Sec. 1-14) en BDs existentes."""
+    role_actions = {
+        "direccion": (
+            "discount_margin_cut",
+            "discount_off_ladder",
+            "inventory_analysis_approve",
+            "inventory_analysis_convert",
+            "inventory_analysis_inspect_cedis",
+            "inventory_analysis_inspect_store",
+            "inventory_analysis_po_action",
+            "inventory_analysis_po_bet",
+            "inventory_analysis_rotation_cut",
+            "inventory_analysis_store_accept",
+        ),
+        "gerente_comercial": (
+            "discount_off_ladder",
+            "inventory_analysis_convert",
+            "inventory_analysis_inspect_store",
+            "inventory_analysis_store_accept",
+        ),
+        "compras": ("inventory_analysis_po_action",),
+        "gerente_tienda": (
+            "inventory_analysis_inspect_store",
+            "inventory_analysis_store_accept",
+        ),
+        "almacen": ("inventory_analysis_inspect_cedis",),
+        "administrador": (),
+    }
+    now = now_iso()
+    for role_name, req_actions in role_actions.items():
+        row = conn.execute(
+            "SELECT spaces_json, capabilities_json FROM role_permissions WHERE role = ?",
+            (role_name,),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            spaces = list(json.loads(row["spaces_json"] or "[]"))
+        except Exception:
+            spaces = []
+        try:
+            caps = json.loads(row["capabilities_json"] or "{}")
+        except Exception:
+            caps = {}
+        if not isinstance(caps, dict):
+            caps = {}
+        actions = list(caps.get("actions") or [])
+        changed = False
+        if "analisis_inventario" not in spaces:
+            spaces.append("analisis_inventario")
+            changed = True
+        for act in req_actions:
+            if act not in actions:
+                actions.append(act)
+                changed = True
+        if changed:
+            caps["actions"] = sorted(set(actions))
+            conn.execute(
+                "UPDATE role_permissions SET spaces_json = ?, capabilities_json = ?, updated_at = ? WHERE role = ?",
+                (
+                    json.dumps(sorted(set(spaces)), ensure_ascii=False),
+                    json.dumps(caps, ensure_ascii=False),
+                    now,
+                    role_name,
+                ),
+            )
+
+
+def _migrate_locations_and_exchanges_for_sec14(conn: sqlite3.Connection) -> None:
+    """Migra de forma segura e idempotente `locations` (`cedis_revision`) y `exchange_requests`/`exchange_request_lines` (`en_revision` y campos Sec. 14)."""
+    loc_ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='locations'"
+    ).fetchone()
+    loc_ddl = str(loc_ddl_row[0] or "") if loc_ddl_row else ""
+    if loc_ddl and "cedis_revision" not in loc_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("DROP TABLE IF EXISTS locations__sec14_new;")
+            conn.execute(
+                """
+                CREATE TABLE locations__sec14_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    location_type TEXT NOT NULL CHECK (
+                        location_type IN (
+                            'cedis', 'cedis_revision', 'store_floor', 'store_warehouse',
+                            'rezagados', 'reparaciones', 'outlet',
+                            'incompletos', 'garantias', 'mermas', 'consignas'
+                        )
+                    ),
+                    store_id INTEGER REFERENCES stores(id),
+                    is_sellable INTEGER NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO locations__sec14_new (id, code, name, location_type, store_id, is_sellable, active)
+                SELECT id, code, name, location_type, store_id, is_sellable, active FROM locations;
+                """
+            )
+            conn.execute("DROP TABLE locations;")
+            conn.execute("ALTER TABLE locations__sec14_new RENAME TO locations;")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO locations (code, name, location_type, store_id, is_sellable, active)
+        VALUES ('CEDIS_REVISION', 'CEDIS Revisión (regresos)', 'cedis_revision', NULL, 0, 1)
+        """
+    )
+
+    er_ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='exchange_requests'"
+    ).fetchone()
+    er_ddl = str(er_ddl_row[0] or "") if er_ddl_row else ""
+    if er_ddl and "en_revision" not in er_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            er_cols = {r[1] for r in conn.execute("PRAGMA table_info(exchange_requests);").fetchall()}
+            cut_col = "cut_id" if "cut_id" in er_cols else "NULL"
+            conn.execute("DROP TABLE IF EXISTS exchange_requests__sec14_new;")
+            conn.execute(
+                """
+                CREATE TABLE exchange_requests__sec14_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    store_id INTEGER NOT NULL REFERENCES stores(id),
+                    cut_date TEXT NOT NULL,
+                    cut_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'enviada'
+                        CHECK (status IN ('enviada', 'aprobada', 'programada', 'en_revision', 'realizada', 'rechazada')),
+                    created_by TEXT NOT NULL,
+                    approved_by TEXT,
+                    on_behalf_of TEXT,
+                    reason TEXT NOT NULL DEFAULT '',
+                    odoo_transfer_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT INTO exchange_requests__sec14_new (
+                    id, store_id, cut_date, cut_id, status, created_by, approved_by,
+                    on_behalf_of, reason, odoo_transfer_ref, created_at, updated_at
+                )
+                SELECT id, store_id, cut_date, {cut_col}, status, created_by, approved_by,
+                       on_behalf_of, reason, odoo_transfer_ref, created_at, updated_at
+                FROM exchange_requests;
+                """
+            )
+            conn.execute("DROP TABLE exchange_requests;")
+            conn.execute("ALTER TABLE exchange_requests__sec14_new RENAME TO exchange_requests;")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        er_cols = {r[1] for r in conn.execute("PRAGMA table_info(exchange_requests);").fetchall()}
+        if er_cols and "cut_id" not in er_cols:
+            conn.execute("ALTER TABLE exchange_requests ADD COLUMN cut_id INTEGER;")
+
+    erl_ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='exchange_request_lines'"
+    ).fetchone()
+    erl_ddl = str(erl_ddl_row[0] or "") if erl_ddl_row else ""
+    if erl_ddl and "en_revision" not in erl_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            erl_cols = {r[1] for r in conn.execute("PRAGMA table_info(exchange_request_lines);").fetchall()}
+            mk_col = "movement_kind" if "movement_kind" in erl_cols else "''"
+            sg_col = "set_group_key" if "set_group_key" in erl_cols else "NULL"
+            ia_col = "is_approximate_set" if "is_approximate_set" in erl_cols else "0"
+            conn.execute("DROP TABLE IF EXISTS exchange_request_lines__sec14_new;")
+            conn.execute(
+                """
+                CREATE TABLE exchange_request_lines__sec14_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id INTEGER NOT NULL REFERENCES exchange_requests(id),
+                    direction TEXT NOT NULL CHECK (direction IN ('sale', 'entra')),
+                    product_id INTEGER NOT NULL REFERENCES products(id),
+                    qty INTEGER NOT NULL DEFAULT 1,
+                    from_location_id INTEGER REFERENCES locations(id),
+                    to_location_id INTEGER REFERENCES locations(id),
+                    paired_product_id INTEGER REFERENCES products(id),
+                    movement_kind TEXT NOT NULL DEFAULT '',
+                    set_group_key TEXT,
+                    is_approximate_set INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    line_status TEXT NOT NULL DEFAULT 'pendiente'
+                        CHECK (line_status IN ('pendiente', 'aprobada', 'en_revision', 'realizada', 'rechazada'))
+                );
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT INTO exchange_request_lines__sec14_new (
+                    id, request_id, direction, product_id, qty, from_location_id, to_location_id,
+                    paired_product_id, movement_kind, set_group_key, is_approximate_set, reason, line_status
+                )
+                SELECT id, request_id, direction, product_id, qty, from_location_id, to_location_id,
+                       paired_product_id, {mk_col}, {sg_col}, {ia_col}, reason, line_status
+                FROM exchange_request_lines;
+                """
+            )
+            conn.execute("DROP TABLE exchange_request_lines;")
+            conn.execute("ALTER TABLE exchange_request_lines__sec14_new RENAME TO exchange_request_lines;")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_exchange_lines_req ON exchange_request_lines(request_id);")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        erl_cols = {r[1] for r in conn.execute("PRAGMA table_info(exchange_request_lines);").fetchall()}
+        if erl_cols and "movement_kind" not in erl_cols:
+            conn.execute("ALTER TABLE exchange_request_lines ADD COLUMN movement_kind TEXT NOT NULL DEFAULT '';")
+        if erl_cols and "set_group_key" not in erl_cols:
+            conn.execute("ALTER TABLE exchange_request_lines ADD COLUMN set_group_key TEXT;")
+        if erl_cols and "is_approximate_set" not in erl_cols:
+            conn.execute("ALTER TABLE exchange_request_lines ADD COLUMN is_approximate_set INTEGER NOT NULL DEFAULT 0;")
+
+
 def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
     """Precarga de forma idempotente `role_permissions` con los permisos base de los 7 roles."""
     now = now_iso()
@@ -1197,6 +1617,7 @@ def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
             ),
         )
     _migrate_direccion_discount_permissions(conn)
+    _migrate_inventory_analysis_permissions(conn)
 
 
 def _enforce_temp_password_change_flag(conn: sqlite3.Connection) -> int:
@@ -1643,6 +2064,30 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_floor_display_events_key ON floor_display_events(event_key) WHERE event_key IS NOT NULL;"
         )
+        # Complemento 15 dic / Complemento 2: apertura/referencia en `stores`, bandera local en `products`, CEDIS revisión y campos Sec. 14
+        st_cols = {row[1] for row in conn.execute("PRAGMA table_info(stores);").fetchall()}
+        if st_cols and "opened_date" not in st_cols:
+            conn.execute("ALTER TABLE stores ADD COLUMN opened_date TEXT;")
+        if st_cols and "reference_store_id" not in st_cols:
+            conn.execute("ALTER TABLE stores ADD COLUMN reference_store_id INTEGER REFERENCES stores(id);")
+        if st_cols:
+            pc_row = conn.execute("SELECT id FROM stores WHERE code = 'PC' LIMIT 1").fetchone()
+            pc_id = int(pc_row["id"]) if pc_row else None
+            conn.execute(
+                "UPDATE stores SET opened_date = COALESCE(opened_date, '2020-01-01') WHERE code IN ('PC', 'COL', 'PLA')"
+            )
+            conn.execute(
+                "UPDATE stores SET opened_date = COALESCE(opened_date, '2026-11-06') WHERE code = 'CC'"
+            )
+            if pc_id is not None:
+                conn.execute(
+                    "UPDATE stores SET reference_store_id = COALESCE(reference_store_id, ?) WHERE code = 'CC'",
+                    (pc_id,),
+                )
+        pr_cols = {row[1] for row in conn.execute("PRAGMA table_info(products);").fetchall()}
+        if pr_cols and "exhibited_and_sold_in_store" not in pr_cols:
+            conn.execute("ALTER TABLE products ADD COLUMN exhibited_and_sold_in_store INTEGER;")
+        _migrate_locations_and_exchanges_for_sec14(conn)
         ensure_default_role_permissions(conn)
         ensure_santiago_full_permissions(conn)
         ensure_paso2_defaults(conn)

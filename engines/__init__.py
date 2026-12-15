@@ -10,6 +10,7 @@ import json
 import sqlite3
 import threading
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import get_param, load_parameters_map, now_iso, today_iso
@@ -60,6 +61,33 @@ AUXILIARY_PARAMETERS: List[Tuple[str, str, str, str, str, str, str, str]] = [
     ("unexhibited_amber_days", "global", "*", "30", "int", "Días sin exhibirse — umbral ámbar", "Días en almacén con existencia y sin piso para marcar ámbar y proponer intercambio.", "días"),
     ("unexhibited_red_days", "global", "*", "60", "int", "Días sin exhibirse — umbral rojo", "Días en almacén con existencia y sin piso para marcar rojo y mostrar botón Exhibir.", "días"),
     ("floor_counter_boot_date", "global", "*", "2026-12-12", "str", "Fecha de arranque del contador sin exhibir", "Fecha inicial del contador de días en almacén sin exhibirse para productos sin historia previa.", "fecha"),
+    # Complemento 15 dic / Complemento 2: Análisis de inventario, bodega confiable y Sección 14 (todos editables)
+    ("store_warehouse_reliable_by_store", "global", "*", '{"PC": false, "COL": false, "PLA": false, "CC": false}', "json", "Bodega de tienda confiable (por tienda)", "Si está en No (false), piso y bodega de esa tienda se suman como exhibidos y no suman en Salas/Comedores/Recámaras. Dirección lo activa por tienda.", "bool/tienda"),
+    ("inv_analysis_slow_vigilar_days", "global", "*", "100", "int", "Análisis inventario — lento en tienda (Vigilar)", "Días en tienda sin venta a partir de los cuales un producto es lento (100 a 149: Vigilar).", "días"),
+    ("inv_analysis_slow_remate_days", "global", "*", "150", "int", "Análisis inventario — lento en tienda (Remate o Sale)", "Días en tienda sin venta a partir de los cuales se sugiere Remate en tienda o Sale.", "días"),
+    ("inv_analysis_slow_200_days", "global", "*", "200", "int", "Análisis inventario — escalón 50% por días sin venta", "Días sin venta en tienda o en red a partir de los cuales aplica 50% de descuento sugerido.", "días"),
+    ("inv_analysis_new_store_days", "global", "*", "100", "int", "Análisis inventario — tienda nueva (sin lentos)", "Una tienda con menos de estos días de abierta no genera productos lentos (sí recibe entradas).", "días"),
+    ("inv_analysis_new_store_ref_months", "global", "*", "12", "int", "Análisis inventario — meses tienda sin historia completa", "Tiendas con menos de estos meses usan el mayor entre su dato y el porcentaje de su tienda de referencia.", "meses"),
+    ("inv_analysis_new_store_ref_pct", "global", "*", "70.0", "float", "Análisis inventario — % tienda de referencia", "Porcentaje del dato de la tienda de referencia aplicado a tiendas nuevas (<12 meses).", "%"),
+    ("inv_analysis_move_min_sales_12m", "global", "*", "3", "int", "Análisis inventario — mínimo ventas otra tienda para mover", "Piezas vendidas en 12 meses en otra tienda permitida (sin exhibición ahí) para sugerir mover en lugar de rematar.", "piezas"),
+    ("inv_analysis_return_cedis_min_sales_12m", "global", "*", "6", "int", "Análisis inventario — mínimo ventas red para regresar a CEDIS", "Piezas vendidas en red en 12 meses para categorías entregadas desde CEDIS que activan Regresa a CEDIS (Sec. 14).", "piezas"),
+    ("inv_analysis_return_same_store_cooldown_days", "global", "*", "90", "int", "Análisis inventario — bloqueo regreso a misma tienda", "Días durante los cuales una pieza regresada de una tienda no se vuelve a sugerir para esa misma tienda (Sec. 14).", "días"),
+    ("inv_analysis_return_unexhibited_cooldown_days", "global", "*", "60", "int", "Análisis inventario — exclusión Almacén sin exhibir tras regreso", "Días durante los cuales una pieza regresada a CEDIS no aparece en Almacén sin exhibir (Sec. 14).", "días"),
+    ("inv_analysis_recent_arrival_days", "global", "*", "60", "int", "Análisis inventario — ventana recién llegado", "Días de edad máxima sin venta para clasificar como recién llegado (0% descuento; primero se exhibe).", "días"),
+    ("inv_analysis_rotates_no_display_cov_months", "global", "*", "4.0", "float", "Análisis inventario — cobertura máxima Rota sin exhibir", "Cobertura en meses igual o menor con venta en 12m para clasificar en 'Rota sin exhibir' (no urge).", "meses"),
+    ("inv_analysis_winners_top_n", "global", "*", "60", "int", "Análisis inventario — número de modelos ganadores", "Cantidad de modelos de mueble con más piezas vendidas en 12 meses en Ganadores por tienda.", "modelos"),
+    ("inv_analysis_winner_missing_min_sales", "global", "*", "6", "int", "Análisis inventario — umbral 'vende y no está exhibido'", "Piezas vendidas en 12m en una tienda con 0 piezas exhibidas para marcar 'vende y no está exhibido'.", "piezas"),
+    ("inv_analysis_winner_slow_min_model_sales", "global", "*", "20", "int", "Análisis inventario — venta mínima del modelo para 'rota poco'", "Piezas vendidas en 12m por el modelo en red para evaluar 'rota poco' en tiendas con exhibición.", "piezas"),
+    ("inv_analysis_winner_slow_max_share_pct", "global", "*", "10.0", "float", "Análisis inventario — participación máxima 'rota poco'", "Porcentaje menor al cual una tienda con piezas exhibidas se marca como 'rota poco'.", "%"),
+    ("inv_analysis_incoherent_po_cov_months", "global", "*", "12.0", "float", "Análisis inventario — cobertura orden sin coherencia", "Cobertura en meses superior a este umbral con piezas por llegar marca Orden sin coherencia.", "meses"),
+    ("inv_analysis_no_discount_min_sales_12m", "global", "*", "6", "int", "Análisis inventario — venta mínima 'No descontar'", "Piezas vendidas en 12 meses mínimas junto con cobertura baja para entrar a 'No descontar'.", "piezas"),
+    ("inv_analysis_no_discount_max_cov_months", "global", "*", "2.0", "float", "Análisis inventario — cobertura máxima 'No descontar'", "Cobertura en meses estrictamente menor para entrar a la lista 'No descontar'.", "meses"),
+    ("inv_analysis_cov_disc_30_months", "global", "*", "4.0", "float", "Análisis inventario — cobertura para 30%", "Cobertura mayor a estos meses con venta en 12m sugiere 30% de descuento.", "meses"),
+    ("inv_analysis_cov_disc_35_months", "global", "*", "8.0", "float", "Análisis inventario — cobertura para 35%", "Cobertura mayor a estos meses con venta en 12m sugiere 35% de descuento.", "meses"),
+    ("inv_analysis_cov_disc_40_months", "global", "*", "12.0", "float", "Análisis inventario — cobertura para 40%", "Cobertura mayor a estos meses con venta en 12m sugiere 40% de descuento.", "meses"),
+    ("inv_analysis_min_price_cost_ratio", "global", "*", "1.2", "float", "Análisis inventario — relación mínima precio/costo", "Si precio de lista falta o es menor a esta relación sobre el costo, se marca 'Revisar precio'.", "x"),
+    ("inv_analysis_max_discount_pct", "global", "*", "60.0", "float", "Análisis inventario — tope de descuento", "Tope máximo de descuento sugerido y permitido en múltiplos de 5.", "%"),
+    ("inv_analysis_discount_multiple", "global", "*", "5", "int", "Análisis inventario — múltiplo de descuento", "Todo descuento sugerido, programado o mostrado va en múltiplos de este valor (5%).", "%"),
 ]
 
 
@@ -280,6 +308,58 @@ def json_list(val: Any) -> List[Any]:
         except Exception:
             return []
     return []
+
+
+def round_discount_to_multiple_of_5(
+    val: float,
+    *,
+    step: int = 5,
+    max_cap: Optional[float] = 60.0,
+) -> float:
+    """Redondea un descuento al múltiplo de 5 más cercano dentro de {0, 10..60}; en punto medio exacto (.5) sube (Sec. 6)."""
+    if val is None:
+        return 0.0
+    d_val = Decimal(str(float(val)))
+    if d_val <= Decimal("0"):
+        return 0.0
+    if d_val < Decimal("5"):
+        return 0.0
+    if d_val < Decimal("10"):
+        return 10.0
+    d_step = Decimal(str(max(1, int(step))))
+    rounded = int((d_val / d_step).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) * int(d_step)
+    out = float(rounded)
+    if max_cap is not None:
+        out = min(out, float(max_cap))
+    return out
+
+
+def is_multiple_of_5(val: float, *, step: int = 5) -> bool:
+    """Devuelve True si `val` es múltiplo exacto de `step` (por defecto 5)."""
+    try:
+        d_val = Decimal(str(float(val)))
+        d_step = Decimal(str(max(1, int(step))))
+        return (d_val % d_step) == Decimal("0")
+    except Exception:
+        return False
+
+
+def is_store_warehouse_reliable(
+    params: ParamResolver,
+    store_code: Optional[str] = None,
+) -> bool:
+    """Lee el parámetro `store_warehouse_reliable_by_store` (Sec. 2). Valor inicial: False ('No')."""
+    raw = params("store_warehouse_reliable_by_store")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, dict):
+        if store_code is None:
+            return bool(raw) and all(bool(v) for v in raw.values())
+        code_u = str(store_code).strip().upper()
+        for k, v in raw.items():
+            if str(k).strip().upper() == code_u:
+                return bool(v)
+    return False
 
 
 def json_dict(val: Any) -> Dict[str, Any]:

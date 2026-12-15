@@ -1996,11 +1996,11 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             server.shutdown()
             thread.join(timeout=3)
 
-        # Verificar sintaxis JS con node --check en los 11 archivos (10 base + tour.js)
+        # Verificar sintaxis JS con node --check en los 12 archivos (10 base + tour.js + analisis_inventario.js)
         node_path = shutil.which("node")
         self.assertIsNotNone(node_path, "node debe estar disponible para validar sintaxis JS")
         js_files = sorted((PANEL_ROOT / "static" / "js").rglob("*.js"))
-        self.assertEqual(len(js_files), 11)
+        self.assertEqual(len(js_files), 12)
         for js_file in js_files:
             proc = subprocess.run([node_path, "--check", str(js_file)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"Error JS en {js_file.name}: {proc.stderr}")
@@ -2466,6 +2466,11 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
                 """,
                 sales_seed,
             )
+            # Paso 2 Complemento 11 dic asume bodega PC confiable para distinguir bodega de piso en CASO1-45D
+            from db import set_param_value
+            from engines import ensure_engine_parameters
+            ensure_engine_parameters(conn)
+            set_param_value(conn, "store_warehouse_reliable_by_store", {"PC": True, "COL": False, "PLA": False, "CC": False}, updated_by="test")
             conn.commit()
             recompute_all(conn, write_cache=True, include_heavy_detail=False)
         finally:

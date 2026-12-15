@@ -318,6 +318,57 @@ ACTION_PERMISSIONS: Dict[str, Dict[str, Any]] = {
         "roles": {"gerente_comercial"},
         "delegable_from": "gerente_comercial",
     },
+    "discount_off_ladder": {
+        "protected": True,
+        "roles": {"gerente_comercial", "direccion"},
+        "delegable_from": "gerente_comercial",
+    },
+    "discount_margin_cut": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    # Análisis de inventario (Complemento 15 dic / Complemento 2 — 8.º espacio local, sin Odoo)
+    "inventory_analysis_approve": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "inventory_analysis_convert": {
+        "protected": False,
+        "roles": {"gerente_comercial", "direccion"},
+        "delegable_from": "gerente_comercial",
+    },
+    "inventory_analysis_po_action": {
+        "protected": False,
+        "roles": {"compras", "direccion"},
+        "delegable_from": "direccion",
+    },
+    "inventory_analysis_po_bet": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "inventory_analysis_rotation_cut": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "inventory_analysis_store_accept": {
+        "protected": False,
+        "roles": {"gerente_tienda", "gerente_comercial", "direccion"},
+        "delegable_from": None,
+    },
+    "inventory_analysis_inspect_store": {
+        "protected": False,
+        "roles": {"gerente_tienda", "gerente_comercial", "direccion"},
+        "delegable_from": None,
+    },
+    "inventory_analysis_inspect_cedis": {
+        "protected": False,
+        "roles": {"almacen", "direccion"},
+        "delegable_from": None,
+    },
     # Tiendas e intercambios (10.3)
     "exchange_submit": {
         "protected": False,
@@ -381,6 +432,7 @@ SPACE_ACCESS: Dict[str, Set[str]] = {
     "promociones": {"direccion", "compras", "gerente_comercial", "gerente_tienda", "almacen", "administrador"},
     "tiendas": {"direccion", "compras", "gerente_comercial", "gerente_tienda", "almacen", "administrador"},
     "analisis": {"direccion", "compras", "gerente_comercial", "almacen", "administrador"},
+    "analisis_inventario": {"direccion", "compras", "gerente_comercial", "gerente_tienda", "almacen", "administrador"},
     "configuracion": {"direccion", "compras", "gerente_comercial", "almacen", "administrador"},
 }
 
@@ -1235,6 +1287,33 @@ def authorize_action(
     }
 
 
+def has_action_permission(
+    conn: sqlite3.Connection,
+    user: Dict[str, Any],
+    action_name: str,
+    *,
+    as_of_date: Optional[str] = None,
+) -> bool:
+    """Comprueba si un usuario tiene permiso efectivo (o delegación vigente) para una acción."""
+    spec = ACTION_PERMISSIONS.get(action_name)
+    if not spec:
+        return False
+    if action_name == "admin_manage_users":
+        return can_manage_accounts(user)
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    if action_name in eff["actions"]:
+        return True
+    ok, _ = _resolve_field_or_action_delegation(
+        conn,
+        user,
+        "actions",
+        action_name,
+        spec.get("delegable_from"),
+        as_of_date=as_of_date,
+    )
+    return bool(ok)
+
+
 # ---------------------------------------------------------------------------
 # Bitácora 100% inalterable
 # ---------------------------------------------------------------------------
@@ -1620,14 +1699,22 @@ def _store_matches(key_or_item: Any, store_id: int, store_code: Optional[str], s
     return _store_matches_fast(key_or_item, int(store_id), sc_low, sn_low, frozenset(tokens))
 
 
-def sanitize_payload_for_user(payload: Any, user: Optional[Dict[str, Any]]) -> Any:
+def sanitize_payload_for_user(
+    payload: Any,
+    user: Optional[Dict[str, Any]],
+    *,
+    allow_keys: Optional[Iterable[str]] = None,
+) -> Any:
     """Elimina en servidor costos, márgenes, presupuesto y otras tiendas para `gerente_tienda`.
 
-    Implementación en una sola pasada (sin `copy.deepcopy` previo), manteniendo
-    estrictamente todas las reglas de aislamiento de Decisión D3.
+    Cuando el 8.º espacio (`analisis_inventario`) pasa `allow_keys`, dichas claves exclusivas
+    conservan la comparativa de venta entre tiendas (solo unidades y explicación de movimiento)
+    manteniendo 100% bloqueadas las claves financieras (costos, márgenes, presupuesto).
     """
     if not user or user.get("role") != "gerente_tienda":
         return payload
+
+    allow_keys_set: FrozenSet[str] = frozenset(str(k).lower() for k in (allow_keys or ()))
 
     raw_sid = user.get("store_id")
     store_id: Optional[int] = int(raw_sid) if raw_sid is not None else None
@@ -1674,9 +1761,15 @@ def sanitize_payload_for_user(payload: Any, user: Optional[Dict[str, Any]]) -> A
                 k_low = ks.lower()
                 tv = type(v)
                 if tv is str:
-                    out[k] = sanitize_text(v, store_name) if k_low in text_keys else v
+                    if k_low in allow_keys_set:
+                        out[k] = _PAREN_FIN_CLAUSE_RE.sub("", _FIN_MARGIN_OUTSIDE_RE.sub("", v)).strip()
+                    else:
+                        out[k] = sanitize_text(v, store_name) if k_low in text_keys else v
                 elif tv is dict or tv is list:
-                    out[k] = _clean(v, k_low)
+                    if k_low in allow_keys_set:
+                        out[k] = _clean(v, None)
+                    else:
+                        out[k] = _clean(v, k_low)
                 else:
                     out[k] = v
             return out

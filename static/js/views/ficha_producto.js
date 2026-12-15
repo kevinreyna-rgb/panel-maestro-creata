@@ -242,6 +242,7 @@
       const history = Array.isArray(data.history) ? data.history : [];
       const comments = Array.isArray(data.comments) ? data.comments : [];
       const floorEvents = Array.isArray(data.floor_display_events) ? data.floor_display_events : [];
+      const exhReturnFlags = Array.isArray(data.exhibition_return_flags) ? data.exhibition_return_flags : [];
       const rawHistPrices = data.historical_list_prices;
       const histPricesMeta = rawHistPrices && !Array.isArray(rawHistPrices) && typeof rawHistPrices === 'object' ? rawHistPrices : null;
       const histPrices = Array.isArray(rawHistPrices)
@@ -257,6 +258,7 @@
             <div class="row-gap">
               <strong>${window.UI.esc(p.name || 'Producto')}</strong>
               ${p.is_top ? '<span class="pill pill-top">Top</span>' : ''}
+              ${exhReturnFlags.length ? `<span class="pill pill-amber">Estuvo en exhibición (${window.UI.num(exhReturnFlags[0].floor_days || 0, 0)} días en piso)</span>` : ''}
               ${window.UI.semBadge(sem.color, sem.label, sem.icon)}
             </div>
             <div class="prod-sku">${window.UI.esc(p.sku || '')} · ${window.UI.esc(p.supplier_name || '')}</div>
@@ -313,6 +315,13 @@
               <div class="kv-item"><div class="kv-label">Etiqueta de desempeño</div><div class="kv-value">${window.UI.esc(p.performance_label || 'Sin clasificar')}</div></div>
               <div class="kv-item"><div class="kv-label">Etiqueta de rotación</div><div class="kv-value">${window.UI.esc(p.rotation_label || '—')}</div></div>
               <div class="kv-item"><div class="kv-label">Sensibilidad al precio</div><div class="kv-value">${window.UI.esc(p.price_sensitivity || 'Sin datos')}${p.price_sensitivity_is_estimate ? ' <span class="pill">estimación</span>' : ''}</div></div>
+              ${
+                exhReturnFlags.length
+                  ? `<div class="kv-item"><div class="kv-label">Historial de exhibición en CEDIS</div><div class="kv-value">${exhReturnFlags
+                      .map((fl) => `Estuvo en exhibición (${window.UI.num(fl.floor_days || 0, 0)} días en piso${fl.origin_store_name ? `, ${window.UI.esc(fl.origin_store_name)}` : ''}) · ${window.UI.num(fl.qty || 1, 0)} pza`)
+                      .join('<br>')}</div></div>`
+                  : ''
+              }
               <div class="kv-item"><div class="kv-label">Descuento vigente</div><div class="kv-value num">${window.UI.pct(p.current_discount_pct)}</div></div>
               ${
                 p.days_without_display !== null && p.days_without_display !== undefined

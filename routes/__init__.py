@@ -157,10 +157,16 @@ def auth_required(
     return decorator
 
 
-def json_ok(payload: Any, user: Optional[Dict[str, Any]] = None, status: int = 200):
+def json_ok(
+    payload: Any,
+    user: Optional[Dict[str, Any]] = None,
+    status: int = 200,
+    *,
+    allow_keys: Optional[Tuple[str, ...]] = None,
+):
     """Devuelve respuesta JSON sanitizada por rol (`gerente_tienda` nunca recibe costos/márgenes/presupuesto)."""
     active_user = user if user is not None else getattr(g, "current_user", None)
-    cleaned = sanitize_payload_for_user(payload, active_user) if active_user else payload
+    cleaned = sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys) if active_user else payload
     return jsonify(cleaned), status
 
 
@@ -191,6 +197,7 @@ def cached_json_ok(
     conn: Optional[sqlite3.Connection] = None,
     extra_stamp: Any = None,
     cache_control: str = "private, max-age=0, must-revalidate",
+    allow_keys: Optional[Tuple[str, ...]] = None,
 ) -> Response:
     """Sirve respuestas GET JSON desde caché RAM con ETag/304 y gzip precomputado.
 
@@ -224,7 +231,7 @@ def cached_json_ok(
 
     if entry is None:
         payload = builder_fn()
-        cleaned = sanitize_payload_for_user(payload, active_user) if active_user else payload
+        cleaned = sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys) if active_user else payload
         raw_bytes = json.dumps(
             cleaned,
             ensure_ascii=False,
@@ -359,6 +366,7 @@ def register_blueprints(app: Flask) -> None:
     from .admin_api import admin_bp
     from .auth_api import auth_bp
     from .capture_api import capture_bp
+    from .inventory_analysis_api import inventory_analysis_bp
     from .panel_api import panel_bp
     from .workflows_api import workflows_bp
 
@@ -377,3 +385,4 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(workflows_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(capture_bp)
+    app.register_blueprint(inventory_analysis_bp)

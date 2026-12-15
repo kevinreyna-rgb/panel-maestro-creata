@@ -9,6 +9,7 @@
   const READONLY_POST_URLS = new Set([
     '/api/budget/simulate',
     '/api/config/parameters/preview',
+    '/api/inventory-analysis/preview',
   ]);
 
   const API = {
@@ -299,6 +300,30 @@
     },
     getPeaks(key) { return key ? this.getCancellable(key, '/api/peaks') : this.get('/api/peaks'); },
     classifyPeak(id, payload) { return this.post(`/api/peaks/${encodeURIComponent(id)}/classify`, payload); },
+
+    /* ---- Análisis de inventario (8.º espacio local, sin Odoo) ---- */
+    getInventoryAnalysis(params, key) {
+      return key ? this.getCancellable(key, '/api/inventory-analysis', params) : this.get('/api/inventory-analysis', params);
+    },
+    previewInventoryAnalysis(payload) { return this.post('/api/inventory-analysis/preview', payload); },
+    confirmInventoryAnalysisParams(payload) { return this.post('/api/inventory-analysis/confirm-params', payload); },
+    createInventoryAnalysisCut(payload) { return this.post('/api/inventory-analysis/cuts', payload); },
+    getInventoryAnalysisCut(cutId) { return this.get(`/api/inventory-analysis/cuts/${encodeURIComponent(cutId)}`); },
+    updateInventoryCutItemStatus(itemId, payload) { return this.post(`/api/inventory-analysis/cut-items/${encodeURIComponent(itemId)}/status`, payload); },
+    acceptStoreMovements(payload) { return this.post('/api/inventory-analysis/actions/accept-store-movements', payload); },
+    completeLocalExchange(reqId, payload) { return this.post(`/api/inventory-analysis/exchanges/${encodeURIComponent(reqId)}/complete`, payload || {}); },
+    addAnalysisDiscountBatch(payload) { return this.post('/api/inventory-analysis/actions/add-to-discount-batch', payload); },
+    recordAnalysisPoAction(payload) { return this.post('/api/inventory-analysis/actions/po-action', payload); },
+    markAnalysisPoBet(payload) { return this.post('/api/inventory-analysis/actions/po-bet', payload); },
+    inspectReturnStore(formDataOrPayload) {
+      return this.request('/api/inventory-analysis/returns/inspect-store', { method: 'POST', body: formDataOrPayload });
+    },
+    inspectReturnCedis(payload) { return this.post('/api/inventory-analysis/returns/inspect-cedis', payload); },
+    storeComunicadoUrl(storeId, format) {
+      return `/api/inventory-analysis/store-comunicado/${encodeURIComponent(storeId)}${format ? `?format=${encodeURIComponent(format)}` : ''}`;
+    },
+    migrateDiscountsTo5(payload) { return this.post('/api/inventory-analysis/migrate-discounts-5', payload); },
+    getDiscountMigrationReport() { return this.get('/api/inventory-analysis/discount-migration-report'); },
 
     /* ---- Configuración ---- */
     getParameters(key) { return key ? this.getCancellable(key, '/api/config/parameters') : this.get('/api/config/parameters'); },

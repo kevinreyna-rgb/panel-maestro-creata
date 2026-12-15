@@ -364,9 +364,14 @@
       const role = window.App.state.user && window.App.state.user.role;
       if (!role || role === 'almacen' || role === 'administrador' || role === 'gerente_tienda') return false;
       const f = col.edit_field || col.key;
+      const secKey = f === 'order_qty' ? 'manual_order_qty' : f === 'next_discount_pct' ? 'manual_discount_pct' : f;
+      if (window.App.hasFieldEdit(secKey)) return true;
       if (['order_qty', 'manual_order_qty'].includes(f)) return role === 'compras' || role === 'direccion' || window.App.canApproveRole('direccion');
       if (['min_order_qty', 'order_multiple', 'supplier_cost', 'cost', 'cbm', 'production_days', 'payment_terms', 'supplier_payment_terms'].includes(f)) return role === 'compras';
-      if (['next_discount_pct', 'manual_discount_pct', 'status', 'format', 'allowed_formats_json', 'city', 'allowed_cities_json', 'is_top_manual', 'replaces_product_id'].includes(f)) {
+      if (['next_discount_pct', 'manual_discount_pct'].includes(f)) {
+        return role === 'gerente_comercial' || role === 'direccion' || window.App.canApproveRole('gerente_comercial');
+      }
+      if (['status', 'format', 'allowed_formats_json', 'city', 'allowed_cities_json', 'is_top_manual', 'replaces_product_id'].includes(f)) {
         return role === 'gerente_comercial' || window.App.canApproveRole('gerente_comercial');
       }
       return false;
@@ -380,11 +385,11 @@
 
       window.App.setTopbarActions(
         `
-          ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-submit-proposal">Enviar a aprobación</button>' : ''}
-          ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product">Alta de producto</button>' : ''}
-          <button type="button" class="btn btn-sm" id="pm-undo-btn" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
-          ${isOwner ? '<button type="button" class="btn btn-sm" id="pm-sync-photos">Refrescar fotos</button>' : ''}
-          ${!isStore ? '<button type="button" class="btn btn-sm" id="pm-export-excel">Exportar a Excel</button>' : ''}
+          ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-submit-proposal" title="Genera una propuesta de pedido con las cantidades capturadas">Enviar a aprobación</button>' : ''}
+          ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product" title="Registra un nuevo producto en el catálogo">Alta de producto</button>' : ''}
+          <button type="button" class="btn btn-sm" id="pm-undo-btn" title="Revierte el último cambio normal de esta sesión" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
+          ${isOwner ? '<button type="button" class="btn btn-sm" id="pm-sync-photos" title="Actualiza el índice de fotos de productos y telas">Refrescar fotos</button>' : ''}
+          ${!isStore ? '<button type="button" class="btn btn-sm" id="pm-export-excel" title="Descarga la tabla filtrada actual en Excel">Exportar a Excel</button>' : ''}
         `,
         (el) => {
           const sub = el.querySelector('#pm-submit-proposal');
@@ -624,9 +629,9 @@
             </div>
             <div class="row-gap">
               <select id="pm-views-select" title="Vistas guardadas"></select>
-              <button type="button" class="btn btn-xs" id="pm-save-view">Guardar vista</button>
-              <button type="button" class="btn btn-xs" id="pm-cols-picker">Columnas (${activeCols.length}/${allCols.length})</button>
-              <button type="button" class="btn btn-xs" id="pm-row-height">${this.state.tallRows ? 'Fila compacta' : 'Imagen grande'}</button>
+              <button type="button" class="btn btn-xs" id="pm-save-view" title="Guarda los filtros, bloques y orden actuales">Guardar vista</button>
+              <button type="button" class="btn btn-xs" id="pm-cols-picker" title="Selecciona qué columnas mostrar u ocultar">Columnas (${activeCols.length}/${allCols.length})</button>
+              <button type="button" class="btn btn-xs" id="pm-row-height" title="Cambia el tamaño de las fotos en la tabla">${this.state.tallRows ? 'Fila compacta' : 'Imagen grande'}</button>
             </div>
           </div>
         </div>
@@ -634,10 +639,10 @@
         <div id="pm-bulk-bar" class="bulk-bar ${this.state.selectedIds.size ? '' : 'hidden'}">
           <div><strong id="pm-bulk-count">${this.state.selectedIds.size}</strong> seleccionados</div>
           <div class="row-gap">
-            ${window.App.hasRole(['compras', 'direccion']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-accept-suggested">Aceptar sugeridos</button>' : ''}
-            ${window.App.hasRole(['gerente_comercial']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-apply-discount">Aplicar descuento</button>' : ''}
-            ${window.App.hasRole(['gerente_comercial', 'compras']) ? '<button type="button" class="btn btn-xs" id="bulk-protected-edit">Editar campo protegido</button>' : ''}
-            <button type="button" class="btn btn-xs" id="bulk-clear">Limpiar selección</button>
+            ${window.App.hasRole(['compras', 'direccion']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-accept-suggested" title="Aplica la cantidad sugerida a las filas seleccionadas">Aceptar sugeridos</button>' : ''}
+            ${(window.App.hasFieldEdit('manual_discount_pct') || window.App.hasRole(['gerente_comercial', 'direccion'])) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-apply-discount" title="Asigna el mismo descuento a todas las filas seleccionadas">Aplicar descuento</button>' : ''}
+            ${window.App.hasRole(['gerente_comercial', 'compras']) ? '<button type="button" class="btn btn-xs" id="bulk-protected-edit" title="Modifica un campo protegido en bloque con motivo y contraseña">Editar campo protegido</button>' : ''}
+            <button type="button" class="btn btn-xs" id="bulk-clear" title="Quita la selección actual de filas">Limpiar selección</button>
           </div>
         </div>
 
@@ -889,9 +894,10 @@
       const field = col.edit_field || col.key;
       const isSelected = this.state.selectedCell && this.state.selectedCell.productId === r.id && this.state.selectedCell.field === field;
 
-      // 1. Fotos obligatorias
+      // 1. Fotos (en vistas de Compras/Descuentos oculta muestra de tela al lado y agranda la foto; la tela se ve en vista rápida al pasar el cursor)
       if (col.key === 'photos') {
-        return `<td class="${stickyCls}">${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, r.id)}</td>`;
+        const hideFinish = this.state.openBlocks.has('Resurtido') || this.state.openBlocks.has('Precio');
+        return `<td class="${stickyCls}">${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, r.id, { hideFinish })}</td>`;
       }
 
       // 2. Producto y clave (con punto de semáforo y acceso a vista rápida / ficha)
@@ -1072,7 +1078,7 @@
         </td>`;
       }
 
-      // 13. Nuevo descuento (editable por Gerente comercial)
+      // 13. Nuevo descuento (editable por Gerente comercial y Dirección con recálculo inmediato de precio final)
       if (col.key === 'next_discount_pct') {
         const edited = Boolean(r.discount_edited);
         const cls = [
@@ -1082,8 +1088,12 @@
           isSelected ? 'cell-selected' : '',
         ].join(' ');
         const lastInfo = this.getLastAuditTitle(r, 'next_discount_pct');
+        const nextNet = r.next_net_price !== undefined && r.next_net_price !== null
+          ? Number(r.next_net_price)
+          : (r.list_price ? Math.round(Number(r.list_price) * (1 - Number(r.next_discount_pct || 0) / 100) * 100) / 100 : null);
         return `<td class="${cls}" data-pid="${window.UI.esc(r.id)}" data-field="next_discount_pct" data-editable="${canEdit ? '1' : '0'}" title="${window.UI.esc(lastInfo)}">
           <div><strong>${window.UI.pct(r.next_discount_pct)}</strong>${canEdit ? '<span class="edit-hint">✎</span>' : ''}</div>
+          ${nextNet !== null && nextNet > 0 ? `<div class="muted">${window.UI.moneyInline(nextNet)}</div>` : ''}
           ${
             edited
               ? `<div class="cell-orig-sub"><span>Sug: ${window.UI.pct(r.suggested_discount_pct)}</span>${canEdit ? `<button type="button" class="revert-btn js-revert-cell" data-pid="${window.UI.esc(r.id)}" data-field="next_discount_pct">Regresar</button>` : ''}</div>`
@@ -1340,7 +1350,8 @@
     bindDelegatedTableEvents(wrap) {
       if (wrap.dataset.delegated === '1') return;
       wrap.dataset.delegated = '1';
-      const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+      const canHover = window.App.canHoverPointer();
+      const isTouch = !canHover;
 
       wrap.addEventListener('input', (e) => {
         const inp = e.target.closest('.js-col-filter');
@@ -1376,13 +1387,20 @@
         }
       });
 
-      if (!isTouch) {
+      if (canHover) {
         wrap.addEventListener('mouseover', (e) => {
           const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
-          if (!trig || !window.FichaProducto) return;
+          if (!trig) return;
           if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
           const row = this._rowById.get(String(trig.getAttribute('data-product-id')));
-          if (row) window.FichaProducto.scheduleQuickView(row, trig);
+          if (!row) return;
+          if (window.FichaProducto) {
+            window.FichaProducto.scheduleQuickView(row, trig);
+          } else {
+            window.App.ensureFichaLoaded().then((fp) => {
+              if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
+            }).catch(() => {});
+          }
         });
         wrap.addEventListener('mouseout', (e) => {
           const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
@@ -1540,7 +1558,8 @@
       if (!row) return;
       const curVal = row[field] !== undefined && row[field] !== null ? row[field] : '';
       const origHtml = td.innerHTML;
-      td.innerHTML = `<input type="number" class="cell-inline-input" value="${window.UI.esc(curVal)}" step="1" min="0">`;
+      const maxAttr = field === 'next_discount_pct' ? ' max="100"' : '';
+      td.innerHTML = `<input type="number" class="cell-inline-input" value="${window.UI.esc(curVal)}" step="1" min="0"${maxAttr}>`;
       const inp = td.querySelector('input');
       inp.focus();
       inp.select();
@@ -1559,7 +1578,11 @@
           td.innerHTML = origHtml;
           return;
         }
-        await this.commitEdit([{ product_id: row.id, field, value: val }]);
+        try {
+          await this.commitEdit([{ product_id: row.id, field, value: val }]);
+        } catch (_) {
+          td.innerHTML = origHtml;
+        }
       };
 
       inp.addEventListener('keydown', (e) => {

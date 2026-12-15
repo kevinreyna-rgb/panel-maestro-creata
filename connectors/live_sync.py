@@ -405,7 +405,22 @@ def purge_synthetic_demo_data(
         """,
         (seed_ts_prefix, seed_ts_prefix),
     ).fetchall()
-    reset_pids = [int(r["id"]) for r in seed_prod_candidates if int(r["id"]) not in real_edited_pids]
+    # Proteger productos con historial real de kárdex 2024 / floor_tenure para no borrar first_exhibition_date
+    kardex_protected_pids: set[int] = set()
+    try:
+        for r in conn.execute(
+            "SELECT DISTINCT product_id FROM floor_display_events WHERE source = 'kardex_2024'"
+        ).fetchall():
+            kardex_protected_pids.add(int(r[0]))
+        for r in conn.execute("SELECT DISTINCT product_id FROM floor_tenure").fetchall():
+            kardex_protected_pids.add(int(r[0]))
+    except sqlite3.OperationalError:
+        pass
+    reset_pids = [
+        int(r["id"])
+        for r in seed_prod_candidates
+        if int(r["id"]) not in real_edited_pids and int(r["id"]) not in kardex_protected_pids
+    ]
     if reset_pids:
         ph_r = ",".join("?" for _ in reset_pids)
         c_rst = conn.execute(

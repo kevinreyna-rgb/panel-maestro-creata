@@ -19,12 +19,12 @@
       return el && !el.classList.contains('hidden');
     },
 
-    /* ---- Vista rápida (0.5 s hover en escritorio; 1er toque en móvil) ---- */
+    /* ---- Vista rápida (350 ms hover en escritorio; 1er toque en móvil/tableta) ---- */
     scheduleQuickView(rowData, anchorEl) {
       this.cancelQuickViewTimer();
       this.hoverTimer = setTimeout(() => {
         this.showQuickView(rowData, anchorEl);
-      }, 500);
+      }, 350);
     },
 
     cancelQuickViewTimer() {
@@ -51,14 +51,8 @@
         ? `<img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="150" height="130" loading="lazy" decoding="async">`
         : '<div class="thumb-missing">Sin tela</div>';
 
-      // Leer geometría ANTES de escribir en el DOM (evita layout thrashing / reflow)
+      // Leer geometría del ancla antes de escribir el DOM
       const rect = anchorEl ? anchorEl.getBoundingClientRect() : { right: 260, left: 40, top: 120, bottom: 160 };
-      const popW = 400;
-      const estH = 348;
-      let left = rect.right + 12;
-      if (left + popW > window.innerWidth - 12) left = Math.max(12, rect.left - popW - 12);
-      let top = rect.top;
-      if (top + estH > window.innerHeight - 12) top = Math.max(12, window.innerHeight - estH - 12);
 
       pop.innerHTML = `
         <div class="qv-photos">
@@ -114,8 +108,16 @@
         </div>
       `;
 
-      pop.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      pop.style.visibility = 'hidden';
       pop.classList.remove('hidden');
+      const popW = pop.offsetWidth || 400;
+      const popH = pop.offsetHeight || 348;
+      let left = rect.right + 12;
+      if (left + popW > window.innerWidth - 12) left = Math.max(12, rect.left - popW - 12);
+      let top = rect.top;
+      if (top + popH > window.innerHeight - 12) top = Math.max(12, window.innerHeight - popH - 12);
+      pop.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+      pop.style.visibility = '';
 
       pop.onmouseenter = () => this.cancelQuickViewTimer();
       pop.onmouseleave = () => this.hideQuickView();

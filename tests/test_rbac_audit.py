@@ -164,10 +164,19 @@ class TestRBACAndAuditImmutability(unittest.TestCase):
 
     def test_role_segregation_direccion_compras_comercial_almacen(self) -> None:
         """D3: Segregación estricta de edición entre Dirección, Compras, Gerente Comercial y Almacén."""
-        # Dirección NO puede editar descuentos ni exhibición maestra
+        # Dirección SÍ puede editar descuentos (con validación), pero NO exhibición maestra ni campos protegidos comerciales
         self._login("direccion")
+        r_disc_ok = self.client.post(
+            "/api/panel/edit",
+            json={
+                "product_id": 1,
+                "field": "next_discount_pct",
+                "value": 25,
+            },
+        )
+        self.assertEqual(r_disc_ok.status_code, 200, "Dirección debe poder editar next_discount_pct válido")
+
         for field, val in (
-            ("next_discount_pct", 25),
             ("status", "Rezagado"),
             ("format", "Creata"),
             ("city", "Cancún"),

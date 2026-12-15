@@ -15,6 +15,7 @@ from connectors.odoo_adapter import get_odoo_adapter
 from db import now_iso, set_param_value, today_iso
 from engines import compute_margin_pct, get_as_of_date, load_param_resolver, shift_year_month
 from engines.budget_engine import simulate_budget
+from engines.discount_engine import validate_discount_assignment
 from engines.pipeline import recompute_all
 from engines.sales_engine import compute_sales_engine
 from routes import (
@@ -723,16 +724,29 @@ def get_promotions():
                     "product_id": r["id"],
                     "sku": r["sku"],
                     "name": r["name"],
+                    "supplier_name": r.get("supplier_name"),
                     "category": r["category"],
                     "status": r["status"],
                     "photo_product_url": r.get("photo_product_url"),
                     "photo_finish_url": r.get("photo_finish_url"),
+                    "list_price": r.get("list_price"),
+                    "supplier_cost": r.get("supplier_cost"),
+                    "net_price": r.get("net_price"),
+                    "next_net_price": r.get("next_net_price"),
                     "current_discount_pct": r["current_discount_pct"],
                     "suggested_discount_pct": r["suggested_discount_pct"],
                     "next_discount_pct": r["next_discount_pct"],
                     "why_discount": r["why_discount"],
                     "projected_margin_pct": r["next_margin_pct"],
                     "margin_pct": r["margin_pct"],
+                    "available_today": r.get("available_today"),
+                    "incoming_qty": r.get("incoming_qty"),
+                    "next_arrival_date": r.get("next_arrival_date"),
+                    "coverage_months": r.get("coverage_months"),
+                    "avg_monthly_sales": r.get("avg_monthly_sales"),
+                    "sales_6m": r.get("sales_6m"),
+                    "analysis_label": r.get("analysis_label"),
+                    "analysis_short": r.get("analysis_short"),
                 }
             )
 
@@ -832,6 +846,8 @@ def get_promotions():
             """
         ).fetchall()
 
+        params_res = load_param_resolver(conn)
+        ladder_steps = [float(x) for x in (params_res("discount_ladder_steps") or [20, 25, 30, 35, 40, 45, 50, 55, 60])]
         out_promos = {
             "cycle": {
                 "label": f"Día 26 al 25 ({cur_start.isoformat()} a {cur_end.isoformat()})",
@@ -839,6 +855,11 @@ def get_promotions():
                 "end": cur_end.isoformat(),
                 "next_start_date": next_start.isoformat(),
                 "next_end_date": next_end.isoformat(),
+            },
+            "discount_rules": {
+                "ladder": ladder_steps,
+                "maestra_max_discount_pct": float(params_res("maestra_max_discount_pct")),
+                "maestra_min_margin_pct": float(params_res("maestra_min_margin_pct")),
             },
             "next_promotion": next_promotion,
             "active_adjustments": active_adjustments,
@@ -882,11 +903,23 @@ def schedule_promotion():
         raise ValidationSecurityError("Incluye al menos un producto para programar el lote.")
 
     params = load_param_resolver(conn)
-    maestra_max = float(params("maestra_max_discount_pct"))
-    maestra_min_m = float(params("maestra_min_margin_pct"))
     now = now_iso()
     today = today_iso()
     apply_now = start_date <= today
+
+    # Validar todos los productos antes de crear el lote (rango, escalera y Regla 17.6 Maestra)
+    validated_sched: List[Dict[str, Any]] = []
+    for it in items:
+        pid = int(it["product_id"])
+        new_disc = float(it.get("discount_pct", it.get("new_discount_pct", 20)))
+        prod = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
+        if not prod:
+            continue
+        try:
+            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=False)
+        except ValueError as exc:
+            raise ValidationSecurityError(str(exc)) from exc
+        validated_sched.append({"prod": prod, "pid": pid, "new_disc": new_disc, "margin_after": vres["margin_after_pct"]})
 
     cur = conn.execute(
         """
@@ -911,22 +944,11 @@ def schedule_promotion():
     batch_id = int(cur.lastrowid)
 
     adapter_lines: List[Dict[str, Any]] = []
-    for it in items:
-        pid = int(it["product_id"])
-        new_disc = float(it.get("discount_pct", it.get("new_discount_pct", 20)))
-        prod = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
-        if not prod:
-            continue
-        margin_after = compute_margin_pct(float(prod["list_price"]), new_disc, float(prod["cost"]))
-        if prod["status"] == "Maestra":
-            if new_disc > maestra_max:
-                raise ValidationSecurityError(
-                    f"{prod['sku']} está en Exhibición Maestra: el descuento ({new_disc:.0f}%) supera el tope de {maestra_max:.0f}%."
-                )
-            if float(prod["cost"]) > 1 and margin_after < maestra_min_m:
-                raise ValidationSecurityError(
-                    f"{prod['sku']} quedaría con margen {margin_after:.1f}%, debajo del piso de {maestra_min_m:.0f}% en Maestra."
-                )
+    for entry in validated_sched:
+        prod = entry["prod"]
+        pid = entry["pid"]
+        new_disc = entry["new_disc"]
+        margin_after = entry["margin_after"]
 
         conn.execute(
             """
@@ -1004,8 +1026,6 @@ def apply_dynamic_promotion():
         raise ValidationSecurityError("No se recibieron ajustes dinámicos para aplicar.")
 
     params = load_param_resolver(conn)
-    maestra_max = float(params("maestra_max_discount_pct"))
-    maestra_min_m = float(params("maestra_min_margin_pct"))
     now = now_iso()
     today = today_iso()
 
@@ -1017,17 +1037,11 @@ def apply_dynamic_promotion():
         prod = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
         if not prod:
             continue
-        margin_after = compute_margin_pct(float(prod["list_price"]), new_disc, float(prod["cost"]))
-        if prod["status"] == "Maestra":
-            if new_disc > maestra_max:
-                raise ValidationSecurityError(
-                    f"{prod['sku']} está en Exhibición Maestra: el descuento ({new_disc:.0f}%) supera el tope de {maestra_max:.0f}%."
-                )
-            if float(prod["cost"]) > 1 and margin_after < maestra_min_m:
-                raise ValidationSecurityError(
-                    f"{prod['sku']} quedaría con margen {margin_after:.1f}%, debajo del piso de {maestra_min_m:.0f}% en Maestra."
-                )
-        validated_dyn.append({"prod": prod, "pid": pid, "new_disc": new_disc, "margin_after": margin_after})
+        try:
+            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=False)
+        except ValueError as exc:
+            raise ValidationSecurityError(str(exc)) from exc
+        validated_dyn.append({"prod": prod, "pid": pid, "new_disc": new_disc, "margin_after": vres["margin_after_pct"]})
 
     cur = conn.execute(
         """

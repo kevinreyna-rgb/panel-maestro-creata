@@ -897,6 +897,21 @@ CREATE TABLE IF NOT EXISTS floor_display_events (
 CREATE INDEX IF NOT EXISTS ix_floor_display_events_prod_date
     ON floor_display_events(product_id, event_date DESC);
 
+-- 34. Antigüedad precalculada en exhibición por producto y tienda (Kárdex 2024 + eventos)
+CREATE TABLE IF NOT EXISTS floor_tenure (
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    store_id INTEGER NOT NULL REFERENCES stores(id),
+    first_exhibition_date TEXT,
+    current_streak_start_date TEXT,
+    accumulated_floor_days INTEGER NOT NULL DEFAULT 0,
+    last_exit_date TEXT,
+    reentry_count INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'sistema',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (product_id, store_id)
+);
+CREATE INDEX IF NOT EXISTS ix_floor_tenure_prod ON floor_tenure(product_id);
+
 -- Índices compuestos para filtros, joins y lecturas rápidas sobre catálogo real (4,258+ SKUs)
 CREATE INDEX IF NOT EXISTS ix_products_archived_id ON products(archived, id);
 CREATE INDEX IF NOT EXISTS ix_products_archived_cat ON products(archived, category);
@@ -929,6 +944,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         "capabilities": {
             "fields": [
                 "comments",
+                "manual_discount_pct",
                 "manual_order_qty",
                 "parameters",
                 "product_certify",
@@ -940,6 +956,9 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "admin_manage_delegates",
                 "admin_manage_users",
                 "budget_apply_simulator",
+                "discount_batch_apply",
+                "discount_batch_cancel",
+                "discount_batch_schedule",
                 "import_excel",
                 "po_cancel",
                 "po_request_date",
@@ -1075,6 +1094,38 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _migrate_direccion_discount_permissions(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente permisos de edición/programación de descuentos al rol `direccion` en BDs existentes."""
+    row = conn.execute(
+        "SELECT capabilities_json, updated_by FROM role_permissions WHERE role = 'direccion'"
+    ).fetchone()
+    if not row:
+        return
+    try:
+        caps = json.loads(row["capabilities_json"] or "{}")
+    except Exception:
+        caps = {}
+    if not isinstance(caps, dict):
+        caps = {}
+    fields = list(caps.get("fields") or [])
+    actions = list(caps.get("actions") or [])
+    changed = False
+    if "manual_discount_pct" not in fields:
+        fields.append("manual_discount_pct")
+        changed = True
+    for act in ("discount_batch_schedule", "discount_batch_apply", "discount_batch_cancel"):
+        if act not in actions:
+            actions.append(act)
+            changed = True
+    if changed:
+        caps["fields"] = sorted(set(fields))
+        caps["actions"] = sorted(set(actions))
+        conn.execute(
+            "UPDATE role_permissions SET capabilities_json = ?, updated_at = ? WHERE role = 'direccion'",
+            (json.dumps(caps, ensure_ascii=False), now_iso()),
+        )
+
+
 def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
     """Precarga de forma idempotente `role_permissions` con los permisos base de los 7 roles."""
     now = now_iso()
@@ -1091,6 +1142,7 @@ def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
                 now,
             ),
         )
+    _migrate_direccion_discount_permissions(conn)
 
 
 def _enforce_temp_password_change_flag(conn: sqlite3.Connection) -> int:
@@ -1522,6 +1574,8 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
             conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;")
         if "custom_permissions_json" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';")
+        if "tour_state_json" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN tour_state_json TEXT NOT NULL DEFAULT '{}';")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_users_lower_alt_email ON users(LOWER(alt_email));")
 
         # Migraciones seguras Paso 2 (`suppliers`, `sales_history`, `products`, `parameters`, `saved_views`)
@@ -1529,6 +1583,12 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         _migrate_sales_history_table(conn)
         _migrate_products_paso2_columns(conn)
         _migrate_store_capacities_validation(conn)
+        fde_cols = {row[1] for row in conn.execute("PRAGMA table_info(floor_display_events);").fetchall()}
+        if fde_cols and "event_key" not in fde_cols:
+            conn.execute("ALTER TABLE floor_display_events ADD COLUMN event_key TEXT;")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_floor_display_events_key ON floor_display_events(event_key) WHERE event_key IS NOT NULL;"
+        )
         ensure_default_role_permissions(conn)
         ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)

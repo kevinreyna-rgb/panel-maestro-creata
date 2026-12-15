@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from flask import Blueprint, g, jsonify, request, session
 
 from connectors.odoo_adapter import get_odoo_adapter
@@ -35,6 +37,12 @@ def _build_user_payload(conn, user):
     delegations = get_active_delegations(conn, user["id"])
     view = public_user_view(user, active_delegations=delegations, conn=conn)
     view["permissions"] = get_role_capabilities_matrix(conn, user)
+    try:
+        raw_tour = user.get("tour_state_json") or "{}"
+        parsed_tour = json.loads(raw_tour) if isinstance(raw_tour, str) else {}
+        view["tour_state"] = parsed_tour if isinstance(parsed_tour, dict) else {}
+    except Exception:
+        view["tour_state"] = {}
     if is_system_owner(user):
         view["is_sandbox"] = get_odoo_adapter().mode == "sandbox"
     return view
@@ -368,3 +376,38 @@ def save_auth_delegate():
             },
         }
     ), 201
+
+
+@auth_bp.route("/api/auth/ui-state", methods=["POST"])
+@auth_required()
+def save_ui_state():
+    """Guarda preferencias ligeras de interfaz (ej. tutorial visto) por usuario en `users.tour_state_json`."""
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        raise ValidationSecurityError("Formato inválido de estado de interfaz.")
+
+    row = conn.execute("SELECT tour_state_json FROM users WHERE id = ?", (int(user["id"]),)).fetchone()
+    try:
+        current_state = json.loads((row["tour_state_json"] if row else None) or "{}")
+        if not isinstance(current_state, dict):
+            current_state = {}
+    except Exception:
+        current_state = {}
+
+    if "seen_space" in data and isinstance(data["seen_space"], str):
+        sp = data["seen_space"].strip()[:40]
+        if sp:
+            seen_map = current_state.get("seen") if isinstance(current_state.get("seen"), dict) else {}
+            seen_map[sp] = True
+            current_state["seen"] = seen_map
+            current_state["updated_at"] = now_iso()
+    if data.get("reset_tour") is True:
+        current_state["seen"] = {}
+        current_state["updated_at"] = now_iso()
+
+    serialized = json.dumps(current_state, ensure_ascii=False)[:2000]
+    conn.execute("UPDATE users SET tour_state_json = ? WHERE id = ?", (serialized, int(user["id"])))
+    conn.commit()
+    return jsonify({"ok": True, "tour_state": current_state})

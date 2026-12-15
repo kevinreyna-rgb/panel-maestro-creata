@@ -60,6 +60,57 @@ def _enforce_maestra_bounds(
     return capped, hit_limit
 
 
+def validate_discount_assignment(
+    prod: Dict[str, Any],
+    new_disc: float,
+    params: ParamResolver,
+    *,
+    enforce_ladder: bool = True,
+) -> Dict[str, Any]:
+    """Valida una asignación manual o de lote de descuento contra rango, escalera y Regla 17.6 de Maestra.
+
+    Lanza `ValueError` con mensaje claro en español si se viola alguna regla.
+    Rezagado, Outlet y Baja mantienen prioridad de recuperación de capital (sin piso de margen).
+    """
+    if new_disc < 0.0 or new_disc > 100.0:
+        raise ValueError("El descuento debe estar entre 0% y 100%.")
+
+    cat = prod.get("category")
+    ladder = [float(x) for x in (params("discount_ladder_steps") or [20, 25, 30, 35, 40, 45, 50, 55, 60])]
+    if enforce_ladder and ladder:
+        allowed_steps = sorted({0.0, *ladder})
+        if not any(abs(new_disc - step) < 1e-6 for step in allowed_steps):
+            steps_lbl = ", ".join(f"{int(s)}%" if float(s).is_integer() else f"{s}%" for s in ladder)
+            raise ValueError(
+                f"{prod.get('sku', 'Producto')}: el descuento ({new_disc:.0f}%) debe pertenecer a la escalera permitida ({steps_lbl}) o ser 0%."
+            )
+
+    list_price = float(prod.get("list_price") or 0.0)
+    supplier_cost = float(prod.get("cost") or 0.0)
+    status = prod.get("status") or ""
+    next_net_price = round(list_price * (1.0 - new_disc / 100.0), 2)
+    margin_after = round(compute_margin_pct(list_price, new_disc, supplier_cost), 1)
+
+    maestra_max = float(params("maestra_max_discount_pct", category=cat))
+    maestra_min_m = float(params("maestra_min_margin_pct", category=cat))
+    if status == "Maestra":
+        if new_disc > maestra_max:
+            raise ValueError(
+                f"{prod.get('sku', 'Producto')} está en Exhibición Maestra: el descuento ({new_disc:.0f}%) supera el tope de {maestra_max:.0f}%."
+            )
+        if supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m:
+            raise ValueError(
+                f"{prod.get('sku', 'Producto')} quedaría con margen {margin_after:.1f}%, debajo del piso de {maestra_min_m:.0f}% en Maestra."
+            )
+
+    return {
+        "next_net_price": next_net_price,
+        "margin_after_pct": margin_after,
+        "maestra_discount_violation": status == "Maestra" and new_disc > maestra_max,
+        "maestra_margin_violation": status == "Maestra" and supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m,
+    }
+
+
 def _compute_price_sensitivity_and_effect(
     conn: sqlite3.Connection,
     products_by_id: Dict[int, Dict[str, Any]],

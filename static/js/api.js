@@ -243,6 +243,7 @@
     undoPanel(undoToken) { return this.post('/api/panel/undo', undoToken ? { undo_token: undoToken } : {}); },
     getViews() { return this.get('/api/views'); },
     saveView(payload) { return this.post('/api/views', payload); },
+    saveUiState(payload) { return this.post('/api/auth/ui-state', payload); },
     deleteView(id) { return this.del(`/api/views/${encodeURIComponent(id)}`); },
     createProduct(payload) { return this.post('/api/products', payload); },
     addComment(productId, payload) { return this.post(`/api/products/${encodeURIComponent(productId)}/comments`, payload); },
@@ -439,19 +440,29 @@
       return `<span class="sem-badge sem-${c}"><span aria-hidden="true">${this.esc(icon)}</span><span>${this.esc(text)}</span></span>`;
     },
 
-    dualPhotos(productUrl, finishUrl, name, productId) {
+    dualPhotos(productUrl, finishUrl, name, productId, options) {
+      const opts = options || {};
+      const hideFinish = Boolean(opts.hideFinish);
       const pidAttr = productId !== undefined && productId !== null ? ` data-product-id="${this.esc(productId)}"` : '';
       const altProd = this.esc(name || 'Producto');
+      const dim = hideFinish ? 68 : 42;
       const imgProd = productUrl
-        ? `<img src="${this.esc(productUrl)}" alt="${altProd}" width="42" height="42" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin foto</div>'">`
+        ? `<img src="${this.esc(productUrl)}" alt="${altProd}" width="${dim}" height="${dim}" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin foto</div>'">`
         : `<div class="thumb-missing">Sin foto</div>`;
+
+      if (hideFinish) {
+        return `<div class="dual-photos dual-photos-single"${pidAttr}>
+          <div class="thumb-wrap thumb-single js-photo-trigger"${pidAttr}>${imgProd}</div>
+        </div>`;
+      }
+
       const imgFinish = finishUrl
         ? `<img src="${this.esc(finishUrl)}" alt="Tela o acabado de ${altProd}" width="42" height="42" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin tela</div>'">`
         : `<div class="thumb-missing">Sin tela</div>`;
 
       return `<div class="dual-photos"${pidAttr}>
-        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto del producto">${imgProd}</div>
-        <div class="thumb-wrap js-photo-trigger"${pidAttr} title="Foto de la tela o acabado">${imgFinish}${finishUrl ? '<span class="thumb-tag">Tela</span>' : ''}</div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr}>${imgProd}</div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr}>${imgFinish}${finishUrl ? '<span class="thumb-tag">Tela</span>' : ''}</div>
       </div>`;
     },
 

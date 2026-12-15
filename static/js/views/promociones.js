@@ -46,7 +46,10 @@
       const batches = Array.isArray(d.batches) ? d.batches : [];
       const impact = d.impact_summary || {};
       const isStore = window.App.isStoreManager();
-      const canEditPromos = window.App.canApproveRole('gerente_comercial');
+      const canEditPromos =
+        window.App.hasAction('discount_batch_schedule') ||
+        window.App.hasFieldEdit('manual_discount_pct') ||
+        window.App.canApproveRole('gerente_comercial');
 
       c.innerHTML = `
         <!-- Vista de impacto del lote -->
@@ -156,6 +159,25 @@
     },
 
     renderSiguiente(el, rows, canEdit, isStore) {
+      const rules = (this.state.data && this.state.data.discount_rules) || {};
+      const ladder = Array.isArray(rules.ladder) && rules.ladder.length ? rules.ladder : ESCALERA;
+      const maestraMax = Number(rules.maestra_max_discount_pct ?? 35);
+      const maestraMinMargin = Number(rules.maestra_min_margin_pct ?? 35);
+      const rowMap = new Map(rows.map((r) => [String(r.product_id || r.id), r]));
+
+      const calcRowPreview = (r, discPct) => {
+        const listPrice = Number(r.list_price || 0);
+        const supCost = Number(r.supplier_cost || 0);
+        const netPrice = listPrice > 0 ? Math.round(listPrice * (1 - Number(discPct) / 100) * 100) / 100 : null;
+        let marginPct = r.projected_margin_pct ?? r.margin_pct;
+        if (!isStore && netPrice !== null && netPrice > 0 && supCost > 0) {
+          marginPct = Math.round(((netPrice - supCost) / netPrice) * 1000) / 10;
+        }
+        const isMaestraOver = r.status === 'Maestra' && Number(discPct) > maestraMax;
+        const marginLow = !isStore && marginPct !== undefined && marginPct !== null && Number(marginPct) < maestraMinMargin && r.status === 'Maestra';
+        return { netPrice, marginPct, isMaestraOver, marginLow };
+      };
+
       el.innerHTML = `
         <div class="card">
           <div class="card-header">
@@ -180,14 +202,13 @@
                   .map((r) => {
                     const pid = r.product_id || r.id;
                     const newDisc = this.state.draftDiscounts[pid] !== undefined ? this.state.draftDiscounts[pid] : (r.next_discount_pct ?? r.suggested_discount_pct ?? r.current_discount_pct);
-                    const isMaestraOver = r.status === 'Maestra' && Number(newDisc) > 35;
-                    const marginLow = !isStore && r.projected_margin_pct !== undefined && Number(r.projected_margin_pct) < 35 && r.status === 'Maestra';
-                    return `<tr>
+                    const prev = calcRowPreview(r, newDisc);
+                    return `<tr data-promo-pid="${window.UI.esc(pid)}">
                       <td>
                         <div class="row-gap">
-                          ${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, pid)}
+                          ${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, pid, { hideFinish: true })}
                           <div>
-                            <button type="button" class="prod-name-btn js-pr-open" data-pid="${window.UI.esc(pid)}">${window.UI.esc(r.name)}</button>
+                            <button type="button" class="prod-name-btn js-pr-open js-name-trigger" data-pid="${window.UI.esc(pid)}" data-product-id="${window.UI.esc(pid)}">${window.UI.esc(r.name)}</button>
                             <div class="prod-sku">${window.UI.esc(r.sku || '')}</div>
                           </div>
                         </div>
@@ -200,17 +221,18 @@
                         ${
                           canEdit
                             ? `<select class="js-promo-disc" data-pid="${window.UI.esc(pid)}">
-                                ${ESCALERA.map((v) => `<option value="${v}" ${Number(newDisc) === v ? 'selected' : ''}>${v}%</option>`).join('')}
+                                ${ladder.map((v) => `<option value="${v}" ${Number(newDisc) === Number(v) ? 'selected' : ''}>${v}%</option>`).join('')}
                               </select>`
                             : `<strong>${window.UI.pct(newDisc)}</strong>`
                         }
-                        ${isMaestraOver ? `<div style="margin-top:3px;">${window.UI.semBadge('rojo', 'Tope 35% en Maestra')}</div>` : ''}
+                        <div class="muted js-promo-net">${prev.netPrice !== null ? window.UI.moneyInline(prev.netPrice) : ''}</div>
+                        <div class="js-promo-cap-warn">${prev.isMaestraOver ? `<div style="margin-top:3px;">${window.UI.semBadge('rojo', `Tope ${maestraMax}% en Maestra`)}</div>` : ''}</div>
                       </td>
                       ${
                         !isStore
-                          ? `<td class="num ${marginLow ? 'cell-sem-rojo' : ''}">
-                              ${window.UI.pct(r.projected_margin_pct ?? r.margin_pct, 1)}
-                              ${marginLow ? `<div>${window.UI.semBadge('rojo', 'Margen < 35%')}</div>` : ''}
+                          ? `<td class="num js-promo-margin-cell ${prev.marginLow ? 'cell-sem-rojo' : ''}">
+                              <span class="js-promo-margin-val">${window.UI.pct(prev.marginPct, 1)}</span>
+                              <div class="js-promo-margin-warn">${prev.marginLow ? window.UI.semBadge('rojo', `Margen < ${maestraMinMargin}%`) : ''}</div>
                             </td>`
                           : ''
                       }
@@ -223,13 +245,65 @@
         </div>
       `;
 
-      el.querySelectorAll('.js-pr-open').forEach((b) => {
-        b.addEventListener('click', () => window.App.openProductDrawer(b.getAttribute('data-pid'), []));
+      const canHover = window.App.canHoverPointer();
+      const isTouch = !canHover;
+
+      if (canHover) {
+        el.addEventListener('mouseover', (e) => {
+          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+          if (!trig) return;
+          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+          const row = rowMap.get(String(trig.getAttribute('data-product-id') || trig.getAttribute('data-pid')));
+          if (!row) return;
+          if (window.FichaProducto) {
+            window.FichaProducto.scheduleQuickView(row, trig);
+          } else {
+            window.App.ensureFichaLoaded().then((fp) => {
+              if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
+            }).catch(() => {});
+          }
+        });
+        el.addEventListener('mouseout', (e) => {
+          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+          if (!trig || !window.FichaProducto) return;
+          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+          window.FichaProducto.hideQuickView(180);
+        });
+      }
+
+      el.addEventListener('click', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger, .js-pr-open');
+        if (!trig) return;
+        e.preventDefault();
+        const pid = trig.getAttribute('data-product-id') || trig.getAttribute('data-pid');
+        const row = rowMap.get(String(pid));
+        if (!row) return;
+        const fp = await window.App.ensureFichaLoaded();
+        if (fp) fp.handleTouchOrClick(row, trig, isTouch);
       });
 
       el.querySelectorAll('.js-promo-disc').forEach((sel) => {
         sel.addEventListener('change', () => {
-          this.state.draftDiscounts[sel.getAttribute('data-pid')] = Number(sel.value);
+          const pid = sel.getAttribute('data-pid');
+          const disc = Number(sel.value);
+          this.state.draftDiscounts[pid] = disc;
+          const r = rowMap.get(String(pid));
+          if (!r) return;
+          const prev = calcRowPreview(r, disc);
+          const tr = sel.closest('tr');
+          if (!tr) return;
+          const netEl = tr.querySelector('.js-promo-net');
+          if (netEl) netEl.textContent = prev.netPrice !== null ? window.UI.moneyInline(prev.netPrice) : '';
+          const capEl = tr.querySelector('.js-promo-cap-warn');
+          if (capEl) capEl.innerHTML = prev.isMaestraOver ? `<div style="margin-top:3px;">${window.UI.semBadge('rojo', `Tope ${maestraMax}% en Maestra`)}</div>` : '';
+          const mCell = tr.querySelector('.js-promo-margin-cell');
+          if (mCell) {
+            mCell.classList.toggle('cell-sem-rojo', prev.marginLow);
+            const mVal = mCell.querySelector('.js-promo-margin-val');
+            if (mVal) mVal.textContent = window.UI.pct(prev.marginPct, 1);
+            const mWarn = mCell.querySelector('.js-promo-margin-warn');
+            if (mWarn) mWarn.innerHTML = prev.marginLow ? window.UI.semBadge('rojo', `Margen < ${maestraMinMargin}%`) : '';
+          }
         });
       });
 
@@ -382,7 +456,7 @@
                           return `<tr>
                             <td>
                               <div class="row-gap">
-                                ${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, pid)}
+                                ${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, pid, { hideFinish: true })}
                                 <div>
                                   <strong>${window.UI.esc(r.name)}</strong>
                                   <div class="prod-sku">${window.UI.esc(r.sku || '')}</div>

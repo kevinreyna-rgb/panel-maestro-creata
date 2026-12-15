@@ -92,31 +92,31 @@
       </div>
 
       <nav id="main-nav" class="sidebar-nav">
-        <button type="button" class="nav-item" data-space="inicio">
+        <button type="button" class="nav-item" data-space="inicio" title="Resumen diario de alertas, pendientes e indicadores">
           <span class="nav-icon" aria-hidden="true">⌂</span>
           <span class="nav-label">Inicio</span>
         </button>
-        <button type="button" class="nav-item" data-space="panel_maestro">
+        <button type="button" class="nav-item" data-space="panel_maestro" title="Tabla maestra de productos, existencias, resurtido y descuentos">
           <span class="nav-icon" aria-hidden="true">▦</span>
           <span class="nav-label">Panel maestro</span>
         </button>
-        <button type="button" class="nav-item" data-space="presupuesto">
+        <button type="button" class="nav-item" data-space="presupuesto" title="Presupuesto por categoría, propuestas de pedido y órdenes abiertas">
           <span class="nav-icon" aria-hidden="true">$</span>
           <span class="nav-label">Presupuesto</span>
         </button>
-        <button type="button" class="nav-item" data-space="promociones">
+        <button type="button" class="nav-item" data-space="promociones" title="Siguiente promoción, descuentos, reloj de rezagados y lotes">
           <span class="nav-icon" aria-hidden="true">%</span>
           <span class="nav-label">Promociones</span>
         </button>
-        <button type="button" class="nav-item" data-space="tiendas">
+        <button type="button" class="nav-item" data-space="tiendas" title="Exhibición por tienda, capacidades e intercambios entre piso y bodega">
           <span class="nav-icon" aria-hidden="true">⊞</span>
           <span class="nav-label">Tiendas</span>
         </button>
-        <button type="button" class="nav-item" data-space="analisis">
+        <button type="button" class="nav-item" data-space="analisis" title="Reportes analíticos de inventario, margen, rotación y picos">
           <span class="nav-icon" aria-hidden="true">◫</span>
           <span class="nav-label">Análisis</span>
         </button>
-        <button type="button" class="nav-item" data-space="configuracion">
+        <button type="button" class="nav-item" data-space="configuracion" title="Parámetros del sistema, usuarios, permisos, suplentes y bitácora">
           <span class="nav-icon" aria-hidden="true">⚙</span>
           <span class="nav-label">Configuración</span>
         </button>
@@ -131,7 +131,7 @@
           </div>
           <div class="row-gap" style="gap:4px;flex-wrap:nowrap;">
             <button type="button" id="change-pass-btn" class="btn btn-ghost btn-xs" title="Cambiar contraseña">Clave</button>
-            <button type="button" id="logout-btn" class="btn btn-ghost btn-xs">Salir</button>
+            <button type="button" id="logout-btn" class="btn btn-ghost btn-xs" title="Cerrar sesión actual">Salir</button>
           </div>
         </div>
       </div>
@@ -143,11 +143,14 @@
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Abrir menú">☰</button>
+          <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Abrir menú" title="Abrir menú lateral">☰</button>
           <h2 id="space-title" class="space-title">Inicio</h2>
-          <span id="currency-badge" class="meta-badge">MXN · sin IVA</span>
+          <span id="currency-badge" class="meta-badge" title="Todos los montos se muestran en pesos mexicanos sin IVA">MXN · sin IVA</span>
         </div>
-        <div id="topbar-actions" class="topbar-actions"></div>
+        <div class="topbar-right">
+          <div id="topbar-actions" class="topbar-actions"></div>
+          <button type="button" id="topbar-help-btn" class="icon-btn topbar-help-btn" title="Iniciar guía interactiva de esta pantalla" aria-label="Guía interactiva">?</button>
+        </div>
       </header>
 
       <main id="view-container" class="view-container" tabindex="-1"></main>

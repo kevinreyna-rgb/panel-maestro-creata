@@ -848,7 +848,10 @@ def recompute_all(
             "margin_landed_pct": d_info["current_margin_landed_pct"],
             "suggested_discount_pct": d_info["suggested_discount_pct"],
             "next_discount_pct": d_info["next_discount_pct"],
+            "next_net_price": d_info["next_net_price"],
             "next_margin_pct": d_info["next_margin_supplier_pct"],
+            "maestra_discount_violation": d_info["maestra_discount_violation"],
+            "maestra_margin_violation": d_info["maestra_margin_violation"],
             "discount_edited": d_info["discount_edited"],
             "dynamic_suggested_discount_pct": d_info["dynamic_suggested_discount_pct"],
             "price_sensitivity": d_info["price_sensitivity"],
@@ -1560,6 +1563,10 @@ def recompute_products_incremental(
         curr_margin = round(compute_margin_pct(list_p, curr_disc, sup_c), 1)
         curr_margin_landed = round(compute_margin_pct(list_p, curr_disc, landed_c), 1)
         next_margin = round(compute_margin_pct(list_p, next_disc, sup_c), 1)
+        next_net_price = round(list_p * (1.0 - next_disc / 100.0), 2)
+        maestra_max_d = float(params("maestra_max_discount_pct", category=cat))
+        maestra_min_m = float(params("maestra_min_margin_pct", category=cat))
+        is_maestra = p["status"] == "Maestra"
 
         row.update({
             "supplier_sku": p.get("supplier_sku"),
@@ -1601,7 +1608,10 @@ def recompute_products_incremental(
             "margin_pct": curr_margin,
             "margin_landed_pct": curr_margin_landed,
             "next_discount_pct": next_disc,
+            "next_net_price": next_net_price,
             "next_margin_pct": next_margin,
+            "maestra_discount_violation": is_maestra and next_disc > maestra_max_d,
+            "maestra_margin_violation": is_maestra and list_p > 0 and sup_c > 0 and next_margin < maestra_min_m,
             "discount_edited": p.get("manual_discount_pct") is not None,
             "unexhibited_applies": (
                 False

@@ -37,6 +37,73 @@ SEMAPHORE_SEVERITY = {
 
 NO_EXHIBITION_STATUSES = {"Bajo pedido", "Baja", "Outlet", "Candidato", "Sin definir"}
 NO_UNEXHIBITED_COUNTER_STATUSES = {"Bajo pedido", "Baja", "Sustituto"}
+DEFAULT_BRIEF_EXIT_GRACE_DAYS = 7
+
+
+def compute_floor_tenure_intervals(
+    events: List[Dict[str, Any]],
+    as_of: date,
+    *,
+    on_floor_today: bool = False,
+    brief_exit_grace_days: int = DEFAULT_BRIEF_EXIT_GRACE_DAYS,
+) -> Dict[str, Any]:
+    """Precalcula antigüedad en exhibición desde eventos ordenados (`entrada_piso`, `salida_piso`).
+
+    Manejo de reingresos sin inflar antigüedad:
+    - Suma únicamente los días realmente exhibidos (`accumulated_floor_days`), excluyendo días fuera de piso.
+    - Salidas breves (`<= brief_exit_grace_days`) no reinician `current_streak_start_date` (reacomodos/limpieza).
+    - Salidas mayores a `brief_exit_grace_days` reinician `current_streak_start_date` al reingreso e incrementan `reentry_count`.
+    - Conserva `first_exhibition_date` como la primera entrada histórica a piso.
+    """
+    ordered = sorted(
+        (ev for ev in events if ev.get("event_date") and ev.get("event_type") in ("entrada_piso", "salida_piso")),
+        key=lambda ev: (str(ev["event_date"]), 0 if ev["event_type"] == "entrada_piso" else 1),
+    )
+
+    first_entry: Optional[date] = None
+    streak_start: Optional[date] = None
+    open_entry: Optional[date] = None
+    last_exit: Optional[date] = None
+    accumulated_days = 0
+    reentry_count = 0
+
+    for ev in ordered:
+        dt = parse_date(ev.get("event_date"))
+        if dt is None or dt > as_of:
+            continue
+        etype = ev["event_type"]
+        if etype == "entrada_piso":
+            if first_entry is None:
+                first_entry = dt
+            if open_entry is None:
+                if last_exit is not None and (dt - last_exit).days > brief_exit_grace_days:
+                    streak_start = dt
+                    reentry_count += 1
+                elif streak_start is None:
+                    streak_start = dt
+                open_entry = dt
+        elif etype == "salida_piso":
+            if open_entry is not None:
+                if dt >= open_entry:
+                    accumulated_days += (dt - open_entry).days
+                open_entry = None
+            last_exit = dt
+
+    if open_entry is not None:
+        if on_floor_today or last_exit is None or open_entry > last_exit:
+            accumulated_days += max(0, (as_of - open_entry).days)
+    elif on_floor_today and streak_start is None:
+        streak_start = as_of
+        if first_entry is None:
+            first_entry = as_of
+
+    return {
+        "first_exhibition_date": first_entry.isoformat() if first_entry else None,
+        "current_streak_start_date": streak_start.isoformat() if streak_start else None,
+        "accumulated_floor_days": int(accumulated_days),
+        "last_exit_date": last_exit.isoformat() if last_exit else None,
+        "reentry_count": int(reentry_count),
+    }
 
 
 def compute_allowed_stores(
@@ -268,7 +335,8 @@ def compute_exhibition_state(
         (r["product_id"], r["store_id"]): r["first_wh_snap"] for r in snap_wh_rows if r["first_wh_snap"]
     }
 
-    # Indexar floor_display_events (última salida_piso y primera recepcion_inicial)
+    # Indexar floor_display_events (entrada_piso, salida_piso y recepcion_inicial) + tabla precalculada floor_tenure
+    last_entry_event_by_prod_store: Dict[Tuple[int, int], str] = {}
     last_exit_event_by_prod: Dict[int, str] = {}
     last_exit_event_by_prod_store: Dict[Tuple[int, int], str] = {}
     first_recv_event_by_prod: Dict[int, str] = {}
@@ -279,7 +347,11 @@ def compute_exhibition_state(
         edate = ev["event_date"]
         if not edate:
             continue
-        if etype == "salida_piso":
+        if etype == "entrada_piso" and esid is not None:
+            k = (epid, esid)
+            if k not in last_entry_event_by_prod_store or edate > last_entry_event_by_prod_store[k]:
+                last_entry_event_by_prod_store[k] = edate
+        elif etype == "salida_piso":
             if epid not in last_exit_event_by_prod or edate > last_exit_event_by_prod[epid]:
                 last_exit_event_by_prod[epid] = edate
             if esid is not None:
@@ -289,6 +361,13 @@ def compute_exhibition_state(
         elif etype == "recepcion_inicial":
             if epid not in first_recv_event_by_prod or edate < first_recv_event_by_prod[epid]:
                 first_recv_event_by_prod[epid] = edate
+
+    tenure_by_prod_store: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    try:
+        for tr in rows_to_dicts(conn.execute("SELECT * FROM floor_tenure").fetchall()):
+            tenure_by_prod_store[(int(tr["product_id"]), int(tr["store_id"]))] = tr
+    except sqlite3.OperationalError:
+        pass
 
     # Mapa de sets para verificar exhibición completa de sets (Complemento Sec. 2 pág. 2)
     sets_members_map: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
@@ -367,12 +446,21 @@ def compute_exhibition_state(
 
             sf = snap_floor_info.get((pid, sid))
             snap_days = int(sf["snap_days"] or 0) if sf else 0
-            first_exh = parse_date(p.get("first_exhibition_date"))
+            tenure_row = tenure_by_prod_store.get((pid, sid))
+            tenure_start = parse_date(tenure_row.get("current_streak_start_date")) if tenure_row else None
+            last_entry_dt = parse_date(last_entry_event_by_prod_store.get((pid, sid)))
+            last_exit_st_dt = parse_date(last_exit_event_by_prod_store.get((pid, sid)))
+            # Si hay reingreso registrado posterior a una salida, usar la fecha de inicio de la racha actual (sin inflar antigüedad)
+            effective_exh = tenure_start
+            if effective_exh is None and last_entry_dt is not None:
+                if last_exit_st_dt is None or last_entry_dt >= last_exit_st_dt:
+                    effective_exh = last_entry_dt
+            if effective_exh is None:
+                effective_exh = parse_date(p.get("first_exhibition_date"))
             last_sale_str = (per_store_sales.get(sid) or {}).get("last_sale_date")
             last_sale_dt = parse_date(last_sale_str)
-            if first_exh:
-                # Hay fecha real de primera exhibición: contar desde la más reciente entre primera exhibición y última venta
-                days_since_exh = max(0, (as_of - first_exh).days)
+            if effective_exh:
+                days_since_exh = max(0, (as_of - effective_exh).days)
                 if last_sale_dt:
                     dns = min(days_since_exh, max(0, (as_of - last_sale_dt).days))
                 else:

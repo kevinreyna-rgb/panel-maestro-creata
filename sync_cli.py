@@ -371,6 +371,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ruta opcional (.xlsx) para proveedores Paso 2 (por defecto usa Referencias/Paso 2).",
     )
     parser.add_argument(
+        "--import-kardex",
+        default=None,
+        help="Ruta (.xlsx/.csv) de Kárdex 2024 (solo lectura) para precalcular antigüedad en exhibición (`floor_tenure`).",
+    )
+    parser.add_argument(
+        "--kardex-grace-days",
+        type=int,
+        default=7,
+        help="Días de tolerancia para salidas breves de piso sin reiniciar la racha de exhibición (default: 7).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Simula la importación de Kárdex sin escribir en la base SQLite.",
+    )
+    parser.add_argument(
         "--photos",
         action="store_true",
         help="Refresca los índices en RAM de Google Drive Cotizacipón y MCP-REPOCITORIO (0 copias).",
@@ -408,10 +424,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_lppt_only = bool(args.lppt_only and not run_sources)
     run_mcp_only = bool(args.mcp_only and not run_sources)
     run_paso2 = bool(args.paso2 or args.paso2_sales_file or args.paso2_suppliers_file)
+    run_kardex = bool(args.import_kardex)
     run_photos = bool(args.photos)
     run_recompute = bool(args.recompute or args.all)
 
-    if not any((run_users, run_sources, run_lppt_only, run_mcp_only, run_paso2, run_photos, run_recompute)):
+    if not any((run_users, run_sources, run_lppt_only, run_mcp_only, run_paso2, run_kardex, run_photos, run_recompute)):
         parser.print_help()
         return 2
 
@@ -556,6 +573,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             report["steps"]["paso2"] = {"status": "error", "error": err_msg}
             has_fatal_error = True
             _log(f"  ERROR en --paso2: {err_msg}")
+
+    if run_kardex:
+        _log(f"[sync_cli] Importando Kárdex 2024 (solo lectura) desde {args.import_kardex}...")
+        try:
+            from connectors.kardex_import import import_kardex_to_db
+
+            k_res = import_kardex_to_db(
+                db_path,
+                args.import_kardex,
+                brief_exit_grace_days=max(0, int(args.kardex_grace_days)),
+                dry_run=bool(args.dry_run),
+            )
+            report["steps"]["kardex"] = k_res
+            _log(
+                f"  OK: eventos={k_res['events_parsed']} (insertados={k_res['events_inserted']}, "
+                f"duplicados={k_res['events_skipped_duplicate']}), floor_tenure={k_res['tenure_rows_updated']}, "
+                f"SKUs sin empatar={k_res['unmatched_skus_count']}"
+            )
+        except Exception as exc:
+            err_msg = f"kardex: {type(exc).__name__}: {str(exc)[:220]}"
+            report["errors"].append(err_msg)
+            report["steps"]["kardex"] = {"status": "error", "error": err_msg}
+            has_fatal_error = True
+            _log(f"  ERROR en --import-kardex: {err_msg}")
 
     if run_photos:
         _log("[sync_cli] 3/4 Refrescando índice de fotos en RAM (Google Drive Cotizacipón + MCP-REPOCITORIO)...")

@@ -16,6 +16,8 @@ from flask import Blueprint, Response, abort, current_app, g, request, send_file
 
 from connectors.odoo_adapter import get_odoo_adapter
 from db import get_param, load_parameters_map, now_iso, today_iso
+from engines import load_param_resolver
+from engines.discount_engine import validate_discount_assignment
 from engines.pipeline import (
     get_product_detail as engine_get_product_detail,
     load_cached_budgets,
@@ -1232,6 +1234,7 @@ def edit_panel_cells():
 
     password = data.get("password")
     reason = data.get("reason") or ""
+    params_resolver = load_param_resolver(conn)
 
     # 1. Validar permisos de TODOS los campos antes de escribir nada (atomicidad + RBAC estricto)
     any_protected = False
@@ -1267,14 +1270,24 @@ def edit_panel_cells():
             raise ValidationSecurityError(f"Producto #{pid} no encontrado.")
 
         new_val = _coerce_edit_value(db_col, ed.get("value"), revert)
-        old_val = prod[db_col]
+        raw_old_val = prod[db_col]
+        audit_old_val = raw_old_val
+        if db_col == "manual_discount_pct":
+            if new_val is not None:
+                try:
+                    validate_discount_assignment(dict(prod), float(new_val), params_resolver)
+                except ValueError as exc:
+                    raise ValidationSecurityError(str(exc)) from exc
+            if raw_old_val is None:
+                audit_old_val = prod["current_discount_pct"]
         validated_plan.append(
             {
                 "product_id": int(pid),
                 "ui_field": ui_field,
                 "sec_field": sec_field,
                 "db_col": db_col,
-                "old_val": old_val,
+                "old_val": raw_old_val,
+                "audit_old_val": audit_old_val,
                 "new_val": new_val,
                 "revert": revert,
             }
@@ -1340,7 +1353,7 @@ def edit_panel_cells():
                 "entity_id": pid,
                 "product_id": pid,
                 "field_name": step["sec_field"],
-                "old_value": step["old_val"],
+                "old_value": step["audit_old_val"],
                 "new_value": new_val,
             }
         )

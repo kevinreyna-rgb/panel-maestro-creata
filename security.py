@@ -188,10 +188,10 @@ FIELD_PERMISSIONS: Dict[str, Dict[str, Any]] = {
         "roles": {"compras", "gerente_comercial", "direccion"},
         "delegable_from": "direccion",
     },
-    # Gerente comercial (descuentos, exhibición, estatus, formato, ciudad, Top manual, sustituye a, picos)
+    # Gerente comercial y Dirección (descuentos); exhibición, estatus, formato, ciudad, Top manual, sustituye a, picos
     "manual_discount_pct": {
         "level": "normal",
-        "roles": {"gerente_comercial"},
+        "roles": {"gerente_comercial", "direccion"},
         "delegable_from": "gerente_comercial",
     },
     "characteristics_json": {
@@ -300,17 +300,17 @@ ACTION_PERMISSIONS: Dict[str, Dict[str, Any]] = {
     # Promociones y descuentos (10.2)
     "discount_batch_schedule": {
         "protected": True,
-        "roles": {"gerente_comercial"},
+        "roles": {"gerente_comercial", "direccion"},
         "delegable_from": "gerente_comercial",
     },
     "discount_batch_apply": {
         "protected": True,
-        "roles": {"gerente_comercial"},
+        "roles": {"gerente_comercial", "direccion"},
         "delegable_from": "gerente_comercial",
     },
     "discount_batch_cancel": {
         "protected": True,
-        "roles": {"gerente_comercial"},
+        "roles": {"gerente_comercial", "direccion"},
         "delegable_from": "gerente_comercial",
     },
     "rezagado_clock_control": {

@@ -427,6 +427,10 @@ def sync_users_from_sheet(
             )
             deactivated_demo = cur.rowcount
 
+        from db import ensure_santiago_full_permissions
+
+        ensure_santiago_full_permissions(conn)
+
         record_audit(
             conn,
             user={"id": None, "username": triggered_by, "role": "sistema"},

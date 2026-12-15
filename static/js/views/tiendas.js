@@ -571,7 +571,9 @@
 
     renderIntercambios(el, exchanges, myFloor, cedisAvail, selStore, unattendedRedCount) {
       const canSubmit = window.App.hasRole(['gerente_tienda', 'gerente_comercial', 'direccion']);
-      const canApprove = window.App.canApproveRole('gerente_comercial');
+      const canApprove =
+        window.App.hasAction('exchange_approve') ||
+        window.App.canApproveRole('gerente_comercial');
       const formatInOption = (p) => {
         const dwd = p.days_without_display;
         const dwdTxt = dwd !== null && dwd !== undefined ? ` · ${window.UI.num(dwd, 0)} d sin exhibirse${p.unexhibited_variant ? ' (' + p.unexhibited_variant + ')' : ''}` : '';

@@ -173,6 +173,39 @@ class TestNewImprovements(unittest.TestCase):
         self.assertEqual(r_me.status_code, 200)
         self.assertTrue(r_me.get_json()["user"]["tour_state"]["seen"]["panel_maestro"])
 
+    def test_santiago_corporate_full_permissions_without_breaking_demo_segregation(self) -> None:
+        """Las cuentas corporativas de Santiago reciben todos los permisos operativos sin alterar al usuario demo `direccion`."""
+        from werkzeug.security import generate_password_hash
+        from db import ensure_santiago_full_permissions, now_iso
+        from security import get_role_capabilities_matrix, get_user_by_username
+
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO users (username, full_name, email, role, store_id, password_hash, active, must_change_password, created_at)
+                VALUES ('santiago.torres@creatamuebles.com', 'Santiago Torres', 'santiago.torres@creatamuebles.com', 'direccion', NULL, ?, 1, 0, ?)
+                """,
+                (generate_password_hash("Santi2026!"), now_iso()),
+            )
+            updated = ensure_santiago_full_permissions(conn)
+            conn.commit()
+            self.assertEqual(updated, 1)
+
+            santi = get_user_by_username(conn, "santiago.torres@creatamuebles.com")
+            perms = get_role_capabilities_matrix(conn, santi)
+            for req_field in ("manual_discount_pct", "manual_order_qty", "status", "cost", "peak_classification", "parameters"):
+                self.assertTrue(perms["fields"][req_field]["editable"], f"Santiago debe poder editar {req_field}")
+            for req_action in ("discount_batch_schedule", "exchange_approve", "proposal_decide", "admin_manage_users"):
+                self.assertTrue(perms["actions"][req_action]["allowed"], f"Santiago debe tener acción {req_action}")
+
+            # Usuario demo 'direccion' conserva su segregación (no edita status)
+            demo_dir = get_user_by_username(conn, "direccion")
+            demo_perms = get_role_capabilities_matrix(conn, demo_dir)
+            self.assertFalse(demo_perms["fields"]["status"]["editable"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

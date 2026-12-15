@@ -1126,6 +1126,60 @@ def _migrate_direccion_discount_permissions(conn: sqlite3.Connection) -> None:
         )
 
 
+FULL_PERMISSIONS_USER_EMAILS: Tuple[str, ...] = (
+    "santiago.torres@grupoanipa.com",
+    "santiago.torres@creatamuebles.com",
+)
+
+
+def ensure_santiago_full_permissions(conn: sqlite3.Connection) -> int:
+    """Otorga de forma idempotente todos los espacios, campos editables y acciones operativas
+    a las cuentas corporativas de Santiago Torres (filtrando estrictamente por correo/username,
+    sin afectar al usuario demo `direccion` ni la exclusividad técnica `is_system_owner`)."""
+    all_spaces = sorted({sp for spec in DEFAULT_ROLE_PERMISSIONS_SEED.values() for sp in spec.get("spaces", ())})
+    all_fields = sorted(
+        {
+            f
+            for spec in DEFAULT_ROLE_PERMISSIONS_SEED.values()
+            for f in (spec.get("capabilities") or {}).get("fields", ())
+        }
+    )
+    all_actions = sorted(
+        {
+            a
+            for spec in DEFAULT_ROLE_PERMISSIONS_SEED.values()
+            for a in (spec.get("capabilities") or {}).get("actions", ())
+            if a != "admin_manage_users"
+        }
+    )
+    full_payload = json.dumps(
+        {
+            "spaces": all_spaces,
+            "fields": all_fields,
+            "actions": all_actions,
+            "can_access_panel": True,
+            "hide_financials": False,
+            "own_store_only": False,
+        },
+        ensure_ascii=False,
+    )
+    ph = ",".join("?" for _ in FULL_PERMISSIONS_USER_EMAILS)
+    cur = conn.execute(
+        f"""
+        UPDATE users
+        SET custom_permissions_json = ?
+        WHERE (
+            LOWER(username) IN ({ph})
+            OR LOWER(COALESCE(email, '')) IN ({ph})
+            OR LOWER(COALESCE(alt_email, '')) IN ({ph})
+        )
+          AND LOWER(username) <> 'direccion'
+        """,
+        (full_payload,) + FULL_PERMISSIONS_USER_EMAILS * 3,
+    )
+    return int(cur.rowcount or 0)
+
+
 def ensure_default_role_permissions(conn: sqlite3.Connection) -> None:
     """Precarga de forma idempotente `role_permissions` con los permisos base de los 7 roles."""
     now = now_iso()
@@ -1590,6 +1644,7 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_floor_display_events_key ON floor_display_events(event_key) WHERE event_key IS NOT NULL;"
         )
         ensure_default_role_permissions(conn)
+        ensure_santiago_full_permissions(conn)
         ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)
         conn.commit()

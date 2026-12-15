@@ -294,7 +294,9 @@
     },
 
     renderPeaksClassifier() {
-      const canClassify = window.App.canApproveRole('gerente_comercial');
+      const canClassify =
+        window.App.hasFieldEdit('peak_classification') ||
+        window.App.canApproveRole('gerente_comercial');
       if (!this.state.peaks.length) return '';
       return `
         <div style="margin-top:18px;">

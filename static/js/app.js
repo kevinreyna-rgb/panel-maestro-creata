@@ -548,6 +548,9 @@
       if (window.ProductTour && typeof window.ProductTour.destroy === 'function') {
         window.ProductTour.destroy();
       }
+      if (window.PanelMaestroView && typeof window.PanelMaestroView.closeExcelFilterPopover === 'function') {
+        window.PanelMaestroView.closeExcelFilterPopover();
+      }
 
       document.querySelectorAll('#main-nav .nav-item').forEach((btn) => {
         btn.classList.toggle('active', btn.getAttribute('data-space') === target);

@@ -5,6 +5,10 @@
 (function (window) {
   'use strict';
 
+  const EMPTY_FILTER_TOKEN = '__vacio__';
+
+  const FILTER_FUNNEL_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3.5h12l-4.5 5v4l-3 1.5v-5.5L2 3.5z"/></svg>';
+
   const BLOCKS = [
     { id: 'Producto', label: 'Producto', alwaysOpen: true },
     { id: 'Exhibición', label: 'Exhibición' },
@@ -423,7 +427,92 @@
       return a !== null && a !== undefined ? String(a) : '';
     },
 
-    getFilteredSortedRows() {
+    normFilterText(s) {
+      return String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+    },
+
+    getFilterTokens(r, key) {
+      if (key === 'alerts') {
+        const out = [];
+        const semLbl = r.semaphore && r.semaphore.label ? String(r.semaphore.label).trim() : '';
+        if (semLbl) out.push({ token: semLbl, label: semLbl });
+        (Array.isArray(r.alerts) ? r.alerts : []).forEach((a) => {
+          const t = this.alertText(a).trim();
+          if (t) out.push({ token: t, label: t });
+        });
+        return out.length ? out : [{ token: EMPTY_FILTER_TOKEN, label: '(Vacíos)' }];
+      }
+      if (key === 'exhibition_stores_allowed') {
+        const list = Array.isArray(r.exhibition_stores_allowed)
+          ? r.exhibition_stores_allowed
+          : String(r.exhibition_stores_allowed || '')
+              .split(',')
+              .map((x) => x.trim())
+              .filter(Boolean);
+        return list.length
+          ? list.map((x) => ({ token: String(x), label: String(x) }))
+          : [{ token: EMPTY_FILTER_TOKEN, label: '(Vacíos)' }];
+      }
+      if (key === 'is_top') {
+        const t = r.is_top ? 'Top' : 'No';
+        return [{ token: t, label: t }];
+      }
+      if (key === 'certified') {
+        const t = r.certified ? 'Certificado' : 'Sin certificar';
+        return [{ token: t, label: t }];
+      }
+      if (key === 'sales_6m') {
+        const v = r.avg_monthly_sales;
+        if (v === null || v === undefined || v === '') return [{ token: EMPTY_FILTER_TOKEN, label: '(Vacíos)' }];
+        const n = Number(v);
+        const lbl = Number.isNaN(n) ? String(v) : window.UI.num(n, 1);
+        return [{ token: String(Number.isNaN(n) ? v : n), label: lbl, sortNum: Number.isNaN(n) ? null : n }];
+      }
+      const raw = r[key];
+      if (raw === null || raw === undefined || raw === '' || (Array.isArray(raw) && raw.length === 0)) {
+        return [{ token: EMPTY_FILTER_TOKEN, label: '(Vacíos)' }];
+      }
+      if (Array.isArray(raw)) {
+        return raw.map((x) => ({ token: String(x), label: String(x) }));
+      }
+      if (typeof raw === 'number' && !Number.isNaN(raw)) {
+        return [{ token: String(raw), label: String(raw), sortNum: raw }];
+      }
+      const strVal = String(raw).trim();
+      if (!strVal) return [{ token: EMPTY_FILTER_TOKEN, label: '(Vacíos)' }];
+      return [{ token: strVal, label: strVal }];
+    },
+
+    hasActiveColFilter(key) {
+      const f = this.state.colFilters[key];
+      if (!f) return false;
+      if (typeof f === 'string') return Boolean(f.trim());
+      return Boolean((f.text && f.text.trim()) || (f.values instanceof Set));
+    },
+
+    matchesColFilter(r, key, fObj) {
+      if (!fObj) return true;
+      if (typeof fObj === 'string') {
+        const fv = this.normFilterText(fObj);
+        if (!fv) return true;
+        return this.normFilterText(this.getCellSearchText(r, key)).includes(fv);
+      }
+      const txt = this.normFilterText(fObj.text || '');
+      if (txt && !this.normFilterText(this.getCellSearchText(r, key)).includes(txt)) {
+        return false;
+      }
+      if (fObj.values instanceof Set) {
+        const toks = this.getFilterTokens(r, key);
+        return toks.some((t) => fObj.values.has(t.token));
+      }
+      return true;
+    },
+
+    getRowsFilteredIgnoringCol(ignoreColKey) {
       const s = this.state;
       const q = (s.search || '').trim().toLowerCase();
       let rows = s.rawRows.slice();
@@ -449,12 +538,18 @@
         });
       }
 
-      // Filtros por columna
       Object.keys(s.colFilters).forEach((k) => {
-        const fv = (s.colFilters[k] || '').trim().toLowerCase();
-        if (!fv) return;
-        rows = rows.filter((r) => String(this.getCellSearchText(r, k)).toLowerCase().includes(fv));
+        if (k === ignoreColKey) return;
+        const fObj = s.colFilters[k];
+        if (!fObj) return;
+        rows = rows.filter((r) => this.matchesColFilter(r, k, fObj));
       });
+      return rows;
+    },
+
+    getFilteredSortedRows() {
+      const s = this.state;
+      const rows = this.getRowsFilteredIgnoringCol(null);
 
       // Ordenamiento: Top en rojo sube al principio si no hay orden manual o como desempate inicial
       const sortSpec = s.sort;
@@ -641,7 +736,7 @@
           <div class="row-gap">
             ${window.App.hasRole(['compras', 'direccion']) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-accept-suggested" title="Aplica la cantidad sugerida a las filas seleccionadas">Aceptar sugeridos</button>' : ''}
             ${(window.App.hasFieldEdit('manual_discount_pct') || window.App.hasRole(['gerente_comercial', 'direccion'])) ? '<button type="button" class="btn btn-xs btn-primary" id="bulk-apply-discount" title="Asigna el mismo descuento a todas las filas seleccionadas">Aplicar descuento</button>' : ''}
-            ${window.App.hasRole(['gerente_comercial', 'compras']) ? '<button type="button" class="btn btn-xs" id="bulk-protected-edit" title="Modifica un campo protegido en bloque con motivo y contraseña">Editar campo protegido</button>' : ''}
+            ${(window.App.hasFieldEdit('status') || window.App.hasFieldEdit('cost') || window.App.hasRole(['gerente_comercial', 'compras'])) ? '<button type="button" class="btn btn-xs" id="bulk-protected-edit" title="Modifica un campo protegido en bloque con motivo y contraseña">Editar campo protegido</button>' : ''}
             <button type="button" class="btn btn-xs" id="bulk-clear" title="Quita la selección actual de filas">Limpiar selección</button>
           </div>
         </div>
@@ -797,7 +892,7 @@
               .join('')}
           </tr>
           <tr class="col-row">
-            <th class="sticky-left-0" style="width:34px;"></th>
+            <th class="sticky-left-0 th-no-filter" style="width:34px;"></th>
             ${cols
               .map((c) => {
                 const sEntry = this.state.sort.find((x) => x.key === c.key);
@@ -806,17 +901,12 @@
                 const alignCls = c.align === 'right' ? 'num' : '';
                 const customW = this.state.colWidths[c.key];
                 const wStyle = customW ? ` style="width:${customW}px;min-width:${customW}px;"` : '';
-                return `<th class="${stickyCls} ${alignCls}" data-sort-key="${window.UI.esc(c.key)}"${wStyle} title="Clic para ordenar · Shift+clic orden múltiple">${window.UI.esc(c.label)}${arrow}<span class="col-resize-handle" data-resize-key="${window.UI.esc(c.key)}" title="Ajustar ancho"></span></th>`;
-              })
-              .join('')}
-          </tr>
-          <tr class="filter-row">
-            <th class="sticky-left-0"></th>
-            ${cols
-              .map((c) => {
-                const stickyCls = c.sticky === 1 ? 'sticky-left-1' : c.sticky === 2 ? 'sticky-left-2' : '';
-                if (c.key === 'photos') return `<th class="${stickyCls}"></th>`;
-                return `<th class="${stickyCls}"><input type="text" class="js-col-filter" data-col-key="${window.UI.esc(c.key)}" value="${window.UI.esc(this.state.colFilters[c.key] || '')}" aria-label="Filtrar ${window.UI.esc(c.label)}"></th>`;
+                const noFilter = c.key === 'photos';
+                const filterActive = !noFilter && this.hasActiveColFilter(c.key);
+                const filterBtn = noFilter
+                  ? ''
+                  : `<button type="button" class="th-filter-btn ${filterActive ? 'is-active' : ''}" data-filter-key="${window.UI.esc(c.key)}" title="Filtrar u ordenar ${window.UI.esc(c.label)}" aria-label="Filtrar ${window.UI.esc(c.label)}">${FILTER_FUNNEL_SVG}</button>`;
+                return `<th class="${stickyCls} ${alignCls} ${noFilter ? 'th-no-filter' : ''}" data-sort-key="${window.UI.esc(c.key)}"${wStyle} title="Clic para ordenar · Shift+clic orden múltiple"><span class="th-label-txt">${window.UI.esc(c.label)}${arrow}</span>${filterBtn}<span class="col-resize-handle" data-resize-key="${window.UI.esc(c.key)}" title="Ajustar ancho"></span></th>`;
               })
               .join('')}
           </tr>
@@ -1346,6 +1436,217 @@
       if (elOob) elOob.textContent = window.UI.num(live.out_of_budget_count, 0);
     },
 
+    closeExcelFilterPopover() {
+      const existing = document.getElementById('pm-excel-filter-popover');
+      if (existing) existing.remove();
+      if (this._excelOutsideHandler) {
+        document.removeEventListener('mousedown', this._excelOutsideHandler);
+        this._excelOutsideHandler = null;
+      }
+      if (this._excelKeyHandler) {
+        document.removeEventListener('keydown', this._excelKeyHandler);
+        this._excelKeyHandler = null;
+      }
+      if (this._excelResizeHandler) {
+        window.removeEventListener('resize', this._excelResizeHandler);
+        this._excelResizeHandler = null;
+      }
+      this._activeFilterKey = null;
+    },
+
+    openExcelFilterPopover(colKey, anchorBtn) {
+      if (this._activeFilterKey === colKey && document.getElementById('pm-excel-filter-popover')) {
+        this.closeExcelFilterPopover();
+        return;
+      }
+      this.closeExcelFilterPopover();
+      this._activeFilterKey = colKey;
+
+      const colMeta = this.getAllColumns().find((c) => c.key === colKey) || { key: colKey, label: colKey };
+      const isNum = colMeta.align === 'right' || colMeta.type === 'number' || colMeta.type === 'currency' || colMeta.type === 'percent';
+      const baseRows = this.getRowsFilteredIgnoringCol(colKey);
+
+      const countMap = new Map();
+      baseRows.forEach((r) => {
+        const seenInRow = new Set();
+        this.getFilterTokens(r, colKey).forEach((t) => {
+          if (seenInRow.has(t.token)) return;
+          seenInRow.add(t.token);
+          const prev = countMap.get(t.token);
+          if (prev) prev.count += 1;
+          else countMap.set(t.token, { token: t.token, label: t.label, sortNum: t.sortNum ?? null, count: 1 });
+        });
+      });
+
+      const allOpts = Array.from(countMap.values()).sort((a, b) => {
+        if (a.token === EMPTY_FILTER_TOKEN) return 1;
+        if (b.token === EMPTY_FILTER_TOKEN) return -1;
+        if (a.sortNum !== null && b.sortNum !== null) return a.sortNum - b.sortNum;
+        return a.label.localeCompare(b.label, 'es-MX', { numeric: true });
+      });
+
+      const curFilter = this.state.colFilters[colKey];
+      const curText = typeof curFilter === 'string' ? curFilter : ((curFilter && curFilter.text) || '');
+      const selectedSet =
+        curFilter && curFilter.values instanceof Set
+          ? new Set(curFilter.values)
+          : new Set(allOpts.map((o) => o.token));
+
+      const sortEntry = this.state.sort.find((x) => x.key === colKey);
+      const ascLbl = isNum ? 'Menor → Mayor' : 'Ordenar A → Z';
+      const descLbl = isNum ? 'Mayor → Menor' : 'Ordenar Z → A';
+
+      const pop = document.createElement('div');
+      pop.id = 'pm-excel-filter-popover';
+      pop.className = 'pm-excel-popover';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', `Filtro ${colMeta.label}`);
+      pop.innerHTML = `
+        <div class="pm-excel-pop-head">
+          <span class="pm-excel-pop-title">${window.UI.esc(colMeta.label)}</span>
+          <button type="button" class="icon-btn js-xf-close" aria-label="Cerrar">✕</button>
+        </div>
+        <div class="pm-excel-sort-row">
+          <button type="button" class="pm-excel-sort-btn ${sortEntry && sortEntry.dir === 'asc' ? 'is-active' : ''}" data-dir="asc">${ascLbl}</button>
+          <button type="button" class="pm-excel-sort-btn ${sortEntry && sortEntry.dir === 'desc' ? 'is-active' : ''}" data-dir="desc">${descLbl}</button>
+        </div>
+        <input type="text" class="pm-excel-search" id="pm-xf-search" value="${window.UI.esc(curText)}" placeholder="Buscar en ${window.UI.esc(colMeta.label)}..." autocomplete="off">
+        <div class="pm-excel-quick-row">
+          <div class="row-gap">
+            <button type="button" class="pm-excel-link-btn" id="pm-xf-all">Seleccionar todo</button>
+            <span>·</span>
+            <button type="button" class="pm-excel-link-btn" id="pm-xf-none">Borrar</button>
+          </div>
+          <span id="pm-xf-count" class="muted"></span>
+        </div>
+        <div class="pm-excel-list" id="pm-xf-list"></div>
+        <div class="pm-excel-pop-foot">
+          <button type="button" class="btn btn-xs" id="pm-xf-clear">Limpiar filtro</button>
+          <button type="button" class="btn btn-xs btn-primary" id="pm-xf-apply">Aplicar</button>
+        </div>
+      `;
+
+      document.body.appendChild(pop);
+
+      const rect = anchorBtn.getBoundingClientRect();
+      const popW = pop.offsetWidth || 280;
+      const popH = pop.offsetHeight || 360;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
+      const top = rect.bottom + 6 + popH > window.innerHeight - 8
+        ? Math.max(8, rect.top - popH - 6)
+        : rect.bottom + 6;
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+
+      const searchInp = pop.querySelector('#pm-xf-search');
+      const listEl = pop.querySelector('#pm-xf-list');
+      const countEl = pop.querySelector('#pm-xf-count');
+
+      let visibleOpts = allOpts;
+      const renderList = () => {
+        const q = this.normFilterText(searchInp.value);
+        visibleOpts = q
+          ? allOpts.filter((o) => this.normFilterText(o.label).includes(q))
+          : allOpts;
+        const shown = visibleOpts.slice(0, 300);
+        if (!shown.length) {
+          listEl.innerHTML = '<div class="muted" style="padding:8px;text-align:center;">Sin coincidencias</div>';
+        } else {
+          listEl.innerHTML = shown
+            .map(
+              (o) => `<label class="pm-excel-opt">
+                <input type="checkbox" class="js-xf-chk" value="${window.UI.esc(o.token)}" ${selectedSet.has(o.token) ? 'checked' : ''}>
+                <span class="pm-excel-opt-lbl" title="${window.UI.esc(o.label)}">${window.UI.esc(o.label)}</span>
+                <span class="pm-excel-opt-cnt">(${o.count})</span>
+              </label>`
+            )
+            .join('');
+        }
+        const checkedVis = visibleOpts.filter((o) => selectedSet.has(o.token)).length;
+        countEl.textContent = `${checkedVis}/${visibleOpts.length}`;
+      };
+
+      renderList();
+
+      listEl.addEventListener('change', (e) => {
+        const chk = e.target.closest('.js-xf-chk');
+        if (!chk) return;
+        if (chk.checked) selectedSet.add(chk.value);
+        else selectedSet.delete(chk.value);
+        const checkedVis = visibleOpts.filter((o) => selectedSet.has(o.token)).length;
+        countEl.textContent = `${checkedVis}/${visibleOpts.length}`;
+      });
+
+      let sTimer = null;
+      searchInp.addEventListener('input', () => {
+        if (sTimer) clearTimeout(sTimer);
+        sTimer = setTimeout(renderList, 120);
+      });
+
+      const applyFilter = () => {
+        const q = searchInp.value.trim();
+        const allSelectedNow = allOpts.length > 0 && allOpts.every((o) => selectedSet.has(o.token));
+        if (!q && allSelectedNow) {
+          delete this.state.colFilters[colKey];
+        } else {
+          this.state.colFilters[colKey] = {
+            text: q,
+            values: allSelectedNow ? null : new Set(selectedSet),
+          };
+        }
+        this.closeExcelFilterPopover();
+        this.refreshTableOnly();
+      };
+
+      searchInp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          applyFilter();
+        }
+      });
+
+      pop.querySelector('.js-xf-close').addEventListener('click', () => this.closeExcelFilterPopover());
+      pop.querySelector('#pm-xf-all').addEventListener('click', () => {
+        visibleOpts.forEach((o) => selectedSet.add(o.token));
+        renderList();
+      });
+      pop.querySelector('#pm-xf-none').addEventListener('click', () => {
+        visibleOpts.forEach((o) => selectedSet.delete(o.token));
+        renderList();
+      });
+      pop.querySelector('#pm-xf-clear').addEventListener('click', () => {
+        delete this.state.colFilters[colKey];
+        this.closeExcelFilterPopover();
+        this.refreshTableOnly();
+      });
+      pop.querySelector('#pm-xf-apply').addEventListener('click', applyFilter);
+
+      pop.querySelectorAll('.pm-excel-sort-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.state.sort = [{ key: colKey, dir: btn.getAttribute('data-dir') }];
+          this.closeExcelFilterPopover();
+          this.refreshTableOnly();
+        });
+      });
+
+      this._excelOutsideHandler = (e) => {
+        if (!pop.contains(e.target) && !e.target.closest('.th-filter-btn')) {
+          this.closeExcelFilterPopover();
+        }
+      };
+      this._excelKeyHandler = (e) => {
+        if (e.key === 'Escape') this.closeExcelFilterPopover();
+      };
+      this._excelResizeHandler = () => this.closeExcelFilterPopover();
+
+      setTimeout(() => {
+        document.addEventListener('mousedown', this._excelOutsideHandler);
+        document.addEventListener('keydown', this._excelKeyHandler);
+        window.addEventListener('resize', this._excelResizeHandler);
+      }, 0);
+      searchInp.focus();
+    },
+
     /** Delegación única de eventos sobre #pm-table-wrap (cero listeners por fila/celda) */
     bindDelegatedTableEvents(wrap) {
       if (wrap.dataset.delegated === '1') return;
@@ -1353,14 +1654,9 @@
       const canHover = window.App.canHoverPointer();
       const isTouch = !canHover;
 
-      wrap.addEventListener('input', (e) => {
-        const inp = e.target.closest('.js-col-filter');
-        if (!inp) return;
-        const k = inp.getAttribute('data-col-key');
-        this.state.colFilters[k] = inp.value;
-        if (this.state.colFilterTimer) clearTimeout(this.state.colFilterTimer);
-        this.state.colFilterTimer = setTimeout(() => this.refreshTableOnly(), 160);
-      });
+      wrap.addEventListener('scroll', () => {
+        if (this._activeFilterKey) this.closeExcelFilterPopover();
+      }, { passive: true });
 
       wrap.addEventListener('change', (e) => {
         const selAll = e.target.closest('#pm-select-all');
@@ -1438,6 +1734,13 @@
 
       wrap.addEventListener('click', async (e) => {
         if (this._justResized || e.target.closest('.col-resize-handle')) return;
+        const fBtn = e.target.closest('.th-filter-btn');
+        if (fBtn) {
+          e.stopPropagation();
+          const fk = fBtn.getAttribute('data-filter-key');
+          if (fk) this.openExcelFilterPopover(fk, fBtn);
+          return;
+        }
         const th = e.target.closest('thead tr.col-row th[data-sort-key]');
         if (th) {
           const key = th.getAttribute('data-sort-key');
@@ -1655,19 +1958,19 @@
       const ids = Array.from(this.state.selectedIds);
       if (!ids.length) return;
       const role = window.App.state.user && window.App.state.user.role;
-      const fields =
-        role === 'gerente_comercial'
-          ? [
-              { k: 'status', l: 'Estatus' },
-              { k: 'format', l: 'Formato de tienda' },
-              { k: 'city', l: 'Ciudad' },
-              { k: 'is_top_manual', l: 'Top fijado a mano' },
-            ]
-          : [
-              { k: 'supplier_cost', l: 'Costo proveedor sin IVA' },
-              { k: 'cbm', l: 'CBM' },
-              { k: 'production_days', l: 'Días de producción' },
-            ];
+      const allProtected = [
+        { k: 'status', sec: 'status', l: 'Estatus', roles: ['gerente_comercial'] },
+        { k: 'format', sec: 'allowed_formats_json', l: 'Formato de tienda', roles: ['gerente_comercial'] },
+        { k: 'city', sec: 'allowed_cities_json', l: 'Ciudad', roles: ['gerente_comercial'] },
+        { k: 'is_top_manual', sec: 'is_top_manual', l: 'Top fijado a mano', roles: ['gerente_comercial'] },
+        { k: 'supplier_cost', sec: 'cost', l: 'Costo proveedor sin IVA', roles: ['compras'] },
+        { k: 'cbm', sec: 'cbm', l: 'CBM', roles: ['compras'] },
+        { k: 'production_days', sec: 'production_days', l: 'Días de producción', roles: ['compras'] },
+      ];
+      const fields = allProtected.filter(
+        (f) => window.App.hasFieldEdit(f.sec) || f.roles.includes(role)
+      );
+      if (!fields.length) return;
 
       window.App.openModal({
         title: `Edición en bloque (${ids.length} productos)`,

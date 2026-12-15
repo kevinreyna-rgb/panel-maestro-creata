@@ -1372,7 +1372,7 @@ def get_product_detail(conn: sqlite3.Connection, product_id: int) -> Optional[Di
                 """
                 SELECT er.store_id, COUNT(*) AS cnt
                 FROM exhibition_reservations er
-                JOIN products p ON p.id = er.product_id
+                JOIN products p ON p.id = er.enter_product_id
                 WHERE er.status = 'apartado' AND p.category = ?
                 GROUP BY er.store_id
                 """,

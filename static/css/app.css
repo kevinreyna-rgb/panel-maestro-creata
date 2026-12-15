@@ -1923,6 +1923,14 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
 .floor-card-body,
 .kv-item,
 .field-group,
+.topbar-left,
+.user-meta,
+.prod-identity {
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
 .topbar-right {
   display: flex;
   align-items: center;
@@ -1963,14 +1971,6 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
 .driver-popover-description {
   color: #374151 !important;
   line-height: 1.45 !important;
-}
-
-.topbar-left,
-.user-meta,
-.prod-identity {
-  min-width: 0;
-  overflow-wrap: break-word;
-  word-break: normal;
 }
 
 .pm-table td:not(.num):not(.money),

@@ -18,6 +18,7 @@
 
   const FICHA_SCRIPT = '/static/js/views/ficha_producto.js';
   const TOUR_SCRIPT = '/static/js/tour.js';
+  const TOUR_ENABLED = false;
 
   const App = {
     state: {
@@ -83,6 +84,7 @@
     },
 
     async startTour({ manual = true } = {}) {
+      if (!TOUR_ENABLED) return;
       try {
         const tour = await this.ensureTourLoaded();
         if (tour) await tour.start(this.state.currentSpace, { manual });
@@ -92,7 +94,7 @@
     },
 
     scheduleAutoTour(space, navToken) {
-      if (!this.state.user) return;
+      if (!TOUR_ENABLED || !this.state.user) return;
       const seenSrv = this.state.user.tour_state && this.state.user.tour_state.seen && this.state.user.tour_state.seen[space];
       if (seenSrv) return;
       try {

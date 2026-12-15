@@ -336,9 +336,9 @@
                           (it) => `<tr>
                             <td>
                               <div class="row-gap">
-                                ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id)}
+                                ${window.UI.dualPhotos(it.photo_product_url, it.photo_finish_url, it.name, it.product_id || it.id, { hideFinish: true })}
                                 <div>
-                                  <button type="button" class="prod-name-btn js-lib-prod" data-pid="${window.UI.esc(it.product_id || it.id)}">${window.UI.esc(it.name)}</button>
+                                  <button type="button" class="prod-name-btn js-lib-prod js-name-trigger" data-pid="${window.UI.esc(it.product_id || it.id)}" data-product-id="${window.UI.esc(it.product_id || it.id)}">${window.UI.esc(it.name)}</button>
                                   <div class="prod-sku">${window.UI.esc(it.sku || '')}</div>
                                 </div>
                               </div>
@@ -365,6 +365,8 @@
       el.querySelectorAll('.js-lib-prod').forEach((b) => {
         b.addEventListener('click', () => window.App.openProductDrawer(b.getAttribute('data-pid'), []));
       });
+      const libMap = new Map(list.map((it) => [String(it.product_id || it.id), Object.assign({ id: it.product_id || it.id }, it)]));
+      window.App.bindQuickViewHover(el, libMap);
     },
 
     renderPagos(el, calendar) {
@@ -512,7 +514,7 @@
                         <td>${window.UI.esc(l.supplier_name || '')}</td>
                         <td>
                           <div class="row-gap">
-                            ${window.UI.dualPhotos(l.photo_product_url, l.photo_finish_url, l.product_name || l.name, l.product_id)}
+                            ${window.UI.dualPhotos(l.photo_product_url, l.photo_finish_url, l.product_name || l.name, l.product_id, { hideFinish: true })}
                             <div>
                               <strong>${window.UI.esc(l.product_name || l.name)}</strong>
                               <div class="prod-sku">${window.UI.esc(l.sku || '')}</div>
@@ -592,6 +594,8 @@
       if (btnApp) btnApp.addEventListener('click', () => runDecision('aprobar'));
       if (btnAdj) btnAdj.addEventListener('click', () => runDecision('ajustar'));
       if (btnRej) btnRej.addEventListener('click', () => runDecision('rechazar'));
+      const lineMap = new Map(lines.map((l) => [String(l.product_id || l.id), Object.assign({ id: l.product_id || l.id, name: l.product_name || l.name }, l)]));
+      window.App.bindQuickViewHover(el, lineMap);
     },
   };
 

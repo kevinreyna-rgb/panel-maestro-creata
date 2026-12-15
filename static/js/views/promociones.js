@@ -509,6 +509,8 @@
           }
         });
       });
+      const rezMap = new Map(rows.map((r) => [String(r.product_id || r.id), Object.assign({ id: r.product_id || r.id }, r)]));
+      window.App.bindQuickViewHover(el, rezMap);
     },
 
     renderCalendario(el, calendar) {

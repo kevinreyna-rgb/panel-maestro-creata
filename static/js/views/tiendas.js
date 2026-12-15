@@ -361,6 +361,8 @@
       el.querySelectorAll('.js-st-open').forEach((b) => {
         b.addEventListener('click', () => window.App.openProductDrawer(b.getAttribute('data-pid'), []));
       });
+      const floorMap = new Map(myFloor.map((p) => [String(p.product_id || p.id), Object.assign({ id: p.product_id || p.id }, p)]));
+      window.App.bindQuickViewHover(el, floorMap);
 
       const putBtn = el.querySelector('#btn-put-on-floor');
       if (putBtn) {

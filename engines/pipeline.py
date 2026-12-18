@@ -305,7 +305,7 @@ def _load_shared_data(conn: sqlite3.Connection) -> Dict[str, Any]:
             FROM purchase_order_lines pol
             JOIN purchase_orders po ON po.id = pol.po_id
             JOIN suppliers s ON s.id = po.supplier_id
-            WHERE po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+            WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
             ORDER BY po.current_promised_date ASC
             """
         ).fetchall()
@@ -1159,7 +1159,7 @@ def get_product_detail(conn: sqlite3.Connection, product_id: int) -> Optional[Di
             FROM purchase_order_lines pol
             JOIN purchase_orders po ON po.id = pol.po_id
             JOIN suppliers s ON s.id = po.supplier_id
-            WHERE pol.product_id = ? AND po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+            WHERE pol.product_id = ? AND po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
             ORDER BY po.current_promised_date ASC
             """,
             (product_id,),

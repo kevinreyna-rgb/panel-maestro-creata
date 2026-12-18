@@ -20,6 +20,7 @@
 
   const TABS = [
     { id: 'panel_maestro', label: 'Panel maestro' },
+    { id: 'sesion_compra', label: 'Sesión de compra' },
     { id: 'candidatos', label: 'Candidatos y nuevos' },
     { id: 'rezagados', label: 'Rezagados' },
     { id: 'bajas', label: 'Bajas' },
@@ -264,6 +265,11 @@
     },
 
     async loadData(forceFresh) {
+      if (this.state.tab === 'sesion_compra') {
+        this.renderTopbarActions();
+        this.renderAll();
+        return;
+      }
       const reqParams = { tab: this.state.tab };
       if (this.state.category) reqParams.category = this.state.category;
       if (this.state.supplier) reqParams.supplier = this.state.supplier;
@@ -389,15 +395,21 @@
 
       window.App.setTopbarActions(
         `
-          ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-submit-proposal" title="Genera una propuesta de pedido con las cantidades capturadas">Enviar a aprobación</button>' : ''}
+          ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-open-session" title="Abre la sesión de compra por categoría con selección explícita">Abrir sesión</button>' : ''}
           ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product" title="Registra un nuevo producto en el catálogo">Alta de producto</button>' : ''}
           <button type="button" class="btn btn-sm" id="pm-undo-btn" title="Revierte el último cambio normal de esta sesión" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
           ${isOwner ? '<button type="button" class="btn btn-sm" id="pm-sync-photos" title="Actualiza el índice de fotos de productos y telas">Refrescar fotos</button>' : ''}
           ${!isStore ? '<button type="button" class="btn btn-sm" id="pm-export-excel" title="Descarga la tabla filtrada actual en Excel">Exportar a Excel</button>' : ''}
         `,
         (el) => {
-          const sub = el.querySelector('#pm-submit-proposal');
-          if (sub) sub.addEventListener('click', () => this.submitProposalFlow());
+          const openSess = el.querySelector('#pm-open-session');
+          if (openSess) {
+            openSess.addEventListener('click', () => {
+              this.state.tab = 'sesion_compra';
+              this.renderTopbarActions();
+              this.renderAll();
+            });
+          }
           const nw = el.querySelector('#pm-new-product');
           if (nw) nw.addEventListener('click', () => this.openNewProductModal());
           const undo = el.querySelector('#pm-undo-btn');
@@ -634,6 +646,48 @@
       if (!container) return;
 
       const isStore = window.App.isStoreManager();
+      const canSeePurchaseTab = window.App.hasRole(['compras', 'direccion', 'gerente_comercial', 'administrador']);
+      const visibleTabs = TABS.filter((t) => t.id !== 'sesion_compra' || canSeePurchaseTab);
+      if (this.state.tab === 'sesion_compra' && !canSeePurchaseTab) {
+        this.state.tab = 'panel_maestro';
+      }
+
+      if (this.state.tab === 'sesion_compra') {
+        container.innerHTML = `
+          <div class="tabs-bar" id="pm-tabs">
+            ${visibleTabs.map(
+              (t) => `<button type="button" class="tab-btn ${this.state.tab === t.id ? 'active' : ''}" data-tab="${t.id}">${window.UI.esc(t.label)}</button>`
+            ).join('')}
+          </div>
+          <div id="pm-sesion-host"></div>
+        `;
+        container.querySelectorAll('#pm-tabs .tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            this.state.tab = btn.getAttribute('data-tab');
+            this.state.page = 1;
+            this.state.selectedIds.clear();
+            this.loadData();
+          });
+        });
+        const host = container.querySelector('#pm-sesion-host');
+        const mountSesion = () => {
+          if (window.SesionCompraView && host) {
+            window.SesionCompraView.mount(host, { category: this.state.category || '' });
+          }
+        };
+        if (window.SesionCompraView) {
+          mountSesion();
+        } else {
+          host.innerHTML = window.UI.skeleton('table');
+          window.App.loadScript('/static/js/views/sesion_compra.js')
+            .then(mountSesion)
+            .catch((err) => {
+              host.innerHTML = `<div class="empty-state"><div class="empty-state-title">${window.UI.esc(err.message)}</div></div>`;
+            });
+        }
+        return;
+      }
+
       const rows = this.getFilteredSortedRows();
       const live = this.computeLiveTopBar(rows);
       const fo = this.state.filterOptions || {};
@@ -648,7 +702,7 @@
       // Construir barra de pestañas + barra viva + filtros + tabla
       container.innerHTML = `
         <div class="tabs-bar" id="pm-tabs">
-          ${TABS.map(
+          ${visibleTabs.map(
             (t) => `<button type="button" class="tab-btn ${this.state.tab === t.id ? 'active' : ''}" data-tab="${t.id}">${window.UI.esc(t.label)}</button>`
           ).join('')}
         </div>

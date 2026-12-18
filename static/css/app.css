@@ -2452,3 +2452,73 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
   color: var(--green);
   border-color: var(--green-border);
 }
+
+/* ==========================================================================
+   Sesión de compra por categoría (barra fija en vivo, fila activa y edición)
+   ========================================================================== */
+
+.ps-row-active {
+  background: var(--accent-soft) !important;
+  outline: 2px solid var(--accent-border);
+  outline-offset: -2px;
+}
+
+.ps-qty-edited {
+  background: var(--edited-bg) !important;
+  border-color: var(--edited-border) !important;
+}
+
+.ps-sticky-bar {
+  position: fixed;
+  left: var(--sidebar-w);
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  background: var(--bg-surface);
+  border-top: 2px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  padding: 10px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ps-sticky-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ps-supplier-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ps-sup-chip {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  font-size: 0.78rem;
+}
+
+.ps-meta-note {
+  font-size: 0.72rem;
+}
+
+.ps-warn-note {
+  color: var(--amber);
+  font-size: 0.72rem;
+  white-space: normal;
+  max-width: 170px;
+}
+
+@media (max-width: 960px) {
+  .ps-sticky-bar {
+    left: 0;
+    padding: 10px 12px;
+  }
+}

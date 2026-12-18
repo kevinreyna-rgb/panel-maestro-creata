@@ -45,12 +45,29 @@ class OdooAdapter:
         }
 
     def _next_ref(self, conn: sqlite3.Connection, prefix: str) -> str:
-        row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM sandbox_odoo_documents WHERE external_ref LIKE ?",
-            (f"SANDBOX-{prefix}-%",),
+        full_prefix = f"SANDBOX-{prefix}-"
+        start_idx = len(full_prefix) + 1
+        row_doc = conn.execute(
+            """
+            SELECT COALESCE(MAX(CAST(SUBSTR(external_ref, ?) AS INTEGER)), 0) AS max_seq
+            FROM sandbox_odoo_documents
+            WHERE external_ref LIKE ?
+            """,
+            (start_idx, f"{full_prefix}%"),
         ).fetchone()
-        seq = int(row["cnt"] or 0) + 1
-        return f"SANDBOX-{prefix}-{seq:04d}"
+        max_seq = int(row_doc["max_seq"] or 0) if row_doc else 0
+        if prefix == "RFQ":
+            row_po = conn.execute(
+                """
+                SELECT COALESCE(MAX(CAST(SUBSTR(po_number, ?) AS INTEGER)), 0) AS max_seq
+                FROM purchase_orders
+                WHERE po_number LIKE ?
+                """,
+                (start_idx, f"{full_prefix}%"),
+            ).fetchone()
+            if row_po:
+                max_seq = max(max_seq, int(row_po["max_seq"] or 0))
+        return f"{full_prefix}{max_seq + 1:04d}"
 
     def _log_sandbox_doc(
         self,
@@ -106,8 +123,13 @@ class OdooAdapter:
         approved_lines: List[Dict[str, Any]],
         created_by: str,
         on_behalf_of: Optional[str] = None,
+        po_status: str = "open",
+        session_id: Optional[int] = None,
+        category: str = "",
+        cut_window_days_by_supplier: Optional[Dict[int, int]] = None,
+        merge_targets_by_supplier: Optional[Dict[int, int]] = None,
     ) -> List[Dict[str, Any]]:
-        """Crea 1 RFQ borrador por proveedor en modo sandbox y refleja la OC como 'open'."""
+        """Crea 1 RFQ borrador por proveedor (o fusiona en una OC borrador dentro de la ventana de corte)."""
         by_supplier: Dict[int, List[Dict[str, Any]]] = {}
         for line in approved_lines:
             qty = float(line.get("approved_qty") or 0)
@@ -118,8 +140,27 @@ class OdooAdapter:
         created_docs: List[Dict[str, Any]] = []
         today = today_iso()
         base_dt = datetime.strptime(today, "%Y-%m-%d")
+        cut_map = cut_window_days_by_supplier or {}
+        merge_map = merge_targets_by_supplier or {}
 
         for supplier_id, lines in by_supplier.items():
+            # Si Dirección autorizó fusionar en una OC en borrador existente del mismo proveedor
+            target_po_id = merge_map.get(supplier_id)
+            if target_po_id:
+                merged_doc = self.merge_into_draft_rfq(
+                    conn,
+                    target_po_id=int(target_po_id),
+                    proposal_id=proposal_id,
+                    approved_lines=lines,
+                    created_by=created_by,
+                    on_behalf_of=on_behalf_of,
+                    session_id=session_id,
+                    category=category,
+                )
+                if merged_doc is not None:
+                    created_docs.append(merged_doc)
+                    continue
+
             sup = conn.execute("SELECT * FROM suppliers WHERE id = ?", (supplier_id,)).fetchone()
             sup_name = sup["name"] if sup else f"Proveedor #{supplier_id}"
             lead_days = int(
@@ -133,12 +174,18 @@ class OdooAdapter:
                 )
             )
             promised_date = (base_dt + timedelta(days=lead_days)).strftime("%Y-%m-%d")
+            win_days = max(0, int(cut_map.get(supplier_id, 7)))
+            cut_until = (base_dt + timedelta(days=win_days)).strftime("%Y-%m-%d")
             payload = {
                 "proposal_id": proposal_id,
+                "session_id": session_id,
+                "category": category,
                 "supplier_id": supplier_id,
                 "supplier_name": sup_name,
                 "order_date": today,
                 "promised_date": promised_date,
+                "cut_window_until": cut_until,
+                "po_status": po_status,
                 "lines": [
                     {
                         "product_id": l["product_id"],
@@ -151,16 +198,20 @@ class OdooAdapter:
                     for l in lines
                 ],
             }
+            cat_suffix = f" · {category}" if category else ""
+            sess_suffix = f" · Sesión #{session_id}" if session_id else ""
             doc = self._log_sandbox_doc(
                 conn,
                 doc_type="rfq_draft",
                 prefix="RFQ",
-                summary=f"Solicitud de cotización borrador para {sup_name} ({len(lines)} líneas, llegada est. {promised_date})",
+                summary=f"Solicitud de cotización borrador para {sup_name}{cat_suffix}{sess_suffix} ({len(lines)} líneas, llegada est. {promised_date})",
                 payload=payload,
                 created_by=created_by,
                 on_behalf_of=on_behalf_of,
             )
             rfq_ref = doc["external_ref"]
+            effective_status = po_status if po_status in ("draft", "open") else "open"
+            now_ts = now_iso()
 
             # Crear OC en tabla local `purchase_orders` para que se refleje como "por llegar"
             po_cur = conn.execute(
@@ -168,8 +219,9 @@ class OdooAdapter:
                 INSERT INTO purchase_orders (
                     po_number, supplier_id, order_date, original_promised_date,
                     current_promised_date, status, is_for_customer_order,
-                    odoo_rfq_ref, notes, created_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, 'open', 0, ?, ?, ?, ?)
+                    odoo_rfq_ref, po_origin_env, cut_window_until, session_id, category,
+                    notes, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rfq_ref,
@@ -177,10 +229,15 @@ class OdooAdapter:
                     today,
                     promised_date,
                     promised_date,
+                    effective_status,
                     rfq_ref,
-                    f"Generada en modo sandbox desde propuesta #{proposal_id}",
+                    self.mode,
+                    cut_until,
+                    session_id,
+                    category or "",
+                    f"Generada en modo {self.mode} desde propuesta #{proposal_id}{sess_suffix}{cat_suffix}",
                     created_by,
-                    now_iso(),
+                    now_ts,
                 ),
             )
             po_id = int(po_cur.lastrowid)
@@ -191,10 +248,12 @@ class OdooAdapter:
                     comment, created_by, created_at
                 ) VALUES (?, 'created', NULL, ?, ?, ?, ?)
                 """,
-                (po_id, promised_date, f"RFQ borrador {rfq_ref} creada en sandbox", created_by, now_iso()),
+                (po_id, promised_date, f"RFQ borrador {rfq_ref} creada en {self.mode}{sess_suffix}{cat_suffix}", created_by, now_ts),
             )
+            subtotal_no_iva = 0.0
+            po_line_map: Dict[int, int] = {}
             for l in lines:
-                conn.execute(
+                pol_cur = conn.execute(
                     """
                     INSERT INTO purchase_order_lines (
                         po_id, product_id, qty_ordered, qty_received, unit_cost,
@@ -212,10 +271,27 @@ class OdooAdapter:
                         l.get("exit_product_id"),
                     ),
                 )
+                po_line_id = int(pol_cur.lastrowid)
+                subtotal_no_iva += float(l["approved_qty"]) * float(l["unit_cost"] or 0.0)
                 if l.get("id"):
+                    po_line_map[int(l["id"])] = po_line_id
                     conn.execute(
-                        "UPDATE order_proposal_lines SET odoo_rfq_ref = ?, line_status = 'creada_en_odoo' WHERE id = ?",
-                        (rfq_ref, l["id"]),
+                        """
+                        UPDATE order_proposal_lines
+                        SET odoo_rfq_ref = ?, po_id = ?, po_line_id = ?, line_status = 'creada_en_odoo'
+                        WHERE id = ?
+                        """,
+                        (rfq_ref, po_id, po_line_id, l["id"]),
+                    )
+                if l.get("session_line_id"):
+                    conn.execute(
+                        """
+                        UPDATE purchase_session_lines
+                        SET state = 'oc_borrador', po_id = ?, po_line_id = ?, odoo_ref = ?,
+                            updated_by = ?, updated_at = ?, version = version + 1
+                        WHERE id = ?
+                        """,
+                        (po_id, po_line_id, rfq_ref, created_by, now_ts, l["session_line_id"]),
                     )
                 if l.get("is_exhibition_line") and l.get("target_store_id"):
                     prod_row = conn.execute("SELECT category FROM products WHERE id = ?", (l["product_id"],)).fetchone()
@@ -232,12 +308,270 @@ class OdooAdapter:
                             l["product_id"],
                             l.get("exit_product_id"),
                             l.get("id"),
-                            now_iso(),
+                            now_ts,
                         ),
                     )
+            conn.execute(
+                """
+                INSERT INTO purchase_order_sources (
+                    po_id, proposal_id, session_id, category, lines_count,
+                    subtotal_no_iva, added_by, added_at, approved_by, approved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    po_id,
+                    proposal_id,
+                    session_id,
+                    category or "",
+                    len(lines),
+                    round(subtotal_no_iva, 2),
+                    created_by,
+                    now_ts,
+                    created_by,
+                    now_ts,
+                ),
+            )
             doc["po_id"] = po_id
+            doc["supplier_id"] = supplier_id
+            doc["merged"] = False
+            doc["po_line_map"] = po_line_map
             created_docs.append(doc)
         return created_docs
+
+    def merge_into_draft_rfq(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        target_po_id: int,
+        proposal_id: int,
+        approved_lines: List[Dict[str, Any]],
+        created_by: str,
+        on_behalf_of: Optional[str] = None,
+        session_id: Optional[int] = None,
+        category: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Suma líneas aprobadas de otra categoría a una OC en borrador abierta dentro de su ventana de corte."""
+        po = conn.execute(
+            "SELECT * FROM purchase_orders WHERE id = ?",
+            (int(target_po_id),),
+        ).fetchone()
+        if not po or po["status"] != "draft" or not approved_lines:
+            return None
+        if int(po["supplier_id"]) != int(approved_lines[0]["supplier_id"]):
+            return None
+        today = today_iso()
+        if po["cut_window_until"] and today > str(po["cut_window_until"]):
+            return None
+
+        supplier_id = int(po["supplier_id"])
+        rfq_ref = po["odoo_rfq_ref"] or po["po_number"]
+        now_ts = now_iso()
+        sup = conn.execute("SELECT name FROM suppliers WHERE id = ?", (supplier_id,)).fetchone()
+        sup_name = sup["name"] if sup else f"Proveedor #{supplier_id}"
+
+        subtotal_no_iva = 0.0
+        po_line_map: Dict[int, int] = {}
+        for l in approved_lines:
+            if int(l["supplier_id"]) != supplier_id:
+                continue
+            pol_cur = conn.execute(
+                """
+                INSERT INTO purchase_order_lines (
+                    po_id, product_id, qty_ordered, qty_received, unit_cost,
+                    for_exhibition, target_store_id, replaces_exhibition_product_id,
+                    is_for_customer_order, line_status
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, 'open')
+                """,
+                (
+                    int(po["id"]),
+                    l["product_id"],
+                    float(l["approved_qty"]),
+                    float(l["unit_cost"]),
+                    1 if l.get("is_exhibition_line") else 0,
+                    l.get("target_store_id"),
+                    l.get("exit_product_id"),
+                ),
+            )
+            po_line_id = int(pol_cur.lastrowid)
+            subtotal_no_iva += float(l["approved_qty"]) * float(l["unit_cost"] or 0.0)
+            if l.get("id"):
+                po_line_map[int(l["id"])] = po_line_id
+                conn.execute(
+                    """
+                    UPDATE order_proposal_lines
+                    SET odoo_rfq_ref = ?, po_id = ?, po_line_id = ?, line_status = 'creada_en_odoo'
+                    WHERE id = ?
+                    """,
+                    (rfq_ref, int(po["id"]), po_line_id, l["id"]),
+                )
+            if l.get("session_line_id"):
+                conn.execute(
+                    """
+                    UPDATE purchase_session_lines
+                    SET state = 'oc_borrador', po_id = ?, po_line_id = ?, odoo_ref = ?,
+                        updated_by = ?, updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    """,
+                    (int(po["id"]), po_line_id, rfq_ref, created_by, now_ts, l["session_line_id"]),
+                )
+            if l.get("is_exhibition_line") and l.get("target_store_id"):
+                prod_row = conn.execute("SELECT category FROM products WHERE id = ?", (l["product_id"],)).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO exhibition_reservations (
+                        store_id, category, enter_product_id, exit_product_id,
+                        proposal_line_id, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'apartado', ?)
+                    """,
+                    (
+                        l["target_store_id"],
+                        prod_row["category"] if prod_row else "",
+                        l["product_id"],
+                        l.get("exit_product_id"),
+                        l.get("id"),
+                        now_ts,
+                    ),
+                )
+
+        existing_cats = [c.strip() for c in str(po["category"] or "").split(",") if c.strip()]
+        if category and category not in existing_cats:
+            existing_cats.append(category)
+        merged_cat_label = ", ".join(existing_cats)
+        note_append = f" | Sumada propuesta #{proposal_id} (Sesión #{session_id or '-'} · {category or 'General'})"
+        conn.execute(
+            "UPDATE purchase_orders SET category = ?, notes = COALESCE(notes, '') || ? WHERE id = ?",
+            (merged_cat_label, note_append, int(po["id"])),
+        )
+        conn.execute(
+            """
+            INSERT INTO purchase_order_history (
+                po_id, event_type, old_promised_date, new_promised_date,
+                comment, created_by, created_at
+            ) VALUES (?, 'merged', ?, ?, ?, ?, ?)
+            """,
+            (
+                int(po["id"]),
+                po["current_promised_date"],
+                po["current_promised_date"],
+                f"Sumadas {len(approved_lines)} líneas de {category or 'categoría'} (propuesta #{proposal_id}, sesión #{session_id or '-'}) a OC borrador {rfq_ref}",
+                created_by,
+                now_ts,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO purchase_order_sources (
+                po_id, proposal_id, session_id, category, lines_count,
+                subtotal_no_iva, added_by, added_at, approved_by, approved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(po["id"]),
+                proposal_id,
+                session_id,
+                category or "",
+                len(approved_lines),
+                round(subtotal_no_iva, 2),
+                created_by,
+                now_ts,
+                created_by,
+                now_ts,
+            ),
+        )
+        doc = self._log_sandbox_doc(
+            conn,
+            doc_type="rfq_draft_merge",
+            prefix="MRG",
+            summary=f"Líneas sumadas a OC borrador {rfq_ref} ({sup_name}, +{len(approved_lines)} líneas · {category})",
+            payload={
+                "target_po_id": int(po["id"]),
+                "target_rfq_ref": rfq_ref,
+                "proposal_id": proposal_id,
+                "session_id": session_id,
+                "category": category,
+                "supplier_id": supplier_id,
+                "lines": [
+                    {
+                        "product_id": l["product_id"],
+                        "sku": l.get("sku"),
+                        "qty": float(l["approved_qty"]),
+                        "unit_cost": float(l["unit_cost"]),
+                    }
+                    for l in approved_lines
+                ],
+            },
+            created_by=created_by,
+            on_behalf_of=on_behalf_of,
+        )
+        doc["po_id"] = int(po["id"])
+        doc["external_ref"] = rfq_ref
+        doc["supplier_id"] = supplier_id
+        doc["merged"] = True
+        doc["po_line_map"] = po_line_map
+        return doc
+
+    def confirm_draft_rfq(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        po_id: int,
+        confirmed_by: str,
+        reason: str = "",
+        on_behalf_of: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Confirma una OC en borrador (pasa de 'draft' a 'open' y actualiza líneas de sesión a 'oc_confirmada')."""
+        po = conn.execute("SELECT * FROM purchase_orders WHERE id = ?", (int(po_id),)).fetchone()
+        if not po:
+            from security import SecurityError
+            raise SecurityError(f"Orden de compra #{po_id} no encontrada.", status_code=404, code="not_found")
+        if po["status"] != "draft":
+            from security import SecurityError
+            raise SecurityError(
+                f"La OC {po['po_number']} no está en borrador (estado actual: {po['status']}).",
+                status_code=409,
+                code="invalid_po_status",
+            )
+        now_ts = now_iso()
+        conn.execute(
+            "UPDATE purchase_orders SET status = 'open', confirmed_at = ? WHERE id = ?",
+            (now_ts, int(po_id)),
+        )
+        conn.execute(
+            """
+            INSERT INTO purchase_order_history (
+                po_id, event_type, old_promised_date, new_promised_date,
+                comment, created_by, created_at
+            ) VALUES (?, 'confirmed', ?, ?, ?, ?, ?)
+            """,
+            (
+                int(po_id),
+                po["current_promised_date"],
+                po["current_promised_date"],
+                reason or f"OC {po['po_number']} confirmada",
+                confirmed_by,
+                now_ts,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE purchase_session_lines
+            SET state = 'oc_confirmada', updated_by = ?, updated_at = ?, version = version + 1
+            WHERE po_id = ? AND state = 'oc_borrador'
+            """,
+            (confirmed_by, now_ts, int(po_id)),
+        )
+        doc = self._log_sandbox_doc(
+            conn,
+            doc_type="rfq_confirm",
+            prefix="CNF",
+            summary=f"Confirmación de OC {po['po_number']}",
+            payload={"po_id": int(po_id), "po_number": po["po_number"], "reason": reason},
+            created_by=confirmed_by,
+            on_behalf_of=on_behalf_of,
+        )
+        doc["po_id"] = int(po_id)
+        doc["po_number"] = po["po_number"]
+        return doc
 
     # ------------------------------------------------------------------
     # 10.2 Reglas de lista de precios / Descuentos programados y dinámicos
@@ -420,6 +754,16 @@ class OdooAdapter:
             raise ValueError(f"Orden de compra #{po_id} no encontrada.")
         conn.execute("UPDATE purchase_orders SET status = 'cancelled' WHERE id = ?", (po_id,))
         conn.execute("UPDATE purchase_order_lines SET line_status = 'cancelled' WHERE po_id = ?", (po_id,))
+        # Liberar bloqueo anti-duplicidad de líneas de sesión ligadas a esta OC (Claude C6)
+        conn.execute(
+            """
+            UPDATE purchase_session_lines
+            SET state = 'descartado', reason_code = 'oc_cancelada',
+                reason_text = ?, updated_by = ?, updated_at = ?, version = version + 1
+            WHERE po_id = ? AND state IN ('oc_borrador', 'oc_confirmada')
+            """,
+            (f"OC {po['po_number']} cancelada: {reason}", created_by, now_iso(), po_id),
+        )
         conn.execute(
             """
             INSERT INTO purchase_order_history (

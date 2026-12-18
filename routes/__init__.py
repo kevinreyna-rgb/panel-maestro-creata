@@ -368,6 +368,7 @@ def register_blueprints(app: Flask) -> None:
     from .capture_api import capture_bp
     from .inventory_analysis_api import inventory_analysis_bp
     from .panel_api import panel_bp
+    from .purchase_sessions_api import purchase_sessions_bp
     from .workflows_api import workflows_bp
 
     app.teardown_appcontext(close_db)
@@ -386,3 +387,4 @@ def register_blueprints(app: Flask) -> None:
     app.register_blueprint(admin_bp)
     app.register_blueprint(capture_bp)
     app.register_blueprint(inventory_analysis_bp)
+    app.register_blueprint(purchase_sessions_bp)

@@ -22,6 +22,10 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DEFAULT_DB_PATH = Path(os.environ.get("PANEL_MAESTRO_DB_PATH", str(DATA_DIR / "panel_maestro.db")))
 
+# Estados de OC que cuentan como comprometidas / por llegar (incluye borrador para evitar doble compra)
+COMMITTED_PO_STATUSES = ("draft", "open", "partial")
+COMMITTED_PO_STATUSES_SQL = "('draft', 'open', 'partial')"
+
 _THREAD_LOCAL = threading.local()
 _TEMP_DIR_PREFIX = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
 
@@ -469,6 +473,11 @@ CREATE TABLE IF NOT EXISTS purchase_orders (
         CHECK (status IN ('draft', 'open', 'partial', 'received', 'cancelled')),
     is_for_customer_order INTEGER NOT NULL DEFAULT 0,
     odoo_rfq_ref TEXT,
+    po_origin_env TEXT NOT NULL DEFAULT 'sandbox',
+    cut_window_until TEXT,
+    confirmed_at TEXT,
+    session_id INTEGER,
+    category TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT 'sistema',
     created_at TEXT NOT NULL
@@ -496,7 +505,7 @@ CREATE TABLE IF NOT EXISTS purchase_order_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     po_id INTEGER NOT NULL REFERENCES purchase_orders(id),
     event_type TEXT NOT NULL CHECK (
-        event_type IN ('created', 'date_change', 'contact_comment', 'cancel', 'request_date')
+        event_type IN ('created', 'date_change', 'contact_comment', 'cancel', 'request_date', 'merged', 'confirmed')
     ),
     old_promised_date TEXT,
     new_promised_date TEXT,
@@ -608,13 +617,13 @@ CREATE TABLE IF NOT EXISTS parameters (
     UNIQUE(param_key, scope_type, scope_value)
 );
 
--- 19. Pedidos propuestos (flujo 10.1)
+-- 19. Pedidos propuestos (flujo 10.1 + Complemento Sesión de Compra)
 CREATE TABLE IF NOT EXISTS order_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cycle_name TEXT NOT NULL,
     category TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'borrador'
-        CHECK (status IN ('borrador', 'enviado', 'aprobado', 'parcial', 'rechazado', 'creado_en_odoo')),
+        CHECK (status IN ('borrador', 'enviado', 'devuelto', 'aprobado', 'parcial', 'rechazado', 'creado_en_odoo')),
     submitted_by TEXT,
     submitted_at TEXT,
     decided_by TEXT,
@@ -624,6 +633,14 @@ CREATE TABLE IF NOT EXISTS order_proposals (
     total_cost_landed REAL NOT NULL DEFAULT 0.0,
     total_cbm REAL NOT NULL DEFAULT 0.0,
     out_of_budget_lines_count INTEGER NOT NULL DEFAULT 0,
+    session_id INTEGER,
+    merge_target_po_id INTEGER REFERENCES purchase_orders(id),
+    return_comment TEXT NOT NULL DEFAULT '',
+    returned_by TEXT,
+    returned_at TEXT,
+    budget_override_by TEXT,
+    budget_override_reason TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -636,6 +653,8 @@ CREATE TABLE IF NOT EXISTS order_proposal_lines (
     requested_qty REAL NOT NULL DEFAULT 0.0,
     approved_qty REAL,
     unit_cost REAL NOT NULL DEFAULT 0.0,
+    unit_cost_with_iva REAL NOT NULL DEFAULT 0.0,
+    iva_rate_applied REAL NOT NULL DEFAULT 0.16,
     landed_unit_cost REAL NOT NULL DEFAULT 0.0,
     cbm_total REAL NOT NULL DEFAULT 0.0,
     is_exhibition_line INTEGER NOT NULL DEFAULT 0,
@@ -643,10 +662,13 @@ CREATE TABLE IF NOT EXISTS order_proposal_lines (
     exit_product_id INTEGER REFERENCES products(id),
     is_out_of_budget INTEGER NOT NULL DEFAULT 0,
     line_status TEXT NOT NULL DEFAULT 'pendiente'
-        CHECK (line_status IN ('pendiente', 'aprobada', 'ajustada', 'rechazada', 'creada_en_odoo')),
+        CHECK (line_status IN ('pendiente', 'aprobada', 'ajustada', 'rechazada', 'devuelta', 'creada_en_odoo')),
     line_reason TEXT NOT NULL DEFAULT '',
     edited_by TEXT,
     edited_at TEXT,
+    session_line_id INTEGER,
+    po_id INTEGER REFERENCES purchase_orders(id),
+    po_line_id INTEGER REFERENCES purchase_order_lines(id),
     odoo_rfq_ref TEXT
 );
 
@@ -1083,6 +1105,127 @@ CREATE TABLE IF NOT EXISTS discount_migration_log (
 );
 CREATE INDEX IF NOT EXISTS ix_disc_mig_prod ON discount_migration_log(product_id, migrated_at DESC);
 
+-- 44. Sesiones de compra por categoría y canastas de importación (Complemento Sesión de Compra)
+CREATE TABLE IF NOT EXISTS purchase_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'semanal'
+        CHECK (kind IN ('semanal', 'canasta_importacion')),
+    category TEXT,
+    supplier_id INTEGER REFERENCES suppliers(id),
+    status TEXT NOT NULL DEFAULT 'abierta'
+        CHECK (status IN ('abierta', 'cerrada')),
+    scheduled_date TEXT NOT NULL,
+    responsible_user_id INTEGER REFERENCES users(id),
+    responsible_name TEXT NOT NULL DEFAULT '',
+    opened_by TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    closed_by TEXT,
+    closed_at TEXT,
+    budget_override_approved_by TEXT,
+    budget_override_approved_at TEXT,
+    budget_override_limit REAL,
+    budget_override_reason TEXT NOT NULL DEFAULT '',
+    close_summary_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS ix_ps_kind_status ON purchase_sessions(kind, status);
+CREATE INDEX IF NOT EXISTS ix_ps_category_status ON purchase_sessions(category, status);
+CREATE INDEX IF NOT EXISTS ix_ps_supplier_status ON purchase_sessions(supplier_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ps_open_import_basket
+    ON purchase_sessions(supplier_id)
+    WHERE kind = 'canasta_importacion' AND status = 'abierta' AND supplier_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ps_open_weekly_category
+    ON purchase_sessions(category)
+    WHERE kind = 'semanal' AND status = 'abierta' AND category IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_op_idempotency_key
+    ON order_proposals(idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+-- 45. Líneas por sesión de compra / canasta con anti-duplicidad a nivel BD
+CREATE TABLE IF NOT EXISTS purchase_session_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES purchase_sessions(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    category TEXT NOT NULL DEFAULT '',
+    subcategory TEXT NOT NULL DEFAULT '',
+    suggested_qty_snapshot REAL NOT NULL DEFAULT 0.0,
+    qty REAL NOT NULL DEFAULT 0.0,
+    qty_edited INTEGER NOT NULL DEFAULT 0,
+    qty_edited_by TEXT,
+    qty_edited_at TEXT,
+    state TEXT NOT NULL DEFAULT 'sugerido'
+        CHECK (state IN (
+            'sugerido', 'seleccionado', 'en_previsualizacion',
+            'aprobado', 'oc_borrador', 'oc_confirmada',
+            'pospuesto', 'descartado', 'ya_cubierto'
+        )),
+    reason_code TEXT NOT NULL DEFAULT '',
+    reason_text TEXT NOT NULL DEFAULT '',
+    review_date TEXT,
+    unit_cost_no_iva REAL NOT NULL DEFAULT 0.0,
+    unit_cost_with_iva REAL NOT NULL DEFAULT 0.0,
+    landed_unit_cost REAL NOT NULL DEFAULT 0.0,
+    cbm_unit REAL NOT NULL DEFAULT 0.0,
+    is_red_line INTEGER NOT NULL DEFAULT 0,
+    is_top_stockout INTEGER NOT NULL DEFAULT 0,
+    source_session_id INTEGER REFERENCES purchase_sessions(id),
+    source_category TEXT NOT NULL DEFAULT '',
+    proposal_id INTEGER REFERENCES order_proposals(id),
+    proposal_line_id INTEGER REFERENCES order_proposal_lines(id),
+    po_id INTEGER REFERENCES purchase_orders(id),
+    po_line_id INTEGER REFERENCES purchase_order_lines(id),
+    odoo_ref TEXT,
+    pending_resolved_at TEXT,
+    pending_resolved_by TEXT,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(session_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS ix_psl_session_state ON purchase_session_lines(session_id, state);
+CREATE INDEX IF NOT EXISTS ix_psl_product_state ON purchase_session_lines(product_id, state);
+CREATE INDEX IF NOT EXISTS ix_psl_pending_red ON purchase_session_lines(is_red_line, state, pending_resolved_at);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_psl_active_product
+    ON purchase_session_lines(product_id)
+    WHERE state IN ('seleccionado', 'en_previsualizacion', 'aprobado', 'oc_borrador');
+
+-- 46. Trazabilidad multi-categoría en OC fusionadas dentro de ventana de corte (Criterio d)
+CREATE TABLE IF NOT EXISTS purchase_order_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    po_id INTEGER NOT NULL REFERENCES purchase_orders(id),
+    proposal_id INTEGER REFERENCES order_proposals(id),
+    session_id INTEGER REFERENCES purchase_sessions(id),
+    category TEXT NOT NULL DEFAULT '',
+    lines_count INTEGER NOT NULL DEFAULT 0,
+    subtotal_no_iva REAL NOT NULL DEFAULT 0.0,
+    added_by TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_posrc_po ON purchase_order_sources(po_id);
+CREATE INDEX IF NOT EXISTS ix_posrc_session ON purchase_order_sources(session_id);
+
+-- 47. Histórico de aprendizaje del sugerido por sesión, categoría y proveedor (Sec. 10)
+CREATE TABLE IF NOT EXISTS purchase_session_learning (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES purchase_sessions(id),
+    category TEXT NOT NULL,
+    supplier_id INTEGER REFERENCES suppliers(id),
+    supplier_name TEXT NOT NULL DEFAULT '',
+    suggested_lines_count INTEGER NOT NULL DEFAULT 0,
+    accepted_lines_count INTEGER NOT NULL DEFAULT 0,
+    modified_qty_lines_count INTEGER NOT NULL DEFAULT 0,
+    postponed_lines_count INTEGER NOT NULL DEFAULT 0,
+    discarded_lines_count INTEGER NOT NULL DEFAULT 0,
+    accepted_pct REAL NOT NULL DEFAULT 0.0,
+    modified_pct REAL NOT NULL DEFAULT 0.0,
+    discard_reasons_json TEXT NOT NULL DEFAULT '{}',
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_psl_learn_cat_sup ON purchase_session_learning(category, supplier_id);
+
 -- Índices compuestos para filtros, joins y lecturas rápidas sobre catálogo real (4,258+ SKUs)
 CREATE INDEX IF NOT EXISTS ix_products_archived_id ON products(archived, id);
 CREATE INDEX IF NOT EXISTS ix_products_archived_cat ON products(archived, category);
@@ -1132,6 +1275,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "discount_batch_schedule",
                 "discount_margin_cut",
                 "discount_off_ladder",
+                "import_basket_close",
                 "import_excel",
                 "inventory_analysis_approve",
                 "inventory_analysis_convert",
@@ -1142,11 +1286,16 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "inventory_analysis_rotation_cut",
                 "inventory_analysis_store_accept",
                 "po_cancel",
+                "po_confirm",
                 "po_request_date",
                 "product_create",
                 "product_onboarding_approve",
                 "proposal_decide",
+                "proposal_merge_po",
+                "proposal_return",
                 "proposal_submit",
+                "purchase_budget_override",
+                "purchase_session_manage",
                 "store_capacity_edit",
             ],
             "can_access_panel": True,
@@ -1178,12 +1327,15 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "supplier_sku",
             ],
             "actions": [
+                "import_basket_close",
                 "import_excel",
                 "inventory_analysis_po_action",
                 "po_cancel",
+                "po_confirm",
                 "po_request_date",
                 "product_create",
                 "proposal_submit",
+                "purchase_session_manage",
             ],
             "can_access_panel": True,
             "hide_financials": False,
@@ -2030,6 +2182,290 @@ def ensure_paso2_defaults(conn: sqlite3.Connection) -> None:
             )
 
 
+def _migrate_purchase_sessions_schema(conn: sqlite3.Connection) -> None:
+    """Migra de forma idempotente tablas existentes para Sesión de Compra por Categoría."""
+    # 1. Extender `purchase_orders` con columnas de entorno, ventana de corte y trazabilidad
+    po_cols = {r[1] for r in conn.execute("PRAGMA table_info(purchase_orders);").fetchall()}
+    for cname, cdef in (
+        ("po_origin_env", "TEXT NOT NULL DEFAULT 'sandbox'"),
+        ("cut_window_until", "TEXT"),
+        ("confirmed_at", "TEXT"),
+        ("session_id", "INTEGER"),
+        ("category", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if po_cols and cname not in po_cols:
+            conn.execute(f"ALTER TABLE purchase_orders ADD COLUMN {cname} {cdef};")
+
+    # 2. Reconstruir `purchase_order_history` si el CHECK aún no incluye 'merged'/'confirmed'
+    poh_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='purchase_order_history'"
+    ).fetchone()
+    poh_ddl = str(poh_row[0] or "") if poh_row else ""
+    if poh_ddl and "merged" not in poh_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            conn.execute("DROP TABLE IF EXISTS purchase_order_history__ps_new;")
+            conn.execute(
+                """
+                CREATE TABLE purchase_order_history__ps_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    po_id INTEGER NOT NULL REFERENCES purchase_orders(id),
+                    event_type TEXT NOT NULL CHECK (
+                        event_type IN ('created', 'date_change', 'contact_comment', 'cancel', 'request_date', 'merged', 'confirmed')
+                    ),
+                    old_promised_date TEXT,
+                    new_promised_date TEXT,
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO purchase_order_history__ps_new (
+                    id, po_id, event_type, old_promised_date, new_promised_date,
+                    comment, created_by, created_at
+                )
+                SELECT id, po_id, event_type, old_promised_date, new_promised_date,
+                       comment, created_by, created_at
+                FROM purchase_order_history;
+                """
+            )
+            conn.execute("DROP TABLE purchase_order_history;")
+            conn.execute("ALTER TABLE purchase_order_history__ps_new RENAME TO purchase_order_history;")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+    # 3. Reconstruir `order_proposals` si el CHECK aún no incluye 'devuelto'
+    op_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='order_proposals'"
+    ).fetchone()
+    op_ddl = str(op_row[0] or "") if op_row else ""
+    if op_ddl and "devuelto" not in op_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            op_cols = {r[1] for r in conn.execute("PRAGMA table_info(order_proposals);").fetchall()}
+            conn.execute("DROP TABLE IF EXISTS order_proposals__ps_new;")
+            conn.execute(
+                """
+                CREATE TABLE order_proposals__ps_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cycle_name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'borrador'
+                        CHECK (status IN ('borrador', 'enviado', 'devuelto', 'aprobado', 'parcial', 'rechazado', 'creado_en_odoo')),
+                    submitted_by TEXT,
+                    submitted_at TEXT,
+                    decided_by TEXT,
+                    decided_at TEXT,
+                    on_behalf_of TEXT,
+                    decision_reason TEXT NOT NULL DEFAULT '',
+                    total_cost_landed REAL NOT NULL DEFAULT 0.0,
+                    total_cbm REAL NOT NULL DEFAULT 0.0,
+                    out_of_budget_lines_count INTEGER NOT NULL DEFAULT 0,
+                    session_id INTEGER,
+                    merge_target_po_id INTEGER REFERENCES purchase_orders(id),
+                    return_comment TEXT NOT NULL DEFAULT '',
+                    returned_by TEXT,
+                    returned_at TEXT,
+                    budget_override_by TEXT,
+                    budget_override_reason TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            def _c(name: str, fallback: str) -> str:
+                return name if name in op_cols else fallback
+            conn.execute(
+                f"""
+                INSERT INTO order_proposals__ps_new (
+                    id, cycle_name, category, status, submitted_by, submitted_at,
+                    decided_by, decided_at, on_behalf_of, decision_reason,
+                    total_cost_landed, total_cbm, out_of_budget_lines_count,
+                    session_id, merge_target_po_id, return_comment, returned_by, returned_at,
+                    budget_override_by, budget_override_reason, idempotency_key, created_at
+                )
+                SELECT id, cycle_name, category, status, submitted_by, submitted_at,
+                       decided_by, decided_at, on_behalf_of, decision_reason,
+                       total_cost_landed, total_cbm, out_of_budget_lines_count,
+                       {_c('session_id', 'NULL')}, {_c('merge_target_po_id', 'NULL')},
+                       {_c('return_comment', "''")}, {_c('returned_by', 'NULL')}, {_c('returned_at', 'NULL')},
+                       {_c('budget_override_by', 'NULL')}, {_c('budget_override_reason', "''")},
+                       {_c('idempotency_key', 'NULL')}, created_at
+                FROM order_proposals;
+                """
+            )
+            conn.execute("DROP TABLE order_proposals;")
+            conn.execute("ALTER TABLE order_proposals__ps_new RENAME TO order_proposals;")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        op_cols = {r[1] for r in conn.execute("PRAGMA table_info(order_proposals);").fetchall()}
+        for cname, cdef in (
+            ("session_id", "INTEGER"),
+            ("merge_target_po_id", "INTEGER REFERENCES purchase_orders(id)"),
+            ("return_comment", "TEXT NOT NULL DEFAULT ''"),
+            ("returned_by", "TEXT"),
+            ("returned_at", "TEXT"),
+            ("budget_override_by", "TEXT"),
+            ("budget_override_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("idempotency_key", "TEXT"),
+        ):
+            if op_cols and cname not in op_cols:
+                conn.execute(f"ALTER TABLE order_proposals ADD COLUMN {cname} {cdef};")
+
+    # 4. Reconstruir `order_proposal_lines` si el CHECK aún no incluye 'devuelta'
+    opl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='order_proposal_lines'"
+    ).fetchone()
+    opl_ddl = str(opl_row[0] or "") if opl_row else ""
+    if opl_ddl and "devuelta" not in opl_ddl:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            opl_cols = {r[1] for r in conn.execute("PRAGMA table_info(order_proposal_lines);").fetchall()}
+            conn.execute("DROP TABLE IF EXISTS order_proposal_lines__ps_new;")
+            conn.execute(
+                """
+                CREATE TABLE order_proposal_lines__ps_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    proposal_id INTEGER NOT NULL REFERENCES order_proposals(id),
+                    product_id INTEGER NOT NULL REFERENCES products(id),
+                    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+                    suggested_qty REAL NOT NULL DEFAULT 0.0,
+                    requested_qty REAL NOT NULL DEFAULT 0.0,
+                    approved_qty REAL,
+                    unit_cost REAL NOT NULL DEFAULT 0.0,
+                    unit_cost_with_iva REAL NOT NULL DEFAULT 0.0,
+                    iva_rate_applied REAL NOT NULL DEFAULT 0.16,
+                    landed_unit_cost REAL NOT NULL DEFAULT 0.0,
+                    cbm_total REAL NOT NULL DEFAULT 0.0,
+                    is_exhibition_line INTEGER NOT NULL DEFAULT 0,
+                    target_store_id INTEGER REFERENCES stores(id),
+                    exit_product_id INTEGER REFERENCES products(id),
+                    is_out_of_budget INTEGER NOT NULL DEFAULT 0,
+                    line_status TEXT NOT NULL DEFAULT 'pendiente'
+                        CHECK (line_status IN ('pendiente', 'aprobada', 'ajustada', 'rechazada', 'devuelta', 'creada_en_odoo')),
+                    line_reason TEXT NOT NULL DEFAULT '',
+                    edited_by TEXT,
+                    edited_at TEXT,
+                    session_line_id INTEGER,
+                    po_id INTEGER REFERENCES purchase_orders(id),
+                    po_line_id INTEGER REFERENCES purchase_order_lines(id),
+                    odoo_rfq_ref TEXT
+                );
+                """
+            )
+            def _cl(name: str, fallback: str) -> str:
+                return name if name in opl_cols else fallback
+            conn.execute(
+                f"""
+                INSERT INTO order_proposal_lines__ps_new (
+                    id, proposal_id, product_id, supplier_id, suggested_qty, requested_qty,
+                    approved_qty, unit_cost, unit_cost_with_iva, iva_rate_applied,
+                    landed_unit_cost, cbm_total, is_exhibition_line, target_store_id,
+                    exit_product_id, is_out_of_budget, line_status, line_reason,
+                    edited_by, edited_at, session_line_id, po_id, po_line_id, odoo_rfq_ref
+                )
+                SELECT id, proposal_id, product_id, supplier_id, suggested_qty, requested_qty,
+                       approved_qty, unit_cost, {_cl('unit_cost_with_iva', 'ROUND(unit_cost * 1.16, 2)')},
+                       {_cl('iva_rate_applied', '0.16')},
+                       landed_unit_cost, cbm_total, is_exhibition_line, target_store_id,
+                       exit_product_id, is_out_of_budget, line_status, line_reason,
+                       edited_by, edited_at, {_cl('session_line_id', 'NULL')},
+                       {_cl('po_id', 'NULL')}, {_cl('po_line_id', 'NULL')}, odoo_rfq_ref
+                FROM order_proposal_lines;
+                """
+            )
+            conn.execute("DROP TABLE order_proposal_lines;")
+            conn.execute("ALTER TABLE order_proposal_lines__ps_new RENAME TO order_proposal_lines;")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_proposal_lines_prop ON order_proposal_lines(proposal_id);")
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+    else:
+        opl_cols = {r[1] for r in conn.execute("PRAGMA table_info(order_proposal_lines);").fetchall()}
+        for cname, cdef in (
+            ("unit_cost_with_iva", "REAL NOT NULL DEFAULT 0.0"),
+            ("iva_rate_applied", "REAL NOT NULL DEFAULT 0.16"),
+            ("session_line_id", "INTEGER"),
+            ("po_id", "INTEGER REFERENCES purchase_orders(id)"),
+            ("po_line_id", "INTEGER REFERENCES purchase_order_lines(id)"),
+        ):
+            if opl_cols and cname not in opl_cols:
+                conn.execute(f"ALTER TABLE order_proposal_lines ADD COLUMN {cname} {cdef};")
+
+    # 5. Índices únicos de concurrencia para sesiones abiertas e idempotencia
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_ps_open_weekly_category
+        ON purchase_sessions(category)
+        WHERE kind = 'semanal' AND status = 'abierta' AND category IS NOT NULL;
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_op_idempotency_key
+        ON order_proposals(idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+        """
+    )
+
+
+def _migrate_purchase_sessions_permissions(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente las acciones de Sesión de Compra en `role_permissions`."""
+    role_actions = {
+        "direccion": (
+            "import_basket_close",
+            "po_confirm",
+            "proposal_merge_po",
+            "proposal_return",
+            "purchase_budget_override",
+            "purchase_session_manage",
+        ),
+        "compras": (
+            "import_basket_close",
+            "po_confirm",
+            "purchase_session_manage",
+        ),
+    }
+    now = now_iso()
+    for role_name, req_actions in role_actions.items():
+        row = conn.execute(
+            "SELECT capabilities_json FROM role_permissions WHERE role = ?",
+            (role_name,),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            caps = json.loads(row["capabilities_json"] or "{}")
+        except Exception:
+            caps = {}
+        if not isinstance(caps, dict):
+            caps = {}
+        actions = list(caps.get("actions") or [])
+        changed = False
+        for act in req_actions:
+            if act not in actions:
+                actions.append(act)
+                changed = True
+        if changed:
+            caps["actions"] = sorted(set(actions))
+            conn.execute(
+                "UPDATE role_permissions SET capabilities_json = ?, updated_at = ? WHERE role = ?",
+                (json.dumps(caps, ensure_ascii=False), now, role_name),
+            )
+
+
 def init_db(db_path: Optional[str | Path] = None) -> Path:
     """Crea todas las tablas, índices y triggers inalterables de forma idempotente."""
     path = get_db_path(db_path)
@@ -2088,7 +2524,9 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         if pr_cols and "exhibited_and_sold_in_store" not in pr_cols:
             conn.execute("ALTER TABLE products ADD COLUMN exhibited_and_sold_in_store INTEGER;")
         _migrate_locations_and_exchanges_for_sec14(conn)
+        _migrate_purchase_sessions_schema(conn)
         ensure_default_role_permissions(conn)
+        _migrate_purchase_sessions_permissions(conn)
         ensure_santiago_full_permissions(conn)
         ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)

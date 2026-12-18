@@ -166,7 +166,7 @@ def compute_category_budgets(
                 SELECT pol.*, po.current_promised_date, po.is_for_customer_order AS po_cust, po.status AS po_status
                 FROM purchase_order_lines pol
                 JOIN purchase_orders po ON po.id = pol.po_id
-                WHERE po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+                WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
                 """
             ).fetchall()
         )
@@ -653,11 +653,16 @@ def compute_payment_calendar(
 
             # 2. Liquidación contra entrega / embarque / producción terminada
             if deliv_pct > 0:
-                if origin == "importado" or trigger == "produccion_terminada" or "producción terminada" in event_lbl:
+                if trigger == "produccion_terminada" or "producción terminada" in event_lbl:
                     base_dt = order_dt + timedelta(days=prod_days)
-                    deliv_dt = max(as_of, base_dt + timedelta(days=60 if (origin == "importado" and cred_days == 0) else cred_days))
+                    deliv_dt = max(as_of, base_dt + timedelta(days=cred_days if cred_days > 0 else 60))
                 elif trigger == "embarque" or "fletera" in event_lbl:
                     deliv_dt = max(as_of, order_dt + timedelta(days=prod_days))
+                elif trigger == "recepcion" or "cedis" in event_lbl or "recepción" in event_lbl:
+                    deliv_dt = max(as_of, arrival_dt)
+                elif origin == "importado":
+                    base_dt = order_dt + timedelta(days=prod_days)
+                    deliv_dt = max(as_of, base_dt + timedelta(days=60 if cred_days == 0 else cred_days))
                 else:
                     deliv_dt = max(as_of, arrival_dt)
                 _add_payment(
@@ -716,7 +721,7 @@ def compute_payment_calendar(
                        po.is_for_customer_order AS po_cust
                 FROM purchase_order_lines pol
                 JOIN purchase_orders po ON po.id = pol.po_id
-                WHERE po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+                WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
                 """
             ).fetchall()
         )

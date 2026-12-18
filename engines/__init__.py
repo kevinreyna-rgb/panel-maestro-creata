@@ -88,6 +88,15 @@ AUXILIARY_PARAMETERS: List[Tuple[str, str, str, str, str, str, str, str]] = [
     ("inv_analysis_min_price_cost_ratio", "global", "*", "1.2", "float", "Análisis inventario — relación mínima precio/costo", "Si precio de lista falta o es menor a esta relación sobre el costo, se marca 'Revisar precio'.", "x"),
     ("inv_analysis_max_discount_pct", "global", "*", "60.0", "float", "Análisis inventario — tope de descuento", "Tope máximo de descuento sugerido y permitido en múltiplos de 5.", "%"),
     ("inv_analysis_discount_multiple", "global", "*", "5", "int", "Análisis inventario — múltiplo de descuento", "Todo descuento sugerido, programado o mostrado va en múltiplos de este valor (5%).", "%"),
+    # Complemento Sesión de Compra por Categoría (todos configurables; cero valores fijos en código)
+    ("purchase_review_weekday", "global", "*", "lunes", "str", "Sesión de compra — día de revisión", "Día de la semana programado para revisar la categoría (lunes a domingo; configurable por categoría).", "día"),
+    ("purchase_review_responsible", "global", "*", "", "str", "Sesión de compra — responsable", "Usuario o nombre responsable de la sesión de compra (configurable por categoría).", "usuario"),
+    ("purchase_qty_tolerance_pct", "global", "*", "25.0", "float", "Sesión de compra — tolerancia sobre sugerido", "Porcentaje máximo sobre la cantidad sugerida antes de mostrar advertencia de exceso.", "%"),
+    ("purchase_discard_reasons", "global", "*", '["ya viene en camino","esperar","descontinuar","negociar","otro"]', "json", "Sesión de compra — motivos de no compra", "Lista corta configurable de motivos al no seleccionar o descartar una línea.", "lista"),
+    ("purchase_max_coverage_months", "global", "*", "4.0", "float", "Sesión de compra — umbral cobertura máxima", "Meses de cobertura tras compra a partir de los cuales se advierte sobrestock.", "meses"),
+    ("purchase_min_coverage_months", "global", "*", "1.5", "float", "Sesión de compra — cobertura mínima (línea roja)", "Meses de cobertura por debajo de los cuales una línea con sugerido se considera línea roja.", "meses"),
+    ("supplier_po_merge_window_days", "global", "*", "7", "int", "Ventana de corte para fusionar OC en borrador", "Días desde la creación de una OC en borrador del proveedor para ofrecer sumar líneas de otra categoría.", "días"),
+    ("purchase_iva_rate", "global", "*", "0.16", "float", "Tasa de IVA para costo de compra", "Tasa de IVA usada para mostrar el costo con IVA por separado en sesiones de compra.", "proporción"),
 ]
 
 

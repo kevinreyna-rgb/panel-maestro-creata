@@ -179,7 +179,7 @@ def compute_replenishment_engine(
                 FROM purchase_order_lines pol
                 JOIN purchase_orders po ON po.id = pol.po_id
                 JOIN suppliers s ON s.id = po.supplier_id
-                WHERE po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+                WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
                 ORDER BY po.current_promised_date ASC
                 """
             ).fetchall()

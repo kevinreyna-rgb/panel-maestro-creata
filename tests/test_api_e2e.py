@@ -1996,11 +1996,11 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             server.shutdown()
             thread.join(timeout=3)
 
-        # Verificar sintaxis JS con node --check en los 12 archivos (10 base + tour.js + analisis_inventario.js)
+        # Verificar sintaxis JS con node --check en los 13 archivos (10 base + tour.js + analisis_inventario.js + sesion_compra.js)
         node_path = shutil.which("node")
         self.assertIsNotNone(node_path, "node debe estar disponible para validar sintaxis JS")
         js_files = sorted((PANEL_ROOT / "static" / "js").rglob("*.js"))
-        self.assertEqual(len(js_files), 12)
+        self.assertEqual(len(js_files), 13)
         for js_file in js_files:
             proc = subprocess.run([node_path, "--check", str(js_file)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"Error JS en {js_file.name}: {proc.stderr}")

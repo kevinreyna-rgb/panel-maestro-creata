@@ -217,6 +217,10 @@
       return this.request(url, { method: 'POST', body });
     },
 
+    patch(url, body) {
+      return this.request(url, { method: 'PATCH', body });
+    },
+
     del(url) {
       return this.request(url, { method: 'DELETE' });
     },
@@ -269,10 +273,48 @@
     simulateBudget(payload) { return this.post('/api/budget/simulate', payload); },
     applyBudgetSimulator(payload) { return this.post('/api/budget/apply-simulator', payload); },
     submitProposal(payload) { return this.post('/api/proposals/submit', payload); },
-    getProposalPreview(proposalId) { return this.get('/api/proposals/preview', proposalId ? { proposal_id: proposalId } : null); },
+    getProposalPreview(proposalId) { return this.get('/api/proposals/preview', proposalId ? { proposal_id: proposalId } : null, { cache: false }); },
     decideProposal(id, payload) { return this.post(`/api/proposals/${encodeURIComponent(id)}/decide`, payload); },
+    returnProposal(id, payload) { return this.post(`/api/proposals/${encodeURIComponent(id)}/return`, payload); },
+    confirmDraftPo(poId, payload) { return this.post(`/api/purchase-orders/${encodeURIComponent(poId)}/confirm`, payload); },
     cancelOrder(id, payload) { return this.post(`/api/orders/${encodeURIComponent(id)}/cancel`, payload); },
     requestOrderDate(id, payload) { return this.post(`/api/orders/${encodeURIComponent(id)}/request-date`, payload); },
+
+    /* ---- Sesión de compra por categoría, canasta importación y pendientes ---- */
+    getPurchaseSchedule() { return this.get('/api/purchase-sessions/schedule', null, { cache: false }); },
+    listPurchaseSessions(params) { return this.get('/api/purchase-sessions', params, { cache: false }); },
+    openPurchaseSession(payload) { return this.post('/api/purchase-sessions/open', payload || {}); },
+    getPurchaseSession(id) { return this.get(`/api/purchase-sessions/${encodeURIComponent(id)}`, null, { cache: false }); },
+    getPurchaseSessionTotals(id) { return this.get(`/api/purchase-sessions/${encodeURIComponent(id)}/totals`, null, { cache: false }); },
+    patchPurchaseSessionLine(sessionId, lineId, payload) {
+      return this.patch(`/api/purchase-sessions/${encodeURIComponent(sessionId)}/lines/${encodeURIComponent(lineId)}`, payload);
+    },
+    bulkSelectPurchaseLines(sessionId, payload) {
+      return this.post(`/api/purchase-sessions/${encodeURIComponent(sessionId)}/select`, payload);
+    },
+    authorizeSessionBudgetOverride(sessionId, payload) {
+      return this.post(`/api/purchase-sessions/${encodeURIComponent(sessionId)}/budget-override`, payload);
+    },
+    sendSessionToPreview(sessionId, payload) {
+      return this.post(`/api/purchase-sessions/${encodeURIComponent(sessionId)}/preview`, payload || {});
+    },
+    closePurchaseSession(sessionId) {
+      return this.post(`/api/purchase-sessions/${encodeURIComponent(sessionId)}/close`, {});
+    },
+    getPendingDecisions(category) {
+      return this.get('/api/purchase-pending-decisions', category ? { category } : null, { cache: false });
+    },
+    resolvePendingDecision(lineId, payload) {
+      return this.post(`/api/purchase-pending-decisions/${encodeURIComponent(lineId)}/resolve`, payload);
+    },
+    getImportBaskets() { return this.get('/api/import-baskets', null, { cache: false }); },
+    removeImportBasketLine(supplierId, lineId) {
+      return this.del(`/api/import-baskets/${encodeURIComponent(supplierId)}/lines/${encodeURIComponent(lineId)}`);
+    },
+    closeImportBasket(supplierId, payload) {
+      return this.post(`/api/import-baskets/${encodeURIComponent(supplierId)}/close`, payload);
+    },
+    getPurchaseLearning() { return this.get('/api/purchase-learning', null, { cache: false }); },
 
     /* ---- Promociones ---- */
     getPromotions(key) { return key ? this.getCancellable(key, '/api/promotions') : this.get('/api/promotions'); },

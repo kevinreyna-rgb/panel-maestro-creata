@@ -17,6 +17,11 @@ from engines import compute_margin_pct, get_as_of_date, load_param_resolver, shi
 from engines.budget_engine import simulate_budget
 from engines.discount_engine import validate_discount_assignment
 from engines.pipeline import recompute_all
+from engines.purchase_session_engine import (
+    build_proposal_preview_grouped,
+    find_mergeable_draft_pos,
+    return_proposal_with_comment,
+)
 from engines.sales_engine import compute_sales_engine
 from routes import (
     auth_required,
@@ -30,6 +35,7 @@ from routes import (
 )
 from security import (
     PermissionDeniedError,
+    SecurityError,
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
@@ -404,63 +410,10 @@ def preview_proposal():
             prop = conn.execute("SELECT * FROM order_proposals ORDER BY id DESC LIMIT 1").fetchone()
 
     if not prop:
-        return json_ok({"proposal": None, "lines": [], "total_cost": 0, "total_units": 0, "total_cbm": 0}, user)
+        return json_ok({"proposal": None, "suppliers": [], "lines": [], "total_cost": 0, "total_units": 0, "total_cbm": 0}, user)
 
-    prop_dict = dict(prop)
-    prop_dict["created_by"] = prop_dict.get("submitted_by") or "Compras"
-    prop_dict["total_cost"] = prop_dict.get("total_cost_landed", 0.0)
-
-    lines_rows = conn.execute(
-        """
-        SELECT l.*, p.sku, p.photo_key, p.supplier_sku, p.name AS product_name, p.category,
-               s.name AS supplier_name
-        FROM order_proposal_lines l
-        JOIN products p ON p.id = l.product_id
-        JOIN suppliers s ON s.id = l.supplier_id
-        WHERE l.proposal_id = ?
-        ORDER BY s.name, p.name
-        """,
-        (prop_dict["id"],),
-    ).fetchall()
-
-    lines_out = []
-    total_units = 0.0
-    total_cost = 0.0
-    total_cbm = 0.0
-    for r in lines_rows:
-        d = dict(r)
-        photos = _live_photos(d)
-        qty = float(d["approved_qty"] if d["approved_qty"] is not None else d["requested_qty"])
-        lcost = round(qty * float(d["landed_unit_cost"] or 0), 2)
-        total_units += qty
-        total_cost += lcost
-        total_cbm += float(d["cbm_total"] or 0)
-        lines_out.append(
-            {
-                **d,
-                "name": d["product_name"],
-                "photo_product_url": photos["photo_product_url"],
-                "photo_finish_url": photos["photo_finish_url"],
-                "final_qty": qty,
-                "qty": qty,
-                "line_cost": lcost,
-                "cost": lcost,
-                "out_of_budget": bool(d["is_out_of_budget"]),
-                "edited_by_compras": abs(float(d["requested_qty"]) - float(d["suggested_qty"])) > 0.001,
-            }
-        )
-
-    prop_dict["total_units"] = int(round(total_units))
-    return json_ok(
-        {
-            "proposal": prop_dict,
-            "lines": lines_out,
-            "total_cost": round(total_cost, 2),
-            "total_units": int(round(total_units)),
-            "total_cbm": round(total_cbm, 2),
-        },
-        user,
-    )
+    grouped = build_proposal_preview_grouped(conn, int(prop["id"]), photo_resolver=_live_photos)
+    return json_ok(grouped, user)
 
 
 @workflows_bp.route("/api/proposals/<int:proposal_id>/decide", methods=["POST"])
@@ -469,6 +422,19 @@ def decide_proposal(proposal_id: int):
     conn = get_db()
     user = g.current_user
     data = request.get_json(silent=True) or {}
+
+    decision = (data.get("decision") or "aprobar").strip().lower()
+    if decision == "devolver":
+        res_ret = return_proposal_with_comment(
+            conn,
+            proposal_id=proposal_id,
+            user=user,
+            password=data.get("password"),
+            comment=data.get("comment") or data.get("reason"),
+        )
+        conn.commit()
+        invalidate_caches()
+        return json_ok(res_ret, user)
 
     auth_info = authorize_action(
         conn,
@@ -481,10 +447,27 @@ def decide_proposal(proposal_id: int):
     prop = conn.execute("SELECT * FROM order_proposals WHERE id = ?", (proposal_id,)).fetchone()
     if not prop:
         return json_ok({"error": "Propuesta no encontrada.", "code": "not_found"}, user, status=404)
+    if prop["status"] != "enviado":
+        raise SecurityError(
+            f"La propuesta #{proposal_id} ya fue procesada (estado actual: {prop['status']}).",
+            status_code=409,
+            code="already_decided",
+        )
 
-    decision = (data.get("decision") or "aprobar").strip().lower()
     if decision not in ("aprobar", "ajustar", "rechazar"):
-        raise ValidationSecurityError("Decisión inválida: usa aprobar, ajustar o rechazar.")
+        raise ValidationSecurityError("Decisión inválida: usa aprobar, ajustar, rechazar o devolver.")
+
+    # Bloqueo atómico de escritura C1: reclamar la propuesta en estado 'enviado' dentro de la transacción
+    cur_claim = conn.execute(
+        "UPDATE order_proposals SET decided_by = ? WHERE id = ? AND status = 'enviado'",
+        (user["username"], proposal_id),
+    )
+    if cur_claim.rowcount != 1:
+        raise SecurityError(
+            f"La propuesta #{proposal_id} ya fue procesada (estado actual: {prop['status']}).",
+            status_code=409,
+            code="already_decided",
+        )
 
     line_decisions_raw = data.get("line_decisions") or []
     ld_by_id = {str(ld.get("line_id")): ld for ld in line_decisions_raw if ld.get("line_id") is not None}
@@ -515,6 +498,16 @@ def decide_proposal(proposal_id: int):
                 "UPDATE order_proposal_lines SET approved_qty = 0, line_status = 'rechazada', line_reason = ? WHERE id = ?",
                 (auth_info["reason"], l["id"]),
             )
+            if l.get("session_line_id"):
+                conn.execute(
+                    """
+                    UPDATE purchase_session_lines
+                    SET state = 'descartado', reason_code = 'rechazado_direccion',
+                        reason_text = ?, updated_by = ?, updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    """,
+                    (auth_info["reason"], user["username"], now_iso(), l["session_line_id"]),
+                )
             record_audit(
                 conn,
                 user=user,
@@ -539,6 +532,16 @@ def decide_proposal(proposal_id: int):
                 "UPDATE order_proposal_lines SET approved_qty = 0, line_status = 'rechazada' WHERE id = ?",
                 (l["id"],),
             )
+            if l.get("session_line_id"):
+                conn.execute(
+                    """
+                    UPDATE purchase_session_lines
+                    SET state = 'descartado', reason_code = 'rechazado_direccion',
+                        reason_text = ?, updated_by = ?, updated_at = ?, version = version + 1
+                    WHERE id = ?
+                    """,
+                    (auth_info["reason"], user["username"], now_iso(), l["session_line_id"]),
+                )
             continue
 
         any_approved = True
@@ -547,6 +550,15 @@ def decide_proposal(proposal_id: int):
             "UPDATE order_proposal_lines SET approved_qty = ?, line_status = ? WHERE id = ?",
             (app_qty, lstatus, l["id"]),
         )
+        if l.get("session_line_id"):
+            conn.execute(
+                """
+                UPDATE purchase_session_lines
+                SET state = 'aprobado', qty = ?, updated_by = ?, updated_at = ?, version = version + 1
+                WHERE id = ?
+                """,
+                (app_qty, user["username"], now_iso(), l["session_line_id"]),
+            )
         record_audit(
             conn,
             user=user,
@@ -564,12 +576,59 @@ def decide_proposal(proposal_id: int):
 
     sandbox_docs: List[Dict[str, Any]] = []
     if approved_lines_for_rfq:
+        raw_merge = data.get("merge_decisions") or {}
+        merge_targets: Dict[int, int] = {}
+        if isinstance(raw_merge, dict):
+            for k_sup, v_po in raw_merge.items():
+                if v_po not in (None, "", 0, "new"):
+                    try:
+                        merge_targets[int(k_sup)] = int(v_po)
+                    except (TypeError, ValueError):
+                        raise ValidationSecurityError("Identificador inválido en merge_decisions.")
+        params_res = load_param_resolver(conn)
+        if merge_targets:
+            authorize_action(
+                conn,
+                user,
+                "proposal_merge_po",
+                password=data.get("password"),
+                reason=auth_info["reason"] or "Fusión en OC borrador dentro de ventana de corte",
+            )
+            # Revalidar ventana de corte, estado draft y proveedor en servidor (Claude C3 + ChatGPT #1/#2)
+            eligible_map = find_mergeable_draft_pos(
+                conn,
+                merge_targets.keys(),
+                current_category=prop["category"] or "",
+                params=params_res,
+            )
+            for sid_m, target_po_id in merge_targets.items():
+                cand = eligible_map.get(sid_m)
+                if not cand or int(cand["po_id"]) != int(target_po_id):
+                    raise SecurityError(
+                        f"La OC en borrador #{target_po_id} ya no es elegible para fusión (vencida, confirmada o de otro proveedor). Recarga la previsualización.",
+                        status_code=409,
+                        code="merge_target_invalid",
+                    )
+        cut_days_map: Dict[int, int] = {}
+        for al in approved_lines_for_rfq:
+            sid_al = int(al["supplier_id"])
+            if sid_al not in cut_days_map:
+                srow = conn.execute("SELECT name FROM suppliers WHERE id = ?", (sid_al,)).fetchone()
+                sname = srow["name"] if srow else None
+                raw_win = params_res("supplier_po_merge_window_days", supplier=sname)
+                cut_days_map[sid_al] = 7 if raw_win is None else int(raw_win)
+        is_session_prop = bool(prop["session_id"])
         sandbox_docs = get_odoo_adapter().create_draft_rfqs(
             conn,
             proposal_id=proposal_id,
             approved_lines=approved_lines_for_rfq,
             created_by=user["username"],
             on_behalf_of=auth_info["on_behalf_of"],
+            po_status="draft" if is_session_prop else "open",
+            session_id=int(prop["session_id"]) if is_session_prop else None,
+            category=prop["category"] or "",
+            cut_window_days_by_supplier=cut_days_map,
+            merge_targets_by_supplier=merge_targets,
         )
         # Limpiar ediciones manuales de cantidad en productos ya ordenados
         for al in approved_lines_for_rfq:
@@ -579,14 +638,21 @@ def decide_proposal(proposal_id: int):
             )
 
     new_prop_status = "rechazado" if not any_approved else ("parcial" if any_rejected else "creado_en_odoo")
-    conn.execute(
+    cur_fin = conn.execute(
         """
         UPDATE order_proposals
         SET status = ?, decided_by = ?, decided_at = ?, on_behalf_of = ?, decision_reason = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'enviado'
         """,
         (new_prop_status, user["username"], now_iso(), auth_info["on_behalf_of"], auth_info["reason"], proposal_id),
     )
+    if cur_fin.rowcount != 1:
+        conn.rollback()
+        raise SecurityError(
+            f"La propuesta #{proposal_id} ya fue procesada concurrentemente.",
+            status_code=409,
+            code="already_decided",
+        )
     record_audit(
         conn,
         user=user,
@@ -802,7 +868,7 @@ def get_promotions():
             FROM purchase_order_lines pol
             JOIN purchase_orders po ON po.id = pol.po_id
             JOIN products p ON p.id = pol.product_id
-            WHERE po.status IN ('open', 'partial') AND pol.line_status IN ('open', 'partial')
+            WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
             ORDER BY po.current_promised_date
             """
         ).fetchall()

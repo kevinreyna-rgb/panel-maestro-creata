@@ -31,6 +31,7 @@
       this.container = container;
       this._navToken = navToken;
       if (params && params.tab) this.state.tab = params.tab;
+      this.state.requestedProposalId = (params && params.proposal_id) || null;
       if (!window.API.getCached('/api/budget', null, 300000)) {
         container.innerHTML = window.UI.skeleton('cards');
       }
@@ -43,7 +44,7 @@
             this.state.selectedCategory = cats[0].category;
           }
           if (this.state.tab === 'aprobacion') {
-            await this.loadPreview();
+            await this.loadPreview(this.state.requestedProposalId);
             if (navToken && !window.App.isCurrentNav(navToken)) return;
           }
           this.renderAll();
@@ -463,21 +464,84 @@
 
       const prop = pv.proposal;
       const lines = Array.isArray(pv.lines) ? pv.lines : (prop.lines || []);
+      const supplierGroups = Array.isArray(pv.suppliers) ? pv.suppliers : [];
       const exceptions = lines.filter((l) => l.out_of_budget || l.edited_by_compras || Number(l.final_qty) !== Number(l.suggested_qty));
+      const isPendingDecision = String(prop.status || '').toLowerCase() === 'enviado';
+
+      const renderLinesTable = (grpLines) => `
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Producto</th>
+                <th class="num">Sugerido</th>
+                <th class="num">Cantidad propuesta</th>
+                <th class="num">Mín / Múlt</th>
+                <th class="money">Costo sin IVA</th>
+                <th class="money">Costo con IVA</th>
+                <th>Excepción / OC</th>
+                ${canApprove && isPendingDecision ? '<th>Decisión por línea</th>' : ''}
+              </tr>
+            </thead>
+            <tbody>
+              ${grpLines
+                .map(
+                  (l) => `<tr>
+                    <td>
+                      <div class="row-gap">
+                        ${window.UI.dualPhotos(l.photo_product_url, l.photo_finish_url, l.product_name || l.name, l.product_id, { hideFinish: true })}
+                        <div>
+                          <strong>${window.UI.esc(l.product_name || l.name)}</strong>
+                          <div class="prod-sku">${window.UI.esc(l.sku || '')}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td class="num muted">${window.UI.num(l.suggested_qty, 0)}</td>
+                    <td class="num">
+                      ${canApprove && isPendingDecision ? `<input type="number" class="cell-inline-input js-line-qty" data-lid="${window.UI.esc(l.id || l.product_id)}" value="${window.UI.esc(l.final_qty ?? l.qty)}" min="0">` : window.UI.num(l.final_qty ?? l.qty, 0)}
+                    </td>
+                    <td class="num">${window.UI.num(l.min_order_qty ?? 1, 0)} / ${window.UI.num(l.order_multiple ?? 1, 0)} ${l.min_multiple_ok === false ? '<span class="pill pill-amber">Revisar</span>' : ''}</td>
+                    <td class="money">${window.UI.money(l.line_cost_no_iva ?? l.line_cost ?? l.cost, 'costo')}</td>
+                    <td class="money">${window.UI.money(l.line_cost_with_iva ?? l.line_cost ?? l.cost, 'costo')}</td>
+                    <td>
+                      ${l.is_exhibition_line || l.for_exhibition ? `<span class="pill pill-accent">Para exhibición${l.target_store_name ? ' · ' + window.UI.esc(l.target_store_name) : ''}</span>` : ''}
+                      ${l.out_of_budget ? window.UI.semBadge('rojo', 'Fuera de presupuesto') : ''}
+                      ${Number(l.final_qty ?? l.qty) !== Number(l.suggested_qty) ? '<span class="pill pill-accent">Cambiado por Compras</span>' : ''}
+                      ${l.odoo_rfq_ref ? `<span class="pill pill-green">${window.UI.esc(l.odoo_rfq_ref)}</span>` : ''}
+                    </td>
+                    ${
+                      canApprove && isPendingDecision
+                        ? `<td>
+                            <select class="js-line-dec" data-lid="${window.UI.esc(l.id || l.product_id)}">
+                              <option value="aprobar">Aprobar</option>
+                              <option value="ajustar">Ajustar</option>
+                              <option value="rechazar">Rechazar</option>
+                            </select>
+                          </td>`
+                        : ''
+                    }
+                  </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
 
       el.innerHTML = `
         <div class="stack-md">
           <div class="card">
             <div class="card-header">
               <div>
-                <h3 class="card-title">Previsualización de aprobación · Pedido #${window.UI.esc(prop.id)}</h3>
-                <div class="muted" style="">Estado: ${window.UI.esc(prop.status || 'Enviado')} · Enviado por: ${window.UI.esc(prop.created_by || 'Compras')}</div>
+                <h3 class="card-title">Previsualización de aprobación · Pedido #${window.UI.esc(prop.id)} · ${window.UI.esc(prop.category || '')}</h3>
+                <div class="muted">Estado: ${window.UI.esc(prop.status || 'Enviado')} · Enviado por: ${window.UI.esc(prop.created_by || 'Compras')}${prop.return_comment ? ` · Devuelto: ${window.UI.esc(prop.return_comment)}` : ''}</div>
               </div>
               ${
-                canApprove
+                canApprove && isPendingDecision
                   ? `<div class="row-gap">
                       <button type="button" class="btn btn-primary btn-sm" id="prop-approve-all">Aprobar</button>
                       <button type="button" class="btn btn-sm" id="prop-adjust-all">Ajustar</button>
+                      <button type="button" class="btn btn-sm" id="prop-return-all">Devolver con comentario</button>
                       <button type="button" class="btn btn-danger btn-sm" id="prop-reject-all">Rechazar</button>
                     </div>`
                   : ''
@@ -485,74 +549,71 @@
             </div>
 
             <div class="kpi-grid" style="margin-bottom:0;">
-              <div class="kpi-card"><div class="kpi-label">Total del pedido (costo sin IVA)</div><div class="kpi-value num">${window.UI.moneyInline(pv.total_cost ?? prop.total_cost)}</div></div>
-              <div class="kpi-card"><div class="kpi-label">Piezas</div><div class="kpi-value num">${window.UI.num(pv.total_units ?? prop.total_units, 0)}</div></div>
-              <div class="kpi-card"><div class="kpi-label">CBM total</div><div class="kpi-value num">${window.UI.num(pv.total_cbm ?? prop.total_cbm, 2)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Costo sin IVA</div><div class="kpi-value num">${window.UI.moneyInline(pv.total_cost_no_iva ?? pv.total_cost ?? prop.total_cost)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Costo con IVA</div><div class="kpi-value num">${window.UI.moneyInline(pv.total_cost_with_iva ?? pv.total_cost ?? prop.total_cost)}</div></div>
+              <div class="kpi-card"><div class="kpi-label">Piezas / CBM</div><div class="kpi-value num">${window.UI.num(pv.total_units ?? prop.total_units, 0)} · ${window.UI.num(pv.total_cbm ?? prop.total_cbm, 2)} m³</div></div>
               <div class="kpi-card"><div class="kpi-label">Excepciones / Cambios</div><div class="kpi-value num" style="${exceptions.length ? 'color:var(--red);' : ''}">${window.UI.num(exceptions.length, 0)}</div></div>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Líneas por proveedor</h3></div>
-            <div class="data-table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Proveedor</th>
-                    <th>Producto</th>
-                    <th class="num">Sugerido</th>
-                    <th class="num">Cantidad propuesta</th>
-                    <th class="money">Costo (sin IVA)</th>
-                    <th>Excepción</th>
-                    ${canApprove ? '<th>Decisión por línea</th>' : ''}
-                  </tr>
-                </thead>
-                <tbody>
-                  ${lines
-                    .map(
-                      (l) => `<tr>
-                        <td>${window.UI.esc(l.supplier_name || '')}</td>
-                        <td>
-                          <div class="row-gap">
-                            ${window.UI.dualPhotos(l.photo_product_url, l.photo_finish_url, l.product_name || l.name, l.product_id, { hideFinish: true })}
-                            <div>
-                              <strong>${window.UI.esc(l.product_name || l.name)}</strong>
-                              <div class="prod-sku">${window.UI.esc(l.sku || '')}</div>
-                            </div>
+          ${
+            supplierGroups.length
+              ? supplierGroups
+                  .map(
+                    (sg) => `<div class="card">
+                      <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+                        <div>
+                          <h3 class="card-title">${window.UI.esc(sg.supplier_name)} (${window.UI.esc(sg.origin === 'importado' ? 'Importación' : 'Nacional')})</h3>
+                          <div class="muted">
+                            Subtotal sin IVA: <strong>${window.UI.moneyInline(sg.subtotal_no_iva)}</strong> ·
+                            Flete (${window.UI.num(sg.freight_pct, 1)}%): <strong>${window.UI.moneyInline(sg.freight_amount)}</strong> ·
+                            CBM: <strong>${window.UI.num(sg.total_cbm, 2)} m³</strong> (${window.UI.pct(sg.container_fill_pct, 1)}) ·
+                            ${window.UI.esc(sg.payment_terms_label || '')}
                           </div>
-                        </td>
-                        <td class="num muted">${window.UI.num(l.suggested_qty, 0)}</td>
-                        <td class="num">
-                          ${canApprove ? `<input type="number" class="cell-inline-input js-line-qty" data-lid="${window.UI.esc(l.id || l.product_id)}" value="${window.UI.esc(l.final_qty ?? l.qty)}" min="0">` : window.UI.num(l.final_qty ?? l.qty, 0)}
-                        </td>
-                        <td class="money">${window.UI.money(l.line_cost ?? l.cost, 'costo')}</td>
-                        <td>
-                          ${l.is_exhibition_line || l.for_exhibition ? `<span class="pill pill-accent">Para exhibición${l.target_store_name ? ' · ' + window.UI.esc(l.target_store_name) : ''}</span>` : ''}
-                          ${l.out_of_budget ? window.UI.semBadge('rojo', 'Fuera de presupuesto') : ''}
-                          ${Number(l.final_qty ?? l.qty) !== Number(l.suggested_qty) ? '<span class="pill pill-accent">Cambiado por Compras</span>' : ''}
-                        </td>
+                        </div>
                         ${
-                          canApprove
-                            ? `<td>
-                                <select class="js-line-dec" data-lid="${window.UI.esc(l.id || l.product_id)}">
-                                  <option value="aprobar">Aprobar</option>
-                                  <option value="ajustar">Ajustar</option>
-                                  <option value="rechazar">Rechazar</option>
+                          sg.mergeable_draft_po && canApprove && isPendingDecision
+                            ? `<div class="row-gap">
+                                <select class="js-merge-sel" data-sid="${sg.supplier_id}">
+                                  <option value="${sg.mergeable_draft_po.po_id}">Sumar a OC en borrador (${window.UI.esc(sg.mergeable_draft_po.po_number)} · ${window.UI.esc((sg.mergeable_draft_po.categories || []).join(', '))})</option>
+                                  <option value="new">Crear OC nueva</option>
                                 </select>
-                              </td>`
+                              </div>`
                             : ''
                         }
-                      </tr>`
-                    )
-                    .join('')}
-                </tbody>
-              </table>
-            </div>
-          </div>
+                      </div>
+                      ${renderLinesTable(sg.lines || [])}
+                    </div>`
+                  )
+                  .join('')
+              : `<div class="card"><div class="card-header"><h3 class="card-title">Líneas por proveedor</h3></div>${renderLinesTable(lines)}</div>`
+          }
         </div>
       `;
 
       const runDecision = async (decision) => {
+        if (decision === 'devolver') {
+          const auth = await window.App.promptProtectedAction({
+            title: 'Devolver con comentario',
+            summaryHtml: `Las líneas del pedido #${window.UI.esc(prop.id)} regresarán a Compras en estado Seleccionado para ajuste.`,
+            confirmLabel: 'Devolver con comentario',
+          });
+          if (!auth) return;
+          try {
+            await window.API.returnProposal(prop.id, {
+              password: auth.password,
+              comment: auth.reason,
+            });
+            window.App.toast('Pedido devuelto a Compras con comentario.', 'success');
+            this.state.data = await window.API.getBudget();
+            await this.loadPreview(prop.id);
+            this.renderAll();
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+          return;
+        }
+
         const lineDecisions = [];
         el.querySelectorAll('.js-line-dec').forEach((sel) => {
           const lid = sel.getAttribute('data-lid');
@@ -564,10 +625,17 @@
           });
         });
 
-        const labelMap = { aprobar: 'Aprobar pedido', ajustar: 'Ajustar pedido', rechazar: 'Rechazar pedido' };
+        const mergeDecisions = {};
+        el.querySelectorAll('.js-merge-sel').forEach((sel) => {
+          if (sel.value && sel.value !== 'new') {
+            mergeDecisions[sel.getAttribute('data-sid')] = Number(sel.value);
+          }
+        });
+
+        const labelMap = { aprobar: 'Aprobar', ajustar: 'Ajustar', rechazar: 'Rechazar' };
         const auth = await window.App.promptProtectedAction({
           title: labelMap[decision],
-          summaryHtml: `Al confirmar (${decision}) sobre el pedido #${window.UI.esc(prop.id)}, el sistema registrará el resultado en bitácora y creará las solicitudes de cotización en borrador por proveedor.`,
+          summaryHtml: `Al confirmar (${decision}) sobre el pedido #${window.UI.esc(prop.id)}, el sistema registrará el resultado en bitácora y creará o actualizará la OC en borrador por proveedor.`,
           confirmLabel: labelMap[decision],
           danger: decision === 'rechazar',
         });
@@ -576,12 +644,13 @@
           await window.API.decideProposal(prop.id, {
             decision,
             line_decisions: lineDecisions,
+            merge_decisions: mergeDecisions,
             password: auth.password,
             reason: auth.reason,
           });
           window.App.toast(`Pedido ${decision === 'rechazar' ? 'rechazado' : 'procesado'} correctamente.`, 'success');
           this.state.data = await window.API.getBudget();
-          await this.loadPreview();
+          await this.loadPreview(prop.id);
           this.renderAll();
         } catch (err) {
           window.App.toast(err.message, 'error');
@@ -590,9 +659,11 @@
 
       const btnApp = el.querySelector('#prop-approve-all');
       const btnAdj = el.querySelector('#prop-adjust-all');
+      const btnRet = el.querySelector('#prop-return-all');
       const btnRej = el.querySelector('#prop-reject-all');
       if (btnApp) btnApp.addEventListener('click', () => runDecision('aprobar'));
       if (btnAdj) btnAdj.addEventListener('click', () => runDecision('ajustar'));
+      if (btnRet) btnRet.addEventListener('click', () => runDecision('devolver'));
       if (btnRej) btnRej.addEventListener('click', () => runDecision('rechazar'));
       const lineMap = new Map(lines.map((l) => [String(l.product_id || l.id), Object.assign({ id: l.product_id || l.id, name: l.product_name || l.name }, l)]));
       window.App.bindQuickViewHover(el, lineMap);

@@ -270,7 +270,7 @@ FIELD_PERMISSIONS: Dict[str, Dict[str, Any]] = {
 
 # Acciones de flujo (aprobaciones, programaciones, traslados, admin)
 ACTION_PERMISSIONS: Dict[str, Dict[str, Any]] = {
-    # Pedidos de compra (10.1)
+    # Pedidos de compra (10.1 + Complemento Sesión de Compra)
     "proposal_submit": {
         "protected": False,
         "roles": {"compras", "direccion"},
@@ -279,6 +279,36 @@ ACTION_PERMISSIONS: Dict[str, Dict[str, Any]] = {
     "proposal_decide": {
         "protected": True,
         "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "proposal_return": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "proposal_merge_po": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "purchase_session_manage": {
+        "protected": False,
+        "roles": {"compras", "direccion"},
+        "delegable_from": None,
+    },
+    "purchase_budget_override": {
+        "protected": True,
+        "roles": {"direccion"},
+        "delegable_from": "direccion",
+    },
+    "import_basket_close": {
+        "protected": True,
+        "roles": {"compras", "direccion"},
+        "delegable_from": "direccion",
+    },
+    "po_confirm": {
+        "protected": True,
+        "roles": {"compras", "direccion"},
         "delegable_from": "direccion",
     },
     "po_cancel": {
@@ -1426,6 +1456,17 @@ FORBIDDEN_KEYS_GERENTE_TIENDA: Set[str] = {
     "precio_compra",
     "freight_pct",
     "freight_cost",
+    "freight_amount",
+    "subtotal_no_iva",
+    "subtotal_with_iva",
+    "total_landed",
+    "immediate_outflow",
+    "deferred_outflow",
+    "remaining_balance",
+    "session_bought_landed",
+    "payment_terms_label",
+    "cashflow",
+    "close_summary_json",
     "gmroi",
     # Márgenes y markup
     "margin",

@@ -234,7 +234,7 @@ def compute_exhibition_state(
                    po.current_promised_date, po.status
             FROM purchase_order_lines pol
             JOIN purchase_orders po ON po.id = pol.po_id
-            WHERE po.status IN ('open', 'partial')
+            WHERE po.status IN ('draft', 'open', 'partial')
               AND pol.line_status IN ('open', 'partial')
               AND pol.for_exhibition = 1
               AND pol.target_store_id IS NOT NULL

@@ -627,6 +627,66 @@ class TestPurchaseSessionsComplemento(unittest.TestCase):
         ads_b = next(x for x in c_compras.get("/api/import-baskets").get_json()["baskets"] if x["supplier_id"] == self.sup_imp_id)
         self.assertEqual(ads_b["lines_count"], 2)
 
+    def test_06_smuebleria_backfill_and_onboarding_approve(self) -> None:
+        """Llenado temporal desde SMueblería (estatus sin certificar, formatos y alta) + botón Aprobar alta."""
+        from connectors.live_sync import backfill_commercial_defaults_from_smuebleria
+
+        conn = get_connection(self.db_path, reuse=False)
+        try:
+            # Simular producto real tipo TORINO con ventas/inventario pero Sin definir / [] / onboarding=0
+            conn.execute(
+                """
+                UPDATE products
+                SET status = 'Sin definir', allowed_formats_json = '[]', onboarding_approved = 0
+                WHERE id = ?
+                """,
+                (self.rec_p1,),
+            )
+            # Asegurar inventario en una tienda para que infiera su formato
+            loc = conn.execute("SELECT id FROM locations WHERE location_type = 'store_floor' LIMIT 1").fetchone()
+            if loc:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO inventory_balances (product_id, location_id, qty_physical, qty_reserved, updated_at)
+                    VALUES (?, ?, 1, 0, '2026-12-18T00:00:00+00:00')
+                    """,
+                    (self.rec_p1, loc["id"]),
+                )
+            conn.commit()
+            res = backfill_commercial_defaults_from_smuebleria(conn)
+            conn.commit()
+            self.assertGreaterEqual(res["total_products_updated"], 1)
+
+            row = conn.execute(
+                "SELECT status, allowed_formats_json, onboarding_approved, certified_fields_json FROM products WHERE id = ?",
+                (self.rec_p1,),
+            ).fetchone()
+            self.assertEqual(row["status"], "Maestra")
+            self.assertEqual(int(row["onboarding_approved"]), 1)
+            self.assertNotEqual(row["allowed_formats_json"], "[]")
+            self.assertIn('"status": false', row["certified_fields_json"].lower())
+
+            # Probar endpoint /api/config/products/approve-onboarding (Dirección sí, Compras 403)
+            conn.execute("UPDATE products SET onboarding_approved = 0 WHERE id = ?", (self.com_p1,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        c_compras = self._login("compras")
+        c_dir = self._login("direccion")
+        r_forbid = c_compras.post(
+            "/api/config/products/approve-onboarding",
+            json={"product_id": self.com_p1, "password": CREDS["compras"], "reason": "Intento compras"},
+        )
+        self.assertEqual(r_forbid.status_code, 403)
+
+        r_ok = c_dir.post(
+            "/api/config/products/approve-onboarding",
+            json={"product_id": self.com_p1, "password": CREDS["direccion"], "reason": "Alta aprobada Dirección"},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
+        self.assertEqual(r_ok.get_json()["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

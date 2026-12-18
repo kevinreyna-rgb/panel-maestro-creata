@@ -392,6 +392,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refresca los índices en RAM de Google Drive Cotizacipón y MCP-REPOCITORIO (0 copias).",
     )
     parser.add_argument(
+        "--backfill-smuebleria",
+        action="store_true",
+        help="Llena temporalmente estatus (sin certificar), tiendas permitidas y alta en productos con actividad real de SMueblería.",
+    )
+    parser.add_argument(
         "--recompute",
         action="store_true",
         help="Recalcula panel_cache y budget_cache sobre la base SQLite.",
@@ -425,10 +430,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_mcp_only = bool(args.mcp_only and not run_sources)
     run_paso2 = bool(args.paso2 or args.paso2_sales_file or args.paso2_suppliers_file)
     run_kardex = bool(args.import_kardex)
+    run_backfill_sm = bool(args.backfill_smuebleria)
     run_photos = bool(args.photos)
     run_recompute = bool(args.recompute or args.all)
 
-    if not any((run_users, run_sources, run_lppt_only, run_mcp_only, run_paso2, run_kardex, run_photos, run_recompute)):
+    if not any((run_users, run_sources, run_lppt_only, run_mcp_only, run_paso2, run_kardex, run_backfill_sm, run_photos, run_recompute)):
         parser.print_help()
         return 2
 
@@ -597,6 +603,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             report["steps"]["kardex"] = {"status": "error", "error": err_msg}
             has_fatal_error = True
             _log(f"  ERROR en --import-kardex: {err_msg}")
+
+    if run_backfill_sm:
+        _log("[sync_cli] Llenando datos comerciales temporales desde actividad real de SMueblería (solo lectura)...")
+        try:
+            from connectors.live_sync import backfill_commercial_defaults_from_smuebleria
+
+            t_bf = time.monotonic()
+            _ensure_structural_bootstrap(db_path)
+            conn_bf = get_connection(db_path, reuse=False)
+            try:
+                bf_res = backfill_commercial_defaults_from_smuebleria(conn_bf)
+                conn_bf.commit()
+            finally:
+                conn_bf.close()
+            bf_res["elapsed_sec"] = round(time.monotonic() - t_bf, 2)
+            report["steps"]["backfill_smuebleria"] = bf_res
+            _log(
+                f"  OK: {bf_res['total_products_updated']} productos actualizados "
+                f"(estatus={bf_res['updated_status_temporal']}, formatos={bf_res['updated_allowed_formats']}, "
+                f"alta={bf_res['updated_onboarding_approved']}, {bf_res['elapsed_sec']}s)"
+            )
+        except Exception as exc:
+            err_msg = f"backfill_smuebleria: {type(exc).__name__}: {str(exc)[:220]}"
+            report["errors"].append(err_msg)
+            report["steps"]["backfill_smuebleria"] = {"status": "error", "error": err_msg}
+            has_fatal_error = True
+            _log(f"  ERROR en --backfill-smuebleria: {err_msg}")
 
     if run_photos:
         _log("[sync_cli] 3/4 Refrescando índice de fotos en RAM (Google Drive Cotizacipón + MCP-REPOCITORIO)...")

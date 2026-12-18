@@ -401,6 +401,7 @@
     saveProductSet(id, payload) { return this.post(`/api/products/${encodeURIComponent(id)}/set`, payload); },
     getCertifications(key) { return key ? this.getCancellable(key, '/api/config/certifications') : this.get('/api/config/certifications'); },
     certifyProduct(payload) { return this.post('/api/config/certifications/certify', payload); },
+    approveProductOnboarding(payload) { return this.post('/api/config/products/approve-onboarding', payload); },
     getCharacteristics(key) { return key ? this.getCancellable(key, '/api/config/characteristics') : this.get('/api/config/characteristics'); },
     saveCharacteristic(payload) { return this.post('/api/config/characteristics', payload); },
     getTopSubcategories(key) { return key ? this.getCancellable(key, '/api/config/top-subcategories') : this.get('/api/config/top-subcategories'); },

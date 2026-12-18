@@ -2229,6 +2229,10 @@ def sync_all_sources(
                     [(cname, now) for cname in sorted(new_char_catalog_names)],
                 )
 
+        # Enriquecimiento temporal automático desde datos reales de SMueblería (sin inventar ni pisar ediciones manuales)
+        bf_stats = backfill_commercial_defaults_from_smuebleria(conn)
+        stats["smuebleria_backfill"] = bf_stats
+
         stats["total_units_cedis"] = round(stats["total_units_cedis"], 2)
         stats["total_units_floor"] = round(stats["total_units_floor"], 2)
         stats["total_units_store_warehouse"] = round(stats["total_units_store_warehouse"], 2)
@@ -2325,6 +2329,164 @@ def sync_all_sources(
         return summary
     finally:
         conn.close()
+
+
+def backfill_commercial_defaults_from_smuebleria(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Llena temporalmente `allowed_formats_json`, `status` (sin certificar) y `onboarding_approved`
+    a partir de la actividad real ya importada de SMueblería (ventas, inventario u OC abiertas),
+    para que el catálogo activo calcule semáforos y sugeridos sin quedar bloqueado en 'Sin datos'.
+
+    Reglas estrictas:
+    - 100% local sobre SQLite (cero escrituras externas).
+    - Nunca sobrescribe ediciones manuales registradas en `audit_log` ni productos `Candidato`/`Baja`/`Outlet`/`Rezagado`.
+    - Mantiene `certified_fields_json["status"] = False` para que Comercial sepa qué estatus fue asignado temporalmente.
+    """
+    active_formats = [
+        str(r["format"]).strip()
+        for r in conn.execute("SELECT DISTINCT format FROM stores WHERE active = 1 ORDER BY format").fetchall()
+        if str(r["format"] or "").strip()
+    ] or ["Creata", "Living", "Casa"]
+
+    formats_by_prod: Dict[int, set] = {}
+    active_prod_ids: set = set()
+
+    for r in conn.execute(
+        """
+        SELECT ib.product_id, l.location_type, s.format
+        FROM inventory_balances ib
+        JOIN locations l ON l.id = ib.location_id
+        LEFT JOIN stores s ON s.id = l.store_id
+        WHERE ib.qty_physical > 0 OR ib.qty_reserved > 0
+        """
+    ).fetchall():
+        pid = int(r["product_id"])
+        active_prod_ids.add(pid)
+        if r["format"]:
+            formats_by_prod.setdefault(pid, set()).add(str(r["format"]).strip())
+
+    for r in conn.execute(
+        """
+        SELECT DISTINCT sh.product_id, s.format
+        FROM sales_history sh
+        LEFT JOIN stores s ON s.id = sh.store_id
+        WHERE sh.is_return = 0 AND sh.units > 0
+        """
+    ).fetchall():
+        pid = int(r["product_id"])
+        active_prod_ids.add(pid)
+        if r["format"]:
+            formats_by_prod.setdefault(pid, set()).add(str(r["format"]).strip())
+
+    for r in conn.execute(
+        """
+        SELECT DISTINCT pol.product_id
+        FROM purchase_order_lines pol
+        JOIN purchase_orders po ON po.id = pol.po_id
+        WHERE po.status IN ('draft', 'open', 'partial') AND pol.line_status IN ('open', 'partial')
+        """
+    ).fetchall():
+        active_prod_ids.add(int(r["product_id"]))
+
+    manual_edited: Dict[int, set] = {}
+    for r in conn.execute(
+        """
+        SELECT DISTINCT product_id, field_name
+        FROM audit_log
+        WHERE product_id IS NOT NULL
+          AND field_name IN ('status', 'allowed_formats_json', 'format', 'onboarding_approved')
+          AND LOWER(COALESCE(username, '')) NOT IN ('sistema', 'sync_cli', 'cloud_startup')
+        """
+    ).fetchall():
+        manual_edited.setdefault(int(r["product_id"]), set()).add(str(r["field_name"]))
+
+    rows = conn.execute(
+        """
+        SELECT id, category, cost, status, allowed_formats_json,
+               onboarding_approved, certified_fields_json
+        FROM products
+        WHERE archived = 0
+        """
+    ).fetchall()
+
+    counts = {
+        "evaluated_active_products": len(rows),
+        "products_with_smuebleria_activity": len(active_prod_ids),
+        "updated_status_temporal": 0,
+        "updated_allowed_formats": 0,
+        "updated_onboarding_approved": 0,
+        "total_products_updated": 0,
+    }
+
+    for r in rows:
+        pid = int(r["id"])
+        if pid not in active_prod_ids:
+            continue
+        cost_val = float(r["cost"] or 0.0)
+        cat = str(r["category"] or "").strip()
+        if cost_val <= 0 or not cat:
+            continue
+
+        edited = manual_edited.get(pid, set())
+        cur_status = str(r["status"] or "").strip()
+        try:
+            cur_formats = json.loads(r["allowed_formats_json"] or "[]")
+            if not isinstance(cur_formats, list):
+                cur_formats = []
+        except Exception:
+            cur_formats = []
+        cur_onb = int(r["onboarding_approved"] or 0)
+        try:
+            cert_map = json.loads(r["certified_fields_json"] or "{}")
+            if not isinstance(cert_map, dict):
+                cert_map = {}
+        except Exception:
+            cert_map = {}
+
+        new_status = cur_status
+        new_formats = list(cur_formats)
+        new_onb = cur_onb
+        changed = False
+
+        if cur_status in ("", "Sin definir") and "status" not in edited:
+            new_status = "Maestra"
+            cert_map["status"] = False
+            counts["updated_status_temporal"] += 1
+            changed = True
+
+        if not new_formats and "allowed_formats_json" not in edited and "format" not in edited:
+            inferred = sorted(formats_by_prod.get(pid) or active_formats)
+            new_formats = inferred
+            counts["updated_allowed_formats"] += 1
+            changed = True
+
+        if (
+            cur_onb == 0
+            and "onboarding_approved" not in edited
+            and new_status not in ("", "Sin definir", "Candidato")
+            and bool(new_formats)
+        ):
+            new_onb = 1
+            counts["updated_onboarding_approved"] += 1
+            changed = True
+
+        if changed:
+            conn.execute(
+                """
+                UPDATE products
+                SET status = ?, allowed_formats_json = ?, onboarding_approved = ?, certified_fields_json = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    json.dumps(new_formats, ensure_ascii=False),
+                    new_onb,
+                    json.dumps(cert_map, ensure_ascii=False),
+                    pid,
+                ),
+            )
+            counts["total_products_updated"] += 1
+
+    return counts
 
 
 def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:

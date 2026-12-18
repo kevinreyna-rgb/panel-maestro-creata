@@ -1196,6 +1196,52 @@ def certify_product():
     return json_ok({"ok": True, "product_id": int(product_id), "certified_fields": cert_map}, user)
 
 
+@admin_bp.route("/api/config/products/approve-onboarding", methods=["POST"])
+@auth_required("configuracion")
+def approve_product_onboarding():
+    """Aprueba el alta (`onboarding_approved = 1`) de uno o varios productos (Dirección con contraseña)."""
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+    auth_info = authorize_action(
+        conn,
+        user,
+        "product_onboarding_approve",
+        password=data.get("password"),
+        reason=data.get("reason"),
+    )
+    raw_ids = data.get("product_ids")
+    if raw_ids is None and data.get("product_id") is not None:
+        raw_ids = [data.get("product_id")]
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise ValidationSecurityError("Indica al menos un producto para aprobar alta.")
+
+    approved_ids = []
+    for raw_id in raw_ids:
+        pid = int(raw_id)
+        prod = conn.execute("SELECT id, onboarding_approved FROM products WHERE id = ?", (pid,)).fetchone()
+        if not prod:
+            continue
+        conn.execute("UPDATE products SET onboarding_approved = 1 WHERE id = ?", (pid,))
+        record_audit(
+            conn,
+            user=user,
+            entity_type="product",
+            entity_id=pid,
+            product_id=pid,
+            field_name="onboarding_approved",
+            old_value=int(prod["onboarding_approved"] or 0),
+            new_value=1,
+            reason=auth_info["reason"],
+            on_behalf_of=auth_info["on_behalf_of"],
+        )
+        approved_ids.append(pid)
+
+    conn.commit()
+    trigger_recompute(conn)
+    return json_ok({"ok": True, "approved_ids": approved_ids, "count": len(approved_ids)}, user)
+
+
 # ---------------------------------------------------------------------------
 # Estado técnico exclusivo del propietario del sistema (Kevin Reyna):
 # Modo sandbox Odoo 19, conexiones externas solo lectura y fotos Google Drive

@@ -1137,9 +1137,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_ps_open_import_basket
 CREATE UNIQUE INDEX IF NOT EXISTS ux_ps_open_weekly_category
     ON purchase_sessions(category)
     WHERE kind = 'semanal' AND status = 'abierta' AND category IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS ux_op_idempotency_key
-    ON order_proposals(idempotency_key)
-    WHERE idempotency_key IS NOT NULL;
 
 -- 45. Líneas por sesión de compra / canasta con anti-duplicidad a nivel BD
 CREATE TABLE IF NOT EXISTS purchase_session_lines (

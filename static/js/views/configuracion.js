@@ -1001,6 +1001,7 @@
       const res = await window.API.getCertifications('cfg_tab');
       const items = Array.isArray(res) ? res : (res && (res.items || res.pending || res.products)) || [];
       const canCertify = window.App.hasRole(['compras', 'direccion', 'gerente_comercial']);
+      const canApproveOnboarding = window.App.canApproveRole('direccion');
 
       el.innerHTML = `
         <div class="card">
@@ -1016,7 +1017,7 @@
                       <th>Producto</th>
                       <th>Proveedor</th>
                       <th>Campos faltantes o sin certificar</th>
-                      ${canCertify ? '<th>Acción</th>' : ''}
+                      ${canCertify || canApproveOnboarding ? '<th>Acción</th>' : ''}
                     </tr>
                   </thead>
                   <tbody>
@@ -1027,8 +1028,11 @@
                           <td>${window.UI.esc(it.supplier_name || '')}</td>
                           <td>${(it.missing_fields || it.uncertified_fields || []).map((f) => `<span class="pill">${window.UI.esc(f)}</span>`).join(' ')}</td>
                           ${
-                            canCertify
-                              ? `<td><button type="button" class="btn btn-xs btn-primary js-cert-btn" data-pid="${window.UI.esc(it.product_id || it.id)}" data-name="${window.UI.esc(it.name || it.sku)}" data-fields="${window.UI.esc((it.missing_fields || it.uncertified_fields || []).join(','))}">Certificar</button></td>`
+                            canCertify || canApproveOnboarding
+                              ? `<td><div class="row-gap">
+                                  ${canCertify ? `<button type="button" class="btn btn-xs btn-primary js-cert-btn" data-pid="${window.UI.esc(it.product_id || it.id)}" data-name="${window.UI.esc(it.name || it.sku)}" data-fields="${window.UI.esc((it.missing_fields || it.uncertified_fields || []).join(','))}">Certificar</button>` : ''}
+                                  ${canApproveOnboarding ? `<button type="button" class="btn btn-xs js-approve-onb-btn" data-pid="${window.UI.esc(it.product_id || it.id)}" data-name="${window.UI.esc(it.name || it.sku)}">Aprobar alta</button>` : ''}
+                                </div></td>`
                               : ''
                           }
                         </tr>`
@@ -1055,6 +1059,26 @@
           try {
             await window.API.certifyProduct({ product_id: pid, fields, password: auth.password, reason: auth.reason });
             window.App.toast('Datos certificados.', 'success');
+            this.renderPendientes(el);
+          } catch (err) {
+            window.App.toast(err.message, 'error');
+          }
+        });
+      });
+
+      el.querySelectorAll('.js-approve-onb-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pid = btn.getAttribute('data-pid');
+          const name = btn.getAttribute('data-name');
+          const auth = await window.App.promptProtectedAction({
+            title: `Aprobar alta · ${name}`,
+            summaryHtml: `Se aprobará el alta del producto <strong>${window.UI.esc(name)}</strong> para activar su análisis y resurtido.`,
+            confirmLabel: 'Aprobar alta',
+          });
+          if (!auth) return;
+          try {
+            await window.API.approveProductOnboarding({ product_id: Number(pid), password: auth.password, reason: auth.reason });
+            window.App.toast('Alta aprobada.', 'success');
             this.renderPendientes(el);
           } catch (err) {
             window.App.toast(err.message, 'error');

@@ -97,6 +97,12 @@
         options || {}
       );
 
+      if (opts.cache === false) {
+        opts.cache = 'no-store';
+      } else if (opts.cache === true) {
+        delete opts.cache;
+      }
+
       if (opts.body && !(opts.body instanceof FormData) && typeof opts.body === 'object') {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(opts.body);
@@ -450,6 +456,9 @@
       const sign = n < 0 ? '-' : '';
       const formatted = `${sign}$${fmtInt.format(Math.round(Math.abs(n)))}`;
       if (!kindLabel) return formatted;
+      if (kindLabel === 'costo_iva') {
+        return `<span>${formatted}</span><span class="money-tag">costo con IVA</span>`;
+      }
       return `<span>${formatted}</span><span class="money-tag">${this.esc(kindLabel)} sin IVA</span>`;
     },
 
@@ -510,7 +519,7 @@
 
     dualPhotos(productUrl, finishUrl, name, productId, options) {
       const opts = options || {};
-      const hideFinish = Boolean(opts.hideFinish);
+      const hideFinish = opts.hideFinish !== false;
       const pidAttr = productId !== undefined && productId !== null ? ` data-product-id="${this.esc(productId)}"` : '';
       const altProd = this.esc(name || 'Producto');
       const dim = hideFinish ? 68 : 42;

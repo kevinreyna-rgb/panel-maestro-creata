@@ -1038,10 +1038,9 @@
       const field = col.edit_field || col.key;
       const isSelected = this.state.selectedCell && this.state.selectedCell.productId === r.id && this.state.selectedCell.field === field;
 
-      // 1. Fotos (en vistas de Compras/Descuentos oculta muestra de tela al lado y agranda la foto; la tela se ve en vista rápida al pasar el cursor)
+      // 1. Foto del producto en tabla (las telas viven dentro de la ficha del producto y en vista rápida)
       if (col.key === 'photos') {
-        const hideFinish = this.state.openBlocks.has('Resurtido') || this.state.openBlocks.has('Precio');
-        return `<td class="${stickyCls}">${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, r.id, { hideFinish })}</td>`;
+        return `<td class="${stickyCls}">${window.UI.dualPhotos(r.photo_product_url, r.photo_finish_url, r.name, r.id, { hideFinish: true })}</td>`;
       }
 
       // 2. Producto y clave (con punto de semáforo y acceso a vista rápida / ficha)

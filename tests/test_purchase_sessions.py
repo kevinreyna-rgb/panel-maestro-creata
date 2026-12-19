@@ -19,6 +19,7 @@ Valida:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -686,6 +687,356 @@ class TestPurchaseSessionsComplemento(unittest.TestCase):
         )
         self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
         self.assertEqual(r_ok.get_json()["count"], 1)
+
+    def test_07_telas_out_of_panel_and_inside_product_with_d3(self) -> None:
+        """Telas excluidas por defecto del Panel y Sesión de compra, accesibles con filtro y vinculadas en la Ficha con D3 estricto."""
+        from engines.pipeline import recompute_all
+        from routes import invalidate_caches
+
+        conn = get_connection(self.db_path, reuse=False)
+        try:
+            # Insertar 2 telas en catálogo Telas y asignar Tela: Distraction Natural a rec_p1
+            cur1 = conn.execute(
+                """
+                INSERT INTO products (
+                    sku, name, model_name, category, supplier_id, cost, list_price, cbm,
+                    production_days, min_order_qty, order_multiple, status,
+                    allowed_formats_json, allowed_cities_json, onboarding_approved, archived, created_at
+                ) VALUES ('TELA-DIS-NAT', 'TELA DISTRACTION NATURAL', 'DISTRACTION', 'Telas', ?, 420.0, 990.0, 0.05, 10, 1, 1, 'Maestra', '["Creata"]', '["Cancún"]', 1, 0, '2026-12-18T00:00:00+00:00')
+                """,
+                (self.sup_nac_id,),
+            )
+            tela_match_id = int(cur1.lastrowid)
+            cur2 = conn.execute(
+                """
+                INSERT INTO products (
+                    sku, name, model_name, category, supplier_id, cost, list_price, cbm,
+                    production_days, min_order_qty, order_multiple, status,
+                    allowed_formats_json, allowed_cities_json, onboarding_approved, archived, created_at
+                ) VALUES ('TELA-OTRA-AZUL', 'MAQ-ARTELL ARUBA AZUL OSCURO', 'ARUBA', 'Telas', ?, 310.0, 750.0, 0.05, 10, 1, 1, 'Maestra', '["Creata"]', '["Cancún"]', 1, 0, '2026-12-18T00:00:00+00:00')
+                """,
+                (self.sup_nac_id,),
+            )
+            tela_other_id = int(cur2.lastrowid)
+            # Existencia en tienda propia del gerente_tienda (4) y en otra tienda/CEDIS (10)
+            store_user_info = next(u for u in DEMO_USERS_CREDENTIALS if u["role"] == "gerente_tienda")
+            u_row = conn.execute("SELECT store_id FROM users WHERE username = ?", (store_user_info["username"],)).fetchone()
+            own_sid = int(u_row["store_id"])
+            own_loc = conn.execute(
+                "SELECT id FROM locations WHERE store_id = ? AND is_sellable = 1 LIMIT 1", (own_sid,)
+            ).fetchone()
+            other_loc = conn.execute(
+                "SELECT id FROM locations WHERE (store_id IS NULL OR store_id <> ?) AND is_sellable = 1 LIMIT 1",
+                (own_sid,),
+            ).fetchone()
+            if own_loc:
+                conn.execute(
+                    "INSERT OR REPLACE INTO inventory_balances (product_id, location_id, qty_physical, qty_reserved, updated_at) VALUES (?, ?, 4, 0, '2026-12-18T00:00:00+00:00')",
+                    (tela_match_id, own_loc["id"]),
+                )
+            if other_loc:
+                conn.execute(
+                    "INSERT OR REPLACE INTO inventory_balances (product_id, location_id, qty_physical, qty_reserved, updated_at) VALUES (?, ?, 10, 0, '2026-12-18T00:00:00+00:00')",
+                    (tela_match_id, other_loc["id"]),
+                )
+            conn.execute(
+                "UPDATE products SET characteristics_json = ? WHERE id = ?",
+                ('["Tela: Distraction Natural", "Color: Arena"]', self.rec_p1),
+            )
+            # Trampa de coincidencia parcial: "Aruba Azul" NO debe empatar con "MAQ-ARTELL ARUBA AZUL OSCURO"
+            conn.execute(
+                "UPDATE products SET characteristics_json = ? WHERE id = ?",
+                ('["Tela: Aruba Azul"]', self.com_p1),
+            )
+            conn.commit()
+            recompute_all(conn)
+            conn.commit()
+        finally:
+            conn.close()
+        invalidate_caches(self.db_path)
+
+        c_compras = self._login("compras")
+        store_user = next(u["username"] for u in DEMO_USERS_CREDENTIALS if u["role"] == "gerente_tienda")
+        c_tienda = self._login(store_user)
+
+        # 1. GET /api/panel sin filtro excluye Telas
+        r_panel = c_compras.get("/api/panel")
+        self.assertEqual(r_panel.status_code, 200)
+        p_data = r_panel.get_json()
+        cats_default = {r["category"] for r in p_data["rows"]}
+        self.assertNotIn("Telas", cats_default)
+        row_ids = {r["id"] for r in p_data["rows"]}
+        self.assertNotIn(tela_match_id, row_ids)
+        self.assertNotIn(tela_other_id, row_ids)
+
+        # 2. GET /api/panel?category=Telas SÍ devuelve Telas
+        r_telas = c_compras.get("/api/panel?category=Telas")
+        self.assertEqual(r_telas.status_code, 200)
+        t_rows = r_telas.get_json()["rows"]
+        self.assertEqual(len(t_rows), 2)
+        self.assertTrue(all(r["category"] == "Telas" for r in t_rows))
+
+        # 3. Sesión de compra: calendario excluye Telas y /open con Telas da 400
+        r_sched = c_compras.get("/api/purchase-sessions/schedule")
+        self.assertEqual(r_sched.status_code, 200)
+        sched_cats = {c["category"] for c in r_sched.get_json()["categories"]}
+        self.assertNotIn("Telas", sched_cats)
+
+        r_open_telas = c_compras.post("/api/purchase-sessions/open", json={"category": "Telas"})
+        self.assertEqual(r_open_telas.status_code, 400)
+
+        # 4. Ficha del producto con Tela: Distraction Natural devuelve empate exacto (y costo para Compras)
+        r_det_c = c_compras.get(f"/api/products/{self.rec_p1}")
+        self.assertEqual(r_det_c.status_code, 200)
+        det_c = r_det_c.get_json()
+        self.assertEqual(det_c["product_fabrics_meta"], ["Distraction Natural"])
+        self.assertEqual(len(det_c["related_fabrics"]), 1)
+        self.assertEqual(det_c["related_fabrics"][0]["sku"], "TELA-DIS-NAT")
+        self.assertEqual(det_c["related_fabrics"][0]["supplier_cost"], 420.0)
+        # prev_id / next_id no apuntan a productos de Telas
+        self.assertNotIn(det_c["prev_id"], (tela_match_id, tela_other_id))
+        self.assertNotIn(det_c["next_id"], (tela_match_id, tela_other_id))
+
+        # 5. Producto con característica parcial ("Tela: Aruba Azul") NO empata con "MAQ-ARTELL ARUBA AZUL OSCURO" (cero falsos positivos)
+        r_det_gen = c_compras.get(f"/api/products/{self.com_p1}")
+        self.assertEqual(r_det_gen.status_code, 200)
+        self.assertEqual(r_det_gen.get_json()["related_fabrics"], [])
+
+        # 6. D3 estricto: gerente_tienda NO ve costo ni stock_available_total de otras tiendas en related_fabrics
+        r_det_t = c_tienda.get(f"/api/products/{self.rec_p1}")
+        self.assertEqual(r_det_t.status_code, 200)
+        det_t = r_det_t.get_json()
+        self.assertEqual(len(det_t["related_fabrics"]), 1)
+        rf_t = det_t["related_fabrics"][0]
+        self.assertNotIn("cost", json.dumps(rf_t).lower())
+        self.assertNotIn("stock_available_total", rf_t)
+        self.assertEqual(rf_t.get("own_store_stock"), 4.0)
+
+    def test_08_version_lock_draft_pos_and_odoo_readiness(self) -> None:
+        """Bloqueo optimista 409 en postpone/discard, draft_pos en /api/budget y estado honesto/outbox de Odoo 19."""
+        from connectors.odoo_adapter import get_odoo_adapter
+
+        c_compras = self._login("compras")
+        c_dir = self._login("direccion")
+
+        # 1. Bloqueo optimista en rama else (pospuesto/descartado/cantidad sin seleccionar)
+        r_open = c_compras.post("/api/purchase-sessions/open", json={"category": "Recámaras"})
+        self.assertIn(r_open.status_code, (200, 201))
+        sd = r_open.get_json()
+        sid = sd["session"]["id"]
+        l1 = next(l for l in sd["lines"] if l["product_id"] == self.rec_p1)
+        stale_v = l1["version"]
+
+        r_ok = c_compras.patch(
+            f"/api/purchase-sessions/{sid}/lines/{l1['id']}",
+            json={"state": "pospuesto", "reason_code": "esperar", "review_date": "2026-12-30", "version": stale_v},
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        r_conflict = c_compras.patch(
+            f"/api/purchase-sessions/{sid}/lines/{l1['id']}",
+            json={"state": "descartado", "reason_code": "negociar", "version": stale_v},
+        )
+        self.assertEqual(r_conflict.status_code, 409)
+        self.assertEqual(r_conflict.get_json()["code"], "version_conflict")
+
+        # 2. Aprobar propuesta genera OC borrador visible en GET /api/budget -> draft_pos y registra odoo_outbox
+        cur_v = r_ok.get_json()["line"]["version"]
+        r_sel = c_compras.patch(
+            f"/api/purchase-sessions/{sid}/lines/{l1['id']}",
+            json={"state": "seleccionado", "qty": 2, "version": cur_v},
+        )
+        self.assertEqual(r_sel.status_code, 200)
+        r_send = c_compras.post(f"/api/purchase-sessions/{sid}/preview", json={"idempotency_key": "t08-k1"})
+        self.assertEqual(r_send.status_code, 201)
+        prop_id = r_send.get_json()["proposal_id"]
+
+        r_app = c_dir.post(
+            f"/api/proposals/{prop_id}/decide",
+            json={"decision": "aprobar", "password": CREDS["direccion"], "reason": "Aprobar borrador"},
+        )
+        self.assertEqual(r_app.status_code, 200)
+        app_json = r_app.get_json()
+        rfq_docs = app_json.get("sandbox_docs") or app_json.get("odoo_documents") or []
+        self.assertTrue(rfq_docs, app_json)
+        po_id = rfq_docs[0]["po_id"]
+
+        r_bud = c_dir.get("/api/budget")
+        self.assertEqual(r_bud.status_code, 200)
+        draft_pos = r_bud.get_json().get("draft_pos") or []
+        self.assertTrue(any(d["id"] == po_id for d in draft_pos))
+
+        # 3. Confirmar OC borrador quita de draft_pos y agrega evento en odoo_outbox
+        r_conf = c_dir.post(
+            f"/api/purchase-orders/{po_id}/confirm",
+            json={"password": CREDS["direccion"], "reason": "Confirmación desde UI"},
+        )
+        self.assertEqual(r_conf.status_code, 200)
+        r_bud2 = c_dir.get("/api/budget")
+        draft_pos2 = r_bud2.get_json().get("draft_pos") or []
+        self.assertFalse(any(d["id"] == po_id for d in draft_pos2))
+
+        # 4. Estado honesto de OdooAdapter (incluso instanciado con mode='odoo19') + odoo_outbox + dry_run sin credenciales
+        from connectors.odoo_adapter import OdooAdapter
+
+        conn = get_connection(self.db_path, reuse=False)
+        try:
+            adapter = get_odoo_adapter()
+            st = adapter.get_status(conn)
+            self.assertEqual(st["mode"], "sandbox")
+            self.assertFalse(st["connected_to_live_odoo"])
+            self.assertFalse(st["live_writer_implemented"])
+            self.assertGreaterEqual(st["outbox_count"], 2)
+
+            st_forced = OdooAdapter(mode="odoo19").get_status(conn)
+            self.assertEqual(st_forced["mode"], "sandbox")
+            self.assertFalse(st_forced["connected_to_live_odoo"])
+            self.assertFalse(st_forced["write_enabled"])
+
+            dry = adapter.odoo_dry_run_match(conn, product_ids=[self.rec_p1])
+            self.assertFalse(dry["ok"])
+            self.assertFalse(dry["configured"])
+
+            # Simular OdooReadOnlyClient configurado: verifica res.partner remoto y rechaza SKU vacío
+            from unittest.mock import patch
+
+            rec_row = conn.execute("SELECT sku, supplier_id FROM products WHERE id = ?", (self.rec_p1,)).fetchone()
+            conn.execute("UPDATE suppliers SET odoo_partner_id = 999 WHERE id = ?", (rec_row["supplier_id"],))
+            conn.commit()
+            with patch("connectors.odoo_readonly.OdooReadOnlyClient.is_configured", return_value=True), patch(
+                "connectors.odoo_readonly.OdooReadOnlyClient.search_read",
+                side_effect=lambda model, **kw: (
+                    [{"id": 10, "default_code": rec_row["sku"], "name": "Prod"}]
+                    if model == "product.product"
+                    else []  # res.partner NO existe en Odoo -> debe fallar ok=False
+                ),
+            ):
+                dry_missing_partner = adapter.odoo_dry_run_match(conn, product_ids=[self.rec_p1])
+                self.assertFalse(dry_missing_partner["ok"])
+                self.assertEqual(len(dry_missing_partner["unverified_remote_suppliers"]), 1)
+
+            with patch("connectors.odoo_readonly.OdooReadOnlyClient.is_configured", return_value=True), patch(
+                "connectors.odoo_readonly.OdooReadOnlyClient.search_read",
+                side_effect=lambda model, **kw: (
+                    [{"id": 10, "default_code": rec_row["sku"], "name": "Prod"}]
+                    if model == "product.product"
+                    else [{"id": 999, "name": "Proveedor OK"}]
+                ),
+            ):
+                dry_ok = adapter.odoo_dry_run_match(conn, product_ids=[self.rec_p1])
+                self.assertTrue(dry_ok["ok"], dry_ok)
+
+                # SKU vacío y proveedor faltante deben fallar ok=False
+                cur_nosku = conn.execute(
+                    """
+                    INSERT INTO products (
+                        sku, name, model_name, category, supplier_id, cost, list_price, cbm,
+                        production_days, min_order_qty, order_multiple, status,
+                        allowed_formats_json, allowed_cities_json, onboarding_approved, archived, created_at
+                    ) VALUES ('', 'SIN SKU', 'M', 'Salas', ?, 100.0, 200.0, 0.1, 10, 1, 1, 'Maestra', '["Creata"]', '["Cancún"]', 1, 0, '2026-12-19T00:00:00+00:00')
+                    """,
+                    (rec_row["supplier_id"],),
+                )
+                nosku_id = int(cur_nosku.lastrowid)
+                dry_nosku = adapter.odoo_dry_run_match(conn, product_ids=[self.rec_p1, nosku_id])
+                self.assertFalse(dry_nosku["ok"])
+                self.assertIn(nosku_id, dry_nosku["products_without_sku"])
+
+                # Producto con supplier_id huérfano (no existe en suppliers) debe fallar ok=False
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                cur_nosup = conn.execute(
+                    """
+                    INSERT INTO products (
+                        sku, name, model_name, category, supplier_id, cost, list_price, cbm,
+                        production_days, min_order_qty, order_multiple, status,
+                        allowed_formats_json, allowed_cities_json, onboarding_approved, archived, created_at
+                    ) VALUES (?, 'SIN PROV', 'M', 'Salas', 999999, 100.0, 200.0, 0.1, 10, 1, 1, 'Maestra', '["Creata"]', '["Cancún"]', 1, 0, '2026-12-19T00:00:00+00:00')
+                    """,
+                    (rec_row["sku"] + "-X",),
+                )
+                nosup_id = int(cur_nosup.lastrowid)
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = ON;")
+                dry_nosup = adapter.odoo_dry_run_match(conn, product_ids=[nosup_id])
+                self.assertFalse(dry_nosup["ok"])
+                self.assertTrue(
+                    any(m.get("reason") == "supplier_not_found_in_local_db" for m in dry_nosup["missing_suppliers"]),
+                    dry_nosup,
+                )
+
+                # ID de producto inexistente en product_ids debe fallar ok=False
+                dry_missing_pid = adapter.odoo_dry_run_match(conn, product_ids=[self.rec_p1, 9999999])
+                self.assertFalse(dry_missing_pid["ok"])
+                self.assertIn(9999999, dry_missing_pid["missing_product_ids"])
+        finally:
+            conn.close()
+
+    def test_09_import_basket_hard_cap_requires_override_for_all_roles(self) -> None:
+        """Brecha 1.2 / Criterio (c): canasta de importación excedida bloquea 403 incluso para Dirección hasta budget-override con contraseña."""
+        c_compras = self._login("compras")
+        c_dir = self._login("direccion")
+
+        # Abrir sesión de Recámaras y seleccionar producto de importación (se enruta a canasta de ADS)
+        r_open = c_compras.post("/api/purchase-sessions/open", json={"category": "Recámaras"})
+        self.assertIn(r_open.status_code, (200, 201))
+        sd = r_open.get_json()
+        sid = sd["session"]["id"]
+        imp_line = next(l for l in sd["lines"] if l["supplier_id"] == self.sup_imp_id)
+        r_sel = c_compras.patch(
+            f"/api/purchase-sessions/{sid}/lines/{imp_line['id']}",
+            json={"state": "seleccionado", "qty": 5, "version": imp_line["version"]},
+        )
+        self.assertEqual(r_sel.status_code, 200)
+        baskets = c_compras.get("/api/import-baskets").get_json()["baskets"]
+        ads_b = next(x for x in baskets if x["supplier_id"] == self.sup_imp_id)
+        basket_id = ads_b["basket_id"]
+        self.assertIsNotNone(basket_id)
+
+        # Fijar tope duro bajo para Recámaras en budget_cache (ej. $1,000) -> la canasta lo excede
+        conn = get_connection(self.db_path, reuse=False)
+        try:
+            row_bc = conn.execute("SELECT data_json FROM budget_cache WHERE category = 'Recámaras'").fetchone()
+            cb = json.loads(row_bc["data_json"]) if row_bc else {}
+            cb["gross_cap"] = 1000.0
+            cb["committed"] = 0.0
+            conn.execute(
+                "UPDATE budget_cache SET data_json = ? WHERE category = 'Recámaras'",
+                (json.dumps(cb),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 1. Compras intenta cerrar canasta -> 403 budget_cap_exceeded
+        r_c_blk = c_compras.post(
+            f"/api/import-baskets/{self.sup_imp_id}/close",
+            json={"password": CREDS["compras"], "reason": "Intento compras sobre tope"},
+        )
+        self.assertEqual(r_c_blk.status_code, 403)
+        self.assertEqual(r_c_blk.get_json()["code"], "budget_cap_exceeded")
+
+        # 2. Dirección SIN budget-override explícito también recibe 403 budget_cap_exceeded
+        r_d_blk = c_dir.post(
+            f"/api/import-baskets/{self.sup_imp_id}/close",
+            json={"password": CREDS["direccion"], "reason": "Intento dirección sin override"},
+        )
+        self.assertEqual(r_d_blk.status_code, 403)
+        self.assertEqual(r_d_blk.get_json()["code"], "budget_cap_exceeded")
+
+        # 3. Dirección autoriza explícitamente el override presupuestal en la canasta (con contraseña y bitácora)
+        r_ov = c_dir.post(
+            f"/api/purchase-sessions/{basket_id}/budget-override",
+            json={"password": CREDS["direccion"], "reason": "Autorización embarque importación"},
+        )
+        self.assertEqual(r_ov.status_code, 200, r_ov.get_data(as_text=True))
+
+        # 4. Ahora sí el cierre de canasta crea la propuesta (201)
+        r_ok = c_compras.post(
+            f"/api/import-baskets/{self.sup_imp_id}/close",
+            json={"password": CREDS["compras"], "reason": "Cierre autorizado de canasta"},
+        )
+        self.assertEqual(r_ok.status_code, 201, r_ok.get_data(as_text=True))
+        self.assertTrue(r_ok.get_json().get("proposal_id"))
 
 
 if __name__ == "__main__":

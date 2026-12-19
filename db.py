@@ -2417,6 +2417,34 @@ def _migrate_purchase_sessions_schema(conn: sqlite3.Connection) -> None:
         """
     )
 
+    # 6. Preparación segura para integración Odoo 19 (ID de partner y cola idempotente outbox)
+    sup_cols = {r[1] for r in conn.execute("PRAGMA table_info(suppliers);").fetchall()}
+    if sup_cols and "odoo_partner_id" not in sup_cols:
+        conn.execute("ALTER TABLE suppliers ADD COLUMN odoo_partner_id INTEGER;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS odoo_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            operation TEXT NOT NULL,
+            po_id INTEGER REFERENCES purchase_orders(id),
+            proposal_id INTEGER REFERENCES order_proposals(id),
+            supplier_id INTEGER REFERENCES suppliers(id),
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'sandbox_local'
+                CHECK (status IN ('sandbox_local', 'pending_sync', 'synced', 'error')),
+            odoo_external_id TEXT,
+            last_error TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_odoo_outbox_status ON odoo_outbox(status, created_at DESC);"
+    )
+
 
 def _migrate_purchase_sessions_permissions(conn: sqlite3.Connection) -> None:
     """Agrega de forma idempotente las acciones de Sesión de Compra en `role_permissions`."""

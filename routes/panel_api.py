@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 import uuid
 from collections import defaultdict
 from datetime import datetime
@@ -57,6 +58,194 @@ panel_bp = Blueprint("panel_api", __name__)
 
 # Pila de deshacer en memoria por usuario (solo para cambios no protegidos de la sesión)
 _UNDO_STACK: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+
+# Caché en memoria del índice de telas (se reconstruye automáticamente cuando cambia la BD)
+_FABRIC_INDEX_CACHE: Dict[str, Any] = {"key": None, "data": None}
+_FABRIC_NAME_PREFIXES = ("maq artell ", "maqaco ", "maqfor ", "maqfar ", "maq ", "telfor ", "tela ")
+_FABRIC_NAME_SUFFIXES = (" tela descontinuada", " tela descontinuad", " descontinuada")
+
+
+def _norm_fabric_text(text: Any) -> str:
+    raw = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", " ", raw).strip()
+
+
+def _clean_fabric_catalog_name(name: Any) -> str:
+    cleaned = _norm_fabric_text(name)
+    for pref in _FABRIC_NAME_PREFIXES:
+        if cleaned.startswith(pref):
+            cleaned = cleaned[len(pref):].strip()
+    for suf in _FABRIC_NAME_SUFFIXES:
+        if cleaned.endswith(suf):
+            cleaned = cleaned[: -len(suf)].strip()
+    return cleaned
+
+
+def _is_fabric_category(category: Any) -> bool:
+    return _norm_fabric_text(category) in ("telas", "tela")
+
+
+def _get_fabric_index(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Construye y cachea el índice de productos de categoría Telas keyed por estado de BD."""
+    db_list = conn.execute("PRAGMA database_list;").fetchall()
+    db_file = str(db_list[0][2] or "") if db_list else ""
+    cache_key = (db_file, get_db_state_stamp(conn))
+    with _CACHE_LOCK:
+        if _FABRIC_INDEX_CACHE.get("key") == cache_key and _FABRIC_INDEX_CACHE.get("data") is not None:
+            return _FABRIC_INDEX_CACHE["data"]
+
+    rows = conn.execute(
+        """
+        SELECT p.id, p.sku, p.supplier_sku, p.photo_key, p.name, p.model_name,
+               p.cost, s.name AS supplier_name,
+               COALESCE(SUM(CASE WHEN l.is_sellable = 1 THEN COALESCE(ib.qty_physical, 0) - COALESCE(ib.qty_reserved, 0) ELSE 0 END), 0) AS stock_avail
+        FROM products p
+        LEFT JOIN suppliers s ON s.id = p.supplier_id
+        LEFT JOIN inventory_balances ib ON ib.product_id = p.id
+        LEFT JOIN locations l ON l.id = ib.location_id
+        WHERE p.archived = 0 AND LOWER(TRIM(COALESCE(p.category, ''))) IN ('telas', 'tela')
+        GROUP BY p.id
+        ORDER BY p.name
+        """
+    ).fetchall()
+
+    by_exact: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        full_norm = _norm_fabric_text(r["name"])
+        clean_norm = _clean_fabric_catalog_name(r["name"])
+        entry = {
+            "id": int(r["id"]),
+            "sku": r["sku"],
+            "supplier_sku": r["supplier_sku"],
+            "photo_key": r["photo_key"],
+            "name": r["name"],
+            "model_name": r["model_name"] or "",
+            "supplier_name": r["supplier_name"] or "",
+            "cost": round(float(r["cost"] or 0.0), 2),
+            "stock_available_total": round(max(0.0, float(r["stock_avail"] or 0.0)), 1),
+        }
+        items.append(entry)
+        for k in {full_norm, clean_norm}:
+            if k:
+                by_exact[k].append(entry)
+
+    index_data = {"by_exact": dict(by_exact), "items": items}
+    with _CACHE_LOCK:
+        _FABRIC_INDEX_CACHE["key"] = cache_key
+        _FABRIC_INDEX_CACHE["data"] = index_data
+    return index_data
+
+
+def _get_related_fabrics_for_product(
+    conn: sqlite3.Connection,
+    *,
+    product_id: int,
+    user: Dict[str, Any],
+    max_items: int = 6,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Devuelve las características de tela declaradas y las telas vinculadas (sin falsos positivos y con D3 estricto)."""
+    row = conn.execute(
+        "SELECT category, characteristics_json FROM products WHERE id = ?",
+        (int(product_id),),
+    ).fetchone()
+    if not row or _is_fabric_category(row["category"]):
+        return [], []
+
+    raw_chars = row["characteristics_json"] or "[]"
+    try:
+        chars = json.loads(raw_chars)
+    except Exception:
+        chars = []
+    if not isinstance(chars, list):
+        chars = []
+
+    declared_fabrics: List[str] = []
+    for ch in chars:
+        if not isinstance(ch, str):
+            continue
+        s = ch.strip()
+        if s.lower().startswith("tela:"):
+            val = s.split(":", 1)[1].strip()
+            if val and val not in declared_fabrics:
+                declared_fabrics.append(val)
+
+    if not declared_fabrics:
+        return [], []
+
+    idx = _get_fabric_index(conn)
+    by_exact = idx["by_exact"]
+
+    matched_raw: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for val in declared_fabrics:
+        ntv = _norm_fabric_text(val)
+        if not ntv:
+            continue
+        # Empate estrictamente exacto (nombre normalizado o nombre limpio sin prefijo de catálogo),
+        # evitando falsos positivos por subconjuntos parciales (ej. "Aruba Azul" != "Aruba Azul Oscuro").
+        for f in by_exact.get(ntv) or []:
+            if f["id"] not in seen_ids:
+                seen_ids.add(f["id"])
+                matched_raw.append(f)
+                if len(matched_raw) >= max_items:
+                    break
+        if len(matched_raw) >= max_items:
+            break
+
+    if not matched_raw:
+        return declared_fabrics, []
+
+    is_store = user.get("role") == "gerente_tienda"
+    own_store_id = int(user["store_id"]) if (is_store and user.get("store_id")) else None
+    cost_access = get_field_access_for_user(conn, user, "cost")
+    can_see_cost = (not is_store) and bool(cost_access.get("visible", True))
+
+    own_stock_map: Dict[int, float] = {}
+    if own_store_id is not None:
+        pids = [m["id"] for m in matched_raw]
+        ph = ",".join("?" for _ in pids)
+        srows = conn.execute(
+            f"""
+            SELECT ib.product_id,
+                   COALESCE(SUM(COALESCE(ib.qty_physical, 0) - COALESCE(ib.qty_reserved, 0)), 0) AS qty
+            FROM inventory_balances ib
+            JOIN locations l ON l.id = ib.location_id
+            WHERE ib.product_id IN ({ph}) AND l.store_id = ? AND l.is_sellable = 1
+            GROUP BY ib.product_id
+            """,
+            (*pids, own_store_id),
+        ).fetchall()
+        own_stock_map = {int(sr["product_id"]): round(max(0.0, float(sr["qty"] or 0.0)), 1) for sr in srows}
+
+    photo_idx = get_photo_index()
+    out: List[Dict[str, Any]] = []
+    for f in matched_raw:
+        pinfo = photo_idx.get_photos_for_product(
+            f["sku"],
+            photo_key=f.get("photo_key"),
+            supplier_sku=f.get("supplier_sku"),
+            product_name=f["name"],
+            auto_sync=False,
+        ) or {}
+        photo_url = pinfo.get("finish_photo_url") or pinfo.get("product_photo_url")
+        item: Dict[str, Any] = {
+            "id": f["id"],
+            "sku": f["sku"],
+            "name": f["name"],
+            "supplier_name": f["supplier_name"],
+            "photo_url": photo_url,
+        }
+        if is_store:
+            # D3 estricto: gerente_tienda solo recibe la existencia de su propia tienda (cero datos de otras tiendas ni costos)
+            item["own_store_stock"] = own_stock_map.get(f["id"], 0.0) if own_store_id is not None else 0.0
+        else:
+            item["stock_available_total"] = f["stock_available_total"]
+            if can_see_cost:
+                item["supplier_cost"] = f["cost"]
+        out.append(item)
+
+    return declared_fabrics, out
 
 # Mapeo entre claves de campo enviadas por la UI y columnas en BD + permiso de security.py
 EDIT_FIELD_MAP: Dict[str, Tuple[str, str]] = {
@@ -479,6 +668,11 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
             if not status_f and st == "Baja":
                 continue
 
+        # Excluir categoría Telas por defecto del Panel maestro (las telas viven dentro de cada producto;
+        # siguen accesibles solo si el usuario filtra explícitamente category=Telas)
+        if not cat_f and _is_fabric_category(r.get("category")):
+            continue
+
         if only_red and (r.get("semaphore") or {}).get("color") != "rojo":
             continue
         if sem_f:
@@ -870,7 +1064,13 @@ def get_panel():
 
         group_by = (request.args.get("group_by") or "").strip()
         groups = _build_groups(filtered_raw, group_by)
-        top_bar = _compute_top_bar(cached_rows, budgets)
+        cat_arg = (request.args.get("category") or "").strip()
+        top_bar_rows = (
+            cached_rows
+            if _is_fabric_category(cat_arg)
+            else [r for r in cached_rows if not _is_fabric_category(r.get("category"))]
+        )
+        top_bar = _compute_top_bar(top_bar_rows, budgets)
 
         total_count = len(filtered_raw)
         page_arg = request.args.get("page", "").strip()
@@ -1004,14 +1204,41 @@ def get_product_detail(product_id: int):
                 for s in sib_rows
             ]
 
-    prev_row = conn.execute(
-        "SELECT MAX(product_id) FROM panel_cache WHERE product_id < ?", (product_id,)
-    ).fetchone()
-    next_row = conn.execute(
-        "SELECT MIN(product_id) FROM panel_cache WHERE product_id > ?", (product_id,)
-    ).fetchone()
+    is_current_fabric = _is_fabric_category(prod.get("category"))
+    if is_current_fabric:
+        prev_row = conn.execute(
+            "SELECT MAX(product_id) FROM panel_cache WHERE product_id < ?", (product_id,)
+        ).fetchone()
+        next_row = conn.execute(
+            "SELECT MIN(product_id) FROM panel_cache WHERE product_id > ?", (product_id,)
+        ).fetchone()
+    else:
+        prev_row = conn.execute(
+            """
+            SELECT MAX(pc.product_id)
+            FROM panel_cache pc
+            JOIN products p ON p.id = pc.product_id
+            WHERE pc.product_id < ?
+              AND LOWER(TRIM(COALESCE(p.category, ''))) NOT IN ('telas', 'tela')
+            """,
+            (product_id,),
+        ).fetchone()
+        next_row = conn.execute(
+            """
+            SELECT MIN(pc.product_id)
+            FROM panel_cache pc
+            JOIN products p ON p.id = pc.product_id
+            WHERE pc.product_id > ?
+              AND LOWER(TRIM(COALESCE(p.category, ''))) NOT IN ('telas', 'tela')
+            """,
+            (product_id,),
+        ).fetchone()
     prev_id = int(prev_row[0]) if prev_row and prev_row[0] is not None else None
     next_id = int(next_row[0]) if next_row and next_row[0] is not None else None
+
+    declared_fabrics, related_fabrics = _get_related_fabrics_for_product(
+        conn, product_id=product_id, user=user
+    )
 
     # Historial en bitácora del producto
     hist_rows = conn.execute(
@@ -1136,6 +1363,8 @@ def get_product_detail(product_id: int):
             "history": history,
             "set_siblings": set_siblings,
             "comments": comments,
+            "product_fabrics_meta": declared_fabrics,
+            "related_fabrics": related_fabrics,
             "prev_id": prev_id,
             "next_id": next_id,
         },

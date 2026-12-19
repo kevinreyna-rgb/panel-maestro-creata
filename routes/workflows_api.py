@@ -158,6 +158,42 @@ def get_budget():
             "payment_grand_total": raw_cal.get("grand_total", 0.0),
         }
 
+        draft_po_rows = conn.execute(
+            """
+            SELECT po.id, po.po_number, po.odoo_rfq_ref, po.supplier_id, s.name AS supplier_name,
+                   po.category, po.order_date, po.current_promised_date, po.cut_window_until,
+                   po.status, po.session_id,
+                   COUNT(pol.id) AS lines_count,
+                   COALESCE(SUM(pol.qty_ordered), 0) AS total_units,
+                   COALESCE(SUM(pol.qty_ordered * pol.unit_cost), 0.0) AS subtotal_no_iva
+            FROM purchase_orders po
+            JOIN suppliers s ON s.id = po.supplier_id
+            LEFT JOIN purchase_order_lines pol ON pol.po_id = po.id
+            WHERE po.status = 'draft'
+            GROUP BY po.id
+            ORDER BY po.id DESC
+            """
+        ).fetchall()
+        draft_pos = [
+            {
+                "id": int(r["id"]),
+                "po_number": r["po_number"],
+                "odoo_rfq_ref": r["odoo_rfq_ref"],
+                "supplier_id": int(r["supplier_id"]),
+                "supplier_name": r["supplier_name"],
+                "category": r["category"] or "",
+                "order_date": r["order_date"],
+                "promised_date": r["current_promised_date"],
+                "cut_window_until": r["cut_window_until"],
+                "status": r["status"],
+                "session_id": r["session_id"],
+                "lines_count": int(r["lines_count"] or 0),
+                "total_units": int(round(float(r["total_units"] or 0))),
+                "subtotal_no_iva": round(float(r["subtotal_no_iva"] or 0.0), 2),
+            }
+            for r in draft_po_rows
+        ]
+
         out_budget = {
             "summary": summary,
             "categories": cats_formatted,
@@ -172,6 +208,7 @@ def get_budget():
                 "freight_breakdown": raw_cal.get("freight_breakdown") or {},
             },
             "proposals": proposals,
+            "draft_pos": draft_pos,
             "overdue_orders": pipe.get("overdue_orders") or [],
         }
         if is_system_owner(user):

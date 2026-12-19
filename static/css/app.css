@@ -342,6 +342,7 @@ input:focus, select:focus, textarea:focus {
   left: 0;
   bottom: 0;
   z-index: 40;
+  transition: transform 0.2s ease;
 }
 
 .sidebar-header {
@@ -462,6 +463,19 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
+  transition: margin-left 0.2s ease;
+}
+
+@media (min-width: 961px) {
+  .app-shell.sidebar-collapsed .sidebar {
+    transform: translateX(-100%);
+  }
+  .app-shell.sidebar-collapsed .main-area {
+    margin-left: 0;
+  }
+  .app-shell.sidebar-collapsed .ps-sticky-bar {
+    left: 0;
+  }
 }
 
 .topbar {
@@ -2514,6 +2528,66 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
   font-size: 0.72rem;
   white-space: normal;
   max-width: 170px;
+}
+
+.fabric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.fabric-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+}
+
+.fabric-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+}
+
+.fabric-thumb-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+}
+
+.fabric-card-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.fabric-card-name {
+  font-weight: 600;
+  font-size: 0.82rem;
+  line-height: 1.25;
+}
+
+.fabric-card-meta {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  margin-top: 3px;
+}
+
+.drawer-photos-single {
+  grid-template-columns: 1fr;
+}
+
+.drawer-photos-single img {
+  object-fit: contain;
+  background: var(--bg-canvas);
 }
 
 @media (max-width: 960px) {

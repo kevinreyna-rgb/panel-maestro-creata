@@ -243,6 +243,8 @@
       const comments = Array.isArray(data.comments) ? data.comments : [];
       const floorEvents = Array.isArray(data.floor_display_events) ? data.floor_display_events : [];
       const exhReturnFlags = Array.isArray(data.exhibition_return_flags) ? data.exhibition_return_flags : [];
+      const relatedFabrics = Array.isArray(data.related_fabrics) ? data.related_fabrics : [];
+      const productFabricsMeta = Array.isArray(data.product_fabrics_meta) ? data.product_fabrics_meta : [];
       const rawHistPrices = data.historical_list_prices;
       const histPricesMeta = rawHistPrices && !Array.isArray(rawHistPrices) && typeof rawHistPrices === 'object' ? rawHistPrices : null;
       const histPrices = Array.isArray(rawHistPrices)
@@ -271,17 +273,61 @@
         </div>
 
         <div class="drawer-body">
-          <!-- Dos fotos obligatorias -->
-          <div class="drawer-photos">
+          <!-- Foto del producto (muestra foto de tela/acabado solo si existe imagen propia) -->
+          <div class="drawer-photos ${p.photo_finish_url ? '' : 'drawer-photos-single'}">
             <div class="drawer-photo-card">
               ${p.photo_product_url ? `<img src="${window.UI.esc(p.photo_product_url)}" alt="${window.UI.esc(p.name)}" width="340" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto del producto</div>'}
               <div class="drawer-photo-caption">Foto del producto</div>
             </div>
-            <div class="drawer-photo-card">
-              ${p.photo_finish_url ? `<img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="220" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto de tela o acabado</div>'}
-              <div class="drawer-photo-caption">Foto de la tela o acabado</div>
-            </div>
+            ${
+              p.photo_finish_url
+                ? `<div class="drawer-photo-card">
+                    <img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="220" height="180" loading="lazy" decoding="async">
+                    <div class="drawer-photo-caption">Foto de la tela o acabado</div>
+                  </div>`
+                : ''
+            }
           </div>
+
+          <!-- Telas del producto (reubicadas desde el panel principal hacia la ficha) -->
+          ${
+            !['telas', 'tela'].includes(String(p.category || '').trim().toLowerCase())
+              ? `<div class="drawer-section" id="drawer-fabrics-section">
+                  <div class="row-between" style="margin-bottom:8px;">
+                    <h4 style="margin:0;">Telas del producto</h4>
+                    ${productFabricsMeta.length ? `<span class="pill">${window.UI.esc(productFabricsMeta.join(' · '))}</span>` : ''}
+                  </div>
+                  ${
+                    relatedFabrics.length
+                      ? `<div class="fabric-grid">
+                          ${relatedFabrics
+                            .map(
+                              (f) => `<div class="fabric-card">
+                                ${
+                                  f.photo_url
+                                    ? `<img class="fabric-thumb" src="${window.UI.esc(f.photo_url)}" alt="${window.UI.esc(f.name)}" width="56" height="56" loading="lazy" decoding="async">`
+                                    : '<div class="fabric-thumb fabric-thumb-empty">Sin foto</div>'
+                                }
+                                <div class="fabric-card-info">
+                                  <div class="fabric-card-name">${window.UI.esc(f.name)}</div>
+                                  <div class="prod-sku">${window.UI.esc(f.sku)}${f.supplier_name ? ` · ${window.UI.esc(f.supplier_name)}` : ''}</div>
+                                  <div class="fabric-card-meta">
+                                    ${
+                                      isStore
+                                        ? `<span>Existencia tienda: <strong>${window.UI.num(f.own_store_stock ?? 0, 0)}</strong></span>`
+                                        : `<span>Existencia: <strong>${window.UI.num(f.stock_available_total ?? 0, 0)}</strong></span>${f.supplier_cost !== undefined ? `<span> · Costo: <strong>${window.UI.moneyInline(f.supplier_cost)}</strong></span>` : ''}`
+                                    }
+                                  </div>
+                                </div>
+                              </div>`
+                            )
+                            .join('')}
+                        </div>`
+                      : '<div class="muted">Sin tela vinculada</div>'
+                  }
+                </div>`
+              : ''
+          }
 
           <!-- Datos maestros -->
           <div class="drawer-section">

@@ -454,11 +454,90 @@
     renderAprobacion(el) {
       const pv = this.state.previewData;
       const canApprove = window.App.canApproveRole('direccion');
-      if (!pv || !pv.proposal) {
-        el.innerHTML = `<div class="empty-state">
-          <div class="empty-state-title">Sin pedidos pendientes de aprobación</div>
-          <div>Compras envía el pedido desde el Panel maestro con "Enviar a aprobación".</div>
+      const canConfirmPo = window.App.hasRole(['direccion', 'compras']);
+      const draftPos = Array.isArray(this.state.data && this.state.data.draft_pos) ? this.state.data.draft_pos : [];
+
+      const renderDraftPosCard = () => {
+        if (!draftPos.length) return '';
+        return `<div class="card" id="draft-pos-card">
+          <div class="card-header">
+            <h3 class="card-title">OC en borrador (${draftPos.length})</h3>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>OC borrador</th>
+                  <th>Proveedor</th>
+                  <th>Categoría</th>
+                  <th class="num">Líneas</th>
+                  <th class="num">Piezas</th>
+                  <th class="money">Subtotal sin IVA</th>
+                  <th>Ventana de corte</th>
+                  ${canConfirmPo ? '<th>Acción</th>' : ''}
+                </tr>
+              </thead>
+              <tbody>
+                ${draftPos
+                  .map(
+                    (po) => `<tr>
+                      <td><strong>${window.UI.esc(po.po_number)}</strong></td>
+                      <td>${window.UI.esc(po.supplier_name)}</td>
+                      <td>${window.UI.esc(po.category || '—')}</td>
+                      <td class="num">${window.UI.num(po.lines_count, 0)}</td>
+                      <td class="num">${window.UI.num(po.total_units, 0)}</td>
+                      <td class="money">${window.UI.money(po.subtotal_no_iva, 'costo')}</td>
+                      <td>${window.UI.esc(po.cut_window_until || '—')}</td>
+                      ${
+                        canConfirmPo
+                          ? `<td><button type="button" class="btn btn-xs btn-primary js-confirm-draft-po" data-po-id="${po.id}" data-po-num="${window.UI.esc(po.po_number)}">Confirmar OC</button></td>`
+                          : ''
+                      }
+                    </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
         </div>`;
+      };
+
+      const bindDraftPoButtons = () => {
+        el.querySelectorAll('.js-confirm-draft-po').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const poId = Number(btn.getAttribute('data-po-id'));
+            const poNum = btn.getAttribute('data-po-num') || `#${poId}`;
+            const auth = await window.App.promptProtectedAction({
+              title: `Confirmar OC · ${poNum}`,
+              summaryHtml: `La OC en borrador <strong>${window.UI.esc(poNum)}</strong> pasará a <strong>OC confirmada</strong> y sus líneas quedarán cerradas en bitácora.`,
+              confirmLabel: 'Confirmar OC',
+            });
+            if (!auth) return;
+            try {
+              await window.API.confirmDraftPo(poId, {
+                password: auth.password,
+                reason: auth.reason,
+              });
+              window.App.toast(`OC ${poNum} confirmada.`, 'success');
+              this.state.data = await window.API.getBudget();
+              await this.loadPreview(this.state.requestedProposalId);
+              this.renderAll();
+            } catch (err) {
+              window.App.toast(err.message, 'error');
+            }
+          });
+        });
+      };
+
+      if (!pv || !pv.proposal) {
+        el.innerHTML = `<div class="stack-md">
+          <div class="empty-state">
+            <div class="empty-state-title">Sin pedidos pendientes de aprobación</div>
+            <div>Compras envía el pedido desde el Panel maestro con "Enviar a aprobación".</div>
+          </div>
+          ${renderDraftPosCard()}
+        </div>`;
+        bindDraftPoButtons();
         return;
       }
 
@@ -502,7 +581,7 @@
                     </td>
                     <td class="num">${window.UI.num(l.min_order_qty ?? 1, 0)} / ${window.UI.num(l.order_multiple ?? 1, 0)} ${l.min_multiple_ok === false ? '<span class="pill pill-amber">Revisar</span>' : ''}</td>
                     <td class="money">${window.UI.money(l.line_cost_no_iva ?? l.line_cost ?? l.cost, 'costo')}</td>
-                    <td class="money">${window.UI.money(l.line_cost_with_iva ?? l.line_cost ?? l.cost, 'costo')}</td>
+                    <td class="money">${window.UI.money(l.line_cost_with_iva ?? l.line_cost ?? l.cost, 'costo_iva')}</td>
                     <td>
                       ${l.is_exhibition_line || l.for_exhibition ? `<span class="pill pill-accent">Para exhibición${l.target_store_name ? ' · ' + window.UI.esc(l.target_store_name) : ''}</span>` : ''}
                       ${l.out_of_budget ? window.UI.semBadge('rojo', 'Fuera de presupuesto') : ''}
@@ -588,8 +667,10 @@
                   .join('')
               : `<div class="card"><div class="card-header"><h3 class="card-title">Líneas por proveedor</h3></div>${renderLinesTable(lines)}</div>`
           }
+          ${renderDraftPosCard()}
         </div>
       `;
+      bindDraftPoButtons();
 
       const runDecision = async (decision) => {
         if (decision === 'devolver') {

@@ -183,9 +183,15 @@
       const mobileMenuBtn = document.getElementById('mobile-menu-btn');
       const sidebarCloseBtn = document.getElementById('sidebar-close-btn');
       const sidebarBackdrop = document.getElementById('sidebar-backdrop');
-      if (mobileMenuBtn) mobileMenuBtn.addEventListener('click', () => this.openMobileMenu());
+      if (mobileMenuBtn) mobileMenuBtn.addEventListener('click', () => this.toggleMenu());
       if (sidebarCloseBtn) sidebarCloseBtn.addEventListener('click', () => this.closeMobileMenu());
       if (sidebarBackdrop) sidebarBackdrop.addEventListener('click', () => this.closeMobileMenu());
+      try {
+        if (window.localStorage.getItem('creata_sidebar_collapsed') === '1') {
+          const sh = document.getElementById('app-shell');
+          if (sh) sh.classList.add('sidebar-collapsed');
+        }
+      } catch (_) {}
 
       const helpBtn = document.getElementById('topbar-help-btn');
       if (helpBtn) helpBtn.addEventListener('click', () => this.startTour({ manual: true }));
@@ -224,6 +230,21 @@
           }
         }
       });
+    },
+
+    toggleMenu() {
+      if (window.innerWidth <= 960) {
+        const sb = document.getElementById('sidebar');
+        if (sb && sb.classList.contains('open')) this.closeMobileMenu();
+        else this.openMobileMenu();
+        return;
+      }
+      const shell = document.getElementById('app-shell');
+      if (!shell) return;
+      const collapsed = shell.classList.toggle('sidebar-collapsed');
+      try {
+        window.localStorage.setItem('creata_sidebar_collapsed', collapsed ? '1' : '0');
+      } catch (_) {}
     },
 
     openMobileMenu() {
@@ -757,19 +778,141 @@
               .join('')
           );
         }
-        const keys = Object.keys(data).filter((k) => !['steps', 'adjustments', 'summary', 'why'].includes(k));
-        if (keys.length) {
+        const SECTION_LABELS = {
+          demand: 'Demanda y ventas (últimos 6 meses)',
+          lead_time: 'Tiempos de entrega y horizonte',
+          inventory_position: 'Posición de inventario',
+          target_and_adjustments: 'Nivel objetivo y sugerido de compra',
+          costs_without_iva: 'Costos del pedido (sin IVA)',
+        };
+        const FIELD_LABELS = {
+          sku: 'Clave (SKU)',
+          product_name: 'Producto',
+          category: 'Categoría',
+          sell_from_store_rule: 'Regla de inventario disponible',
+          avg_monthly_clean: 'Promedio mensual limpio',
+          weighted_monthly_model_share: 'Venta mensual ponderada por modelo',
+          monthly_sales_adjusted: 'Venta mensual ajustada',
+          model_share_pct: 'Participación en el modelo (%)',
+          seasonality_index: 'Índice de estacionalidad',
+          commercial_adjustment: 'Ajuste comercial',
+          demand_source: 'Fuente de demanda',
+          production_days: 'Días de producción',
+          freight_days: 'Días de flete',
+          total_days: 'Tiempo total de entrega (días)',
+          target_inventory_days: 'Inventario objetivo (días)',
+          coverage_horizon_months: 'Horizonte total (meses)',
+          source: 'Origen del tiempo',
+          cedis_available: 'Disponible en CEDIS',
+          store_warehouse_available: 'Disponible en bodega de tiendas',
+          store_floor_physical: 'Exhibido en piso de tiendas',
+          reserved_total: 'Apartado',
+          available_today: 'Disponible hoy',
+          incoming_for_inventory: 'Por llegar para inventario',
+          incoming_for_customer_excluded: 'Por llegar pedido cliente (excluido)',
+          overdue_90_excluded_d2: 'OC vencida >90 días (excluida)',
+          total_to_sell: 'Total para vender',
+          coverage_months: 'Cobertura actual (meses)',
+          exhibition_pieces_added: 'Piezas agregadas para exhibición',
+          target_level: 'Nivel objetivo (piezas)',
+          raw_need: 'Faltante bruto (piezas)',
+          qty_before_budget: 'Cantidad antes de presupuesto',
+          suggested_order_qty: 'Sugerido de compra (piezas)',
+          out_of_budget: 'Fuera de presupuesto',
+          supplier_name: 'Proveedor',
+          origin: 'Origen',
+          supplier_cost: 'Costo proveedor (sin IVA)',
+          merchandise_cost: 'Costo mercancía (sin IVA)',
+          freight_pct: 'Porcentaje de flete',
+          freight_cost: 'Flete por pieza (sin IVA)',
+          landed_unit_cost: 'Costo puesto en CEDIS (sin IVA)',
+          order_cost_landed: 'Costo total sugerido puesto CEDIS',
+          order_cbm: 'Volumen total (CBM)',
+          supplier_container_warning: 'Alerta de contenedor',
+          uncertified_fields: 'Datos temporales sin certificar',
+        };
+        const MONEY_KEYS = new Set([
+          'supplier_cost', 'merchandise_cost', 'freight_cost', 'landed_unit_cost', 'order_cost_landed',
+        ]);
+        const PCT_KEYS = new Set(['freight_pct', 'model_share_pct']);
+        const VALUE_TEXT_MAP = {
+          propia_modelo: 'Venta propia y del modelo',
+          produccion_mas_flete: 'Producción + flete',
+          nacional: 'Nacional',
+          importado: 'Importado',
+        };
+        const fmtVal = (k, v) => {
+          if (v === null || v === undefined || v === '') return '—';
+          if (typeof v === 'boolean') return v ? 'Sí' : 'No';
+          if (MONEY_KEYS.has(k) && typeof v === 'number') return window.UI.moneyInline(v);
+          if (PCT_KEYS.has(k) && typeof v === 'number') return window.UI.pct(v, 1);
+          if (typeof v === 'number') {
+            return Number.isInteger(v) ? window.UI.num(v, 0) : window.UI.num(v, 2);
+          }
+          if (typeof v === 'string' && VALUE_TEXT_MAP[v]) return VALUE_TEXT_MAP[v];
+          if (Array.isArray(v)) {
+            if (!v.length) return 'Ninguno';
+            return v.map((it) => (typeof it === 'object' ? JSON.stringify(it) : String(it))).join(', ');
+          }
+          return String(v);
+        };
+
+        const isStore = this.isStoreManager();
+        const headerKeys = ['product_name', 'sku', 'category', 'sell_from_store_rule'].filter((k) => data[k] !== undefined && data[k] !== null && data[k] !== '');
+        if (headerKeys.length) {
           rows.push(
-            `<div class="kv-grid">${keys
-              .map((k) => {
-                const v = data[k];
-                const txt = typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v);
-                return `<div class="kv-item"><div class="kv-label">${window.UI.esc(k)}</div><div class="kv-value">${window.UI.esc(txt)}</div></div>`;
-              })
+            `<div class="kv-grid">${headerKeys
+              .map((k) => `<div class="kv-item"><div class="kv-label">${window.UI.esc(FIELD_LABELS[k] || k)}</div><div class="kv-value">${window.UI.esc(fmtVal(k, data[k]))}</div></div>`)
               .join('')}</div>`
           );
         }
-        body = rows.join('');
+
+        const sectionOrder = ['demand', 'inventory_position', 'lead_time', 'target_and_adjustments', 'costs_without_iva'];
+        sectionOrder.forEach((secKey) => {
+          if (isStore && secKey === 'costs_without_iva') return;
+          const secObj = data[secKey];
+          if (!secObj || typeof secObj !== 'object' || Array.isArray(secObj)) return;
+          let monthsHtml = '';
+          if (secKey === 'demand' && Array.isArray(secObj.sales_6m_monthly) && secObj.sales_6m_monthly.length) {
+            monthsHtml = `<div class="row-gap" style="flex-wrap:wrap;margin-bottom:8px;">
+              ${secObj.sales_6m_monthly
+                .map((m) => `<span class="pill">${window.UI.esc(m.month)}: <strong>${window.UI.num(m.units ?? 0, 0)} pza</strong>${m.out_of_stock_full_month ? ' (sin stock)' : ''}</span>`)
+                .join('')}
+            </div>`;
+          }
+          const subKeys = Object.keys(secObj).filter((sk) => sk !== 'sales_6m_monthly' && sk !== 'adjustments' && secObj[sk] !== null && secObj[sk] !== undefined);
+          if (!subKeys.length && !monthsHtml) return;
+          rows.push(
+            `<div class="card" style="padding:12px 14px;background:var(--bg-canvas);">
+              <div style="font-weight:600;margin-bottom:8px;">${window.UI.esc(SECTION_LABELS[secKey] || secKey)}</div>
+              ${monthsHtml}
+              <div class="kv-grid">
+                ${subKeys
+                  .map((sk) => `<div class="kv-item"><div class="kv-label">${window.UI.esc(FIELD_LABELS[sk] || sk)}</div><div class="kv-value">${window.UI.esc(fmtVal(sk, secObj[sk]))}</div></div>`)
+                  .join('')}
+              </div>
+            </div>`
+          );
+        });
+
+        if (Array.isArray(data.uncertified_fields) && data.uncertified_fields.length) {
+          rows.push(
+            `<div class="card" style="padding:10px 14px;background:var(--amber-soft);border-color:var(--amber-border);">
+              <strong>Datos temporales sin certificar:</strong> ${window.UI.esc(data.uncertified_fields.join(', '))}
+            </div>`
+          );
+        }
+
+        const handled = new Set(['steps', 'adjustments', 'summary', 'why', ...headerKeys, ...sectionOrder, 'uncertified_fields']);
+        const restKeys = Object.keys(data).filter((k) => !handled.has(k) && data[k] !== null && data[k] !== undefined);
+        if (restKeys.length) {
+          rows.push(
+            `<div class="kv-grid">${restKeys
+              .map((k) => `<div class="kv-item"><div class="kv-label">${window.UI.esc(FIELD_LABELS[k] || k)}</div><div class="kv-value">${window.UI.esc(fmtVal(k, data[k]))}</div></div>`)
+              .join('')}</div>`
+          );
+        }
+        body = `<div class="stack-md">${rows.join('')}</div>`;
       }
 
       this.openModal({

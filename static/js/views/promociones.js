@@ -14,6 +14,8 @@
       tab: 'siguiente', // siguiente | ajustes | rezagados | calendario | resultado
       data: null,
       draftDiscounts: {}, // product_id -> discount_pct
+      sigPage: 1,
+      sigPageSize: 100,
     },
 
     async render(container, params, navToken) {
@@ -178,11 +180,23 @@
         return { netPrice, marginPct, isMaestraOver, marginLow };
       };
 
+      const totalRows = rows.length;
+      const pageSize = this.state.sigPageSize || 100;
+      const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+      const curPage = Math.min(Math.max(1, this.state.sigPage || 1), totalPages);
+      this.state.sigPage = curPage;
+      const startIdx = (curPage - 1) * pageSize;
+      const pageRows = rows.slice(startIdx, startIdx + pageSize);
+
       el.innerHTML = `
         <div class="card">
           <div class="card-header">
             <h3 class="card-title">Siguiente promoción</h3>
-            ${canEdit ? '<button type="button" class="btn btn-primary btn-sm" id="btn-schedule-promo">Programar</button>' : ''}
+            <div class="row-gap">
+              <span class="muted">Mostrando ${totalRows ? startIdx + 1 : 0}–${Math.min(startIdx + pageRows.length, totalRows)} de ${window.UI.num(totalRows, 0)}</span>
+              ${totalPages > 1 ? `<button type="button" class="btn btn-xs" id="promo-sig-prev" ${curPage <= 1 ? 'disabled' : ''}>← Anterior</button><button type="button" class="btn btn-xs" id="promo-sig-next" ${curPage >= totalPages ? 'disabled' : ''}>Siguiente →</button>` : ''}
+              ${canEdit ? '<button type="button" class="btn btn-primary btn-sm" id="btn-schedule-promo">Programar</button>' : ''}
+            </div>
           </div>
           <div class="data-table-wrap">
             <table class="data-table">
@@ -198,7 +212,7 @@
                 </tr>
               </thead>
               <tbody>
-                ${rows
+                ${pageRows
                   .map((r) => {
                     const pid = r.product_id || r.id;
                     const newDisc = this.state.draftDiscounts[pid] !== undefined ? this.state.draftDiscounts[pid] : (r.next_discount_pct ?? r.suggested_discount_pct ?? r.current_discount_pct);
@@ -244,6 +258,21 @@
           </div>
         </div>
       `;
+
+      const prevBtn = el.querySelector('#promo-sig-prev');
+      const nextBtn = el.querySelector('#promo-sig-next');
+      if (prevBtn) {
+        prevBtn.addEventListener('click', () => {
+          this.state.sigPage = Math.max(1, (this.state.sigPage || 1) - 1);
+          this.renderSiguiente(el, rows, canEdit, isStore);
+        });
+      }
+      if (nextBtn) {
+        nextBtn.addEventListener('click', () => {
+          this.state.sigPage = Math.min(totalPages, (this.state.sigPage || 1) + 1);
+          this.renderSiguiente(el, rows, canEdit, isStore);
+        });
+      }
 
       const canHover = window.App.canHoverPointer();
       const isTouch = !canHover;

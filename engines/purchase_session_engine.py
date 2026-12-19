@@ -329,13 +329,29 @@ def get_learning_calibration_map(conn: sqlite3.Connection) -> Dict[Tuple[str, Op
     return out
 
 
+EXCLUDED_SESSION_CATEGORIES = frozenset(
+    {"telas", "tela", "servicios", "ingreso financiero", "descontinuado"}
+)
+
+
+def _is_excluded_session_category(category: Any) -> bool:
+    return str(category or "").strip().lower() in EXCLUDED_SESSION_CATEGORIES
+
+
 def get_category_schedule(conn: sqlite3.Connection, panel_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Devuelve calendario configurable de revisión por categoría y cuál corresponde al día actual."""
     params = load_param_resolver(conn)
     today_dt = get_as_of_date(conn)
     today_wd = get_today_weekday_es(today_dt)
 
-    categories = sorted({str(r.get("category") or "").strip() for r in panel_rows if str(r.get("category") or "").strip()})
+    categories = sorted(
+        {
+            str(r.get("category") or "").strip()
+            for r in panel_rows
+            if str(r.get("category") or "").strip()
+            and not _is_excluded_session_category(r.get("category"))
+        }
+    )
     open_sessions = {
         r["category"]: dict(r)
         for r in conn.execute(
@@ -576,6 +592,10 @@ def open_or_get_session(
     cat = str(category or "").strip()
     if not cat:
         raise ValidationSecurityError("Debes indicar una categoría para abrir la sesión de compra.")
+    if _is_excluded_session_category(cat):
+        raise ValidationSecurityError(
+            f"La categoría '{cat}' está excluida de sesiones de compra independientes (las telas se consultan dentro de cada producto)."
+        )
 
     existing = conn.execute(
         """
@@ -790,7 +810,21 @@ def compute_session_totals(
         (cat,),
     ).fetchone()
     other_pending = float(other_pending_row["pending_cost"] or 0.0) if (other_pending_row and cat) else 0.0
-    committed_total = round(committed_po + other_pending, 2)
+
+    # Incluir también piezas acumuladas en canastas de importación abiertas para esta categoría (Brecha 1.2)
+    basket_pending_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(psl.qty * psl.landed_unit_cost), 0.0) AS basket_cost
+        FROM purchase_session_lines psl
+        JOIN purchase_sessions ps ON ps.id = psl.session_id
+        WHERE ps.kind = 'canasta_importacion' AND ps.status = 'abierta'
+          AND psl.state = 'seleccionado'
+          AND COALESCE(NULLIF(psl.source_category, ''), psl.category) = ?
+        """,
+        (cat,),
+    ).fetchone()
+    import_basket_pending = float(basket_pending_row["basket_cost"] or 0.0) if (basket_pending_row and cat and sess_d["kind"] == "semanal") else 0.0
+    committed_total = round(committed_po + other_pending + import_basket_pending, 2)
 
     lines_rows = conn.execute(
         """
@@ -955,6 +989,7 @@ def compute_session_totals(
         "status": sess_d["status"],
         "budget_gross_cap": round(gross_cap, 2),
         "committed_cost": committed_total,
+        "import_basket_pending_cost": round(import_basket_pending, 2),
         "selected_cost_no_iva": selected_no_iva,
         "selected_cost_with_iva": selected_with_iva,
         "selected_landed_cost": selected_landed,
@@ -1276,13 +1311,13 @@ def update_session_line(
                     code="duplicate_active_session",
                 )
             # La línea de la sesión semanal queda registrada como cubierta por canasta de importación
-            conn.execute(
+            cur_upd_imp = conn.execute(
                 """
                 UPDATE purchase_session_lines
                 SET qty = ?, qty_edited = ?, qty_edited_by = ?, qty_edited_at = ?,
                     state = 'ya_cubierto', reason_code = 'en_canasta_importacion',
                     reason_text = ?, updated_by = ?, updated_at = ?, version = version + 1
-                WHERE id = ?
+                WHERE id = ? AND version = ?
                 """,
                 (
                     new_qty,
@@ -1293,8 +1328,15 @@ def update_session_line(
                     user["username"],
                     now,
                     int(line_id),
+                    int(line["version"]),
                 ),
             )
+            if cur_upd_imp.rowcount != 1:
+                raise SecurityError(
+                    "La línea fue modificada simultáneamente por otro usuario. Recarga la sesión.",
+                    status_code=409,
+                    code="version_conflict",
+                )
             record_audit(
                 conn,
                 user=user,
@@ -1344,13 +1386,13 @@ def update_session_line(
                     reason=f"Selección en sesión #{session_id} (cant. {int(round(new_qty))})",
                 )
     else:
-        conn.execute(
+        cur_upd_else = conn.execute(
             """
             UPDATE purchase_session_lines
             SET qty = ?, qty_edited = ?, qty_edited_by = ?, qty_edited_at = ?,
                 state = ?, reason_code = ?, reason_text = ?, review_date = ?,
                 updated_by = ?, updated_at = ?, version = version + 1
-            WHERE id = ?
+            WHERE id = ? AND version = ?
             """,
             (
                 new_qty,
@@ -1364,8 +1406,15 @@ def update_session_line(
                 user["username"],
                 now,
                 int(line_id),
+                int(line["version"]),
             ),
         )
+        if cur_upd_else.rowcount != 1:
+            raise SecurityError(
+                "La línea fue modificada simultáneamente por otro usuario. Recarga la sesión.",
+                status_code=409,
+                code="version_conflict",
+            )
         if line["state"] != new_state or reason_code != (line["reason_code"] or ""):
             record_audit(
                 conn,
@@ -1732,7 +1781,7 @@ def send_session_to_preview(
                 code="duplicate_draft_po",
             )
 
-    # Criterio (c): revalidar tope duro de categoría en sesiones semanales
+    # Criterio (c): revalidar tope duro de categoría en sesiones semanales y canastas de importación (Brecha 1.2)
     totals = compute_session_totals(conn, int(session_id))
     if sess["kind"] == "semanal" and totals["exceeds_hard_cap"] and not totals["override_authorized"]:
         raise SecurityError(
@@ -1740,6 +1789,65 @@ def send_session_to_preview(
             status_code=403,
             code="budget_cap_exceeded",
         )
+    if sess["kind"] == "canasta_importacion" and not totals["override_authorized"]:
+        basket_by_cat: Dict[str, float] = defaultdict(float)
+        for r in selected_rows:
+            rcat = str(r["source_category"] or r["category"] or "").strip()
+            if rcat:
+                basket_by_cat[rcat] += float(r["qty"] or 0.0) * float(r["landed_unit_cost"] or 0.0)
+        exceeded_cats: List[str] = []
+        for rcat, amt in basket_by_cat.items():
+            row_bc = conn.execute("SELECT data_json FROM budget_cache WHERE category = ?", (rcat,)).fetchone()
+            cb: Dict[str, Any] = {}
+            if row_bc:
+                try:
+                    cb = json.loads(row_bc["data_json"])
+                except Exception:
+                    cb = {}
+            gcap = float(cb.get("gross_cap") or 0.0)
+            comm_raw = cb["committed"] if cb.get("committed") is not None else (cb.get("steps") or {}).get("C")
+            comm_po = float(comm_raw or 0.0)
+            # Igual que la sesión semanal: sumar propuestas activas ('enviado') + otras canastas abiertas de la misma categoría
+            pend_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(opl.requested_qty * opl.landed_unit_cost), 0.0) AS pending_cost
+                FROM order_proposal_lines opl
+                JOIN order_proposals op ON op.id = opl.proposal_id
+                JOIN products p ON p.id = opl.product_id
+                WHERE op.status = 'enviado' AND opl.line_status = 'pendiente'
+                  AND p.category = ?
+                """,
+                (rcat,),
+            ).fetchone()
+            other_pend = float(pend_row["pending_cost"] or 0.0) if pend_row else 0.0
+            other_bask_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(psl.qty * psl.landed_unit_cost), 0.0) AS other_basket_cost
+                FROM purchase_session_lines psl
+                JOIN purchase_sessions ps ON ps.id = psl.session_id
+                WHERE ps.kind = 'canasta_importacion' AND ps.status = 'abierta'
+                  AND ps.id <> ? AND psl.state = 'seleccionado'
+                  AND COALESCE(NULLIF(psl.source_category, ''), psl.category) = ?
+                """,
+                (int(session_id), rcat),
+            ).fetchone()
+            other_bask = float(other_bask_row["other_basket_cost"] or 0.0) if other_bask_row else 0.0
+            total_committed_plus_basket = round(comm_po + other_pend + other_bask + amt, 2)
+            exceeds_cat = (gcap > 0 and total_committed_plus_basket > gcap + 0.01) or (
+                gcap <= 0 and amt > 0.01
+            )
+            if exceeds_cat:
+                exceeded_cats.append(
+                    f"{rcat} (tope {gcap:,.0f}, comprometido+canasta {total_committed_plus_basket:,.0f})"
+                )
+        if exceeded_cats:
+            raise SecurityError(
+                "La canasta excede el tope duro de categoría ("
+                + "; ".join(exceeded_cats)
+                + "). Se requiere autorización de Dirección con contraseña y registro en bitácora (budget-override) antes de cerrar y enviar.",
+                status_code=403,
+                code="budget_cap_exceeded",
+            )
 
     params = load_param_resolver(conn)
     iva_rate = _get_purchase_iva_rate(params, category=sess["category"])
@@ -1873,10 +1981,12 @@ def build_proposal_preview_grouped(
                s.name AS supplier_name, s.origin AS supplier_origin, s.freight_pct,
                s.freight_days, s.payment_advance_pct, s.payment_delivery_pct,
                s.payment_credit_pct, s.credit_days, s.payment_trigger_event,
-               s.credit_event_label, s.production_days_backup, s.container_cbm_capacity
+               s.credit_event_label, s.production_days_backup, s.container_cbm_capacity,
+               po.status AS po_status, po.po_number AS po_number
         FROM order_proposal_lines l
         JOIN products p ON p.id = l.product_id
         JOIN suppliers s ON s.id = l.supplier_id
+        LEFT JOIN purchase_orders po ON po.id = l.po_id
         WHERE l.proposal_id = ?
         ORDER BY s.name, p.name
         """,

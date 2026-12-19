@@ -11,6 +11,7 @@ En modo sandbox:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -22,11 +23,23 @@ class OdooAdapter:
     """Interfaz limpia para operaciones hacia Odoo 19 (por defecto en modo sandbox local)."""
 
     def __init__(self, mode: str = "sandbox"):
-        self.mode = mode  # "sandbox" | "odoo19" (futuro)
+        self.mode = mode  # "sandbox" | "odoo19" (requiere credenciales completas + ODOO_WRITE_ENABLED=1)
+
+    def _get_env_readiness(self) -> Dict[str, Any]:
+        req = ("ODOO_URL", "ODOO_DB", "ODOO_USER", "ODOO_API_KEY")
+        missing = [k for k in req if not os.getenv(k, "").strip()]
+        write_enabled = os.getenv("ODOO_WRITE_ENABLED", "0").strip().lower() in ("1", "true", "yes", "si")
+        return {
+            "configured": len(missing) == 0,
+            "missing_vars": missing,
+            "write_enabled": write_enabled,
+            "ready_for_live_write": len(missing) == 0 and write_enabled,
+        }
 
     def get_status(self, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         doc_count = 0
         last_doc_at = None
+        outbox_count = 0
         if conn is not None:
             row = conn.execute(
                 "SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM sandbox_odoo_documents"
@@ -34,14 +47,211 @@ class OdooAdapter:
             if row:
                 doc_count = int(row["cnt"] or 0)
                 last_doc_at = row["last_at"]
+            try:
+                ob = conn.execute("SELECT COUNT(*) AS cnt FROM odoo_outbox").fetchone()
+                if ob:
+                    outbox_count = int(ob["cnt"] or 0)
+            except sqlite3.OperationalError:
+                outbox_count = 0
+        env_info = self._get_env_readiness()
+        # Honestidad técnica (D4): este adaptador opera estrictamente en sandbox local hasta habilitar escritor verificado de Odoo 19.
+        if env_info["missing_vars"]:
+            label = (
+                "Modo sandbox local (faltan "
+                + ", ".join(env_info["missing_vars"])
+                + " para Odoo 19; escritura real deshabilitada)"
+            )
+        else:
+            label = "Modo sandbox local (credenciales detectadas para solo lectura; escritura real en Odoo 19 deshabilitada)"
         return {
-            "mode": self.mode,
-            "is_sandbox": self.mode == "sandbox",
+            "mode": "sandbox",
+            "is_sandbox": True,
             "target_version": "Odoo 19",
             "connected_to_live_odoo": False,
+            "live_writer_implemented": False,
+            "configured": env_info["configured"],
+            "write_enabled": False,
+            "missing_vars": env_info["missing_vars"],
             "sandbox_documents_count": doc_count,
+            "outbox_count": outbox_count,
             "last_sandbox_write_at": last_doc_at,
-            "label": "Modo sandbox local (sin conexión activa a Odoo 19)",
+            "label": label,
+        }
+
+    def _record_outbox(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        idempotency_key: str,
+        operation: str,
+        po_id: Optional[int],
+        proposal_id: Optional[int],
+        supplier_id: Optional[int],
+        payload: Dict[str, Any],
+        created_by: str,
+    ) -> None:
+        """Registra en `odoo_outbox` la operación idempotente lista para sincronización con Odoo 19."""
+        now_ts = now_iso()
+        try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO odoo_outbox (
+                    idempotency_key, operation, po_id, proposal_id, supplier_id,
+                    payload_json, status, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'sandbox_local', ?, ?, ?)
+                """,
+                (
+                    idempotency_key,
+                    operation,
+                    po_id,
+                    proposal_id,
+                    supplier_id,
+                    json.dumps(payload, ensure_ascii=False),
+                    created_by,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+        except sqlite3.OperationalError:
+            pass
+
+    def odoo_dry_run_match(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        product_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Verificación 100% SOLO LECTURA contra Odoo 19 de empate exacto de SKUs y proveedores."""
+        from connectors.odoo_readonly import OdooReadOnlyClient
+
+        client = OdooReadOnlyClient()
+        if not client.is_configured():
+            st = client.get_status()
+            return {
+                "ok": False,
+                "configured": False,
+                "missing_vars": st.get("missing_vars", []),
+                "matched_skus": 0,
+                "missing_skus": [],
+                "ambiguous_skus": [],
+                "missing_suppliers": [],
+                "message": st.get("message", "Odoo 19 sin credenciales completas."),
+            }
+
+        requested_ids = [int(pid) for pid in (product_ids or [])]
+        if requested_ids:
+            placeholders = ",".join("?" for _ in requested_ids)
+            prods = conn.execute(
+                f"SELECT id, sku, supplier_id FROM products WHERE id IN ({placeholders})",
+                tuple(requested_ids),
+            ).fetchall()
+        else:
+            prods = conn.execute(
+                "SELECT id, sku, supplier_id FROM products WHERE archived = 0 AND LOWER(COALESCE(category, '')) NOT IN ('telas', 'tela')"
+            ).fetchall()
+        found_prod_ids = {int(p["id"]) for p in prods}
+        missing_product_ids = sorted({pid for pid in requested_ids if pid not in found_prod_ids})
+
+        products_without_sku = [
+            int(p["id"]) for p in prods if not str(p["sku"] or "").strip()
+        ]
+        skus = sorted({str(p["sku"] or "").strip() for p in prods if str(p["sku"] or "").strip()})
+        odoo_prods: List[Dict[str, Any]] = []
+        batch_size = 500
+        for i in range(0, len(skus), batch_size):
+            chunk = skus[i : i + batch_size]
+            odoo_prods.extend(
+                client.search_read(
+                    "product.product",
+                    domain=[["default_code", "in", chunk]],
+                    fields=["id", "default_code", "name"],
+                    limit=max(len(chunk) * 2, 100),
+                )
+            )
+        by_code: Dict[str, List[Dict[str, Any]]] = {}
+        for op in odoo_prods:
+            code = str(op.get("default_code") or "").strip()
+            if code:
+                by_code.setdefault(code, []).append(op)
+
+        missing_skus = [s for s in skus if s not in by_code]
+        ambiguous_skus = [s for s in skus if len(by_code.get(s, [])) > 1]
+        matched_skus = len(skus) - len(missing_skus) - len(ambiguous_skus)
+
+        products_without_supplier = [
+            int(p["id"]) for p in prods if p["supplier_id"] is None
+        ]
+        sup_ids = sorted({int(p["supplier_id"]) for p in prods if p["supplier_id"] is not None})
+        missing_suppliers: List[Dict[str, Any]] = []
+        unverified_remote_suppliers: List[Dict[str, Any]] = []
+        if sup_ids:
+            ph = ",".join("?" for _ in sup_ids)
+            sup_rows = conn.execute(
+                f"SELECT id, name, odoo_partner_id FROM suppliers WHERE id IN ({ph})",
+                tuple(sup_ids),
+            ).fetchall()
+            found_local_sup_ids = {int(sr["id"]) for sr in sup_rows}
+            for sid in sup_ids:
+                if sid not in found_local_sup_ids:
+                    missing_suppliers.append({"supplier_id": sid, "name": "", "reason": "supplier_not_found_in_local_db"})
+            local_partner_rows = []
+            for sr in sup_rows:
+                if not sr["odoo_partner_id"]:
+                    missing_suppliers.append({"supplier_id": int(sr["id"]), "name": sr["name"], "reason": "missing_local_odoo_partner_id"})
+                else:
+                    local_partner_rows.append(sr)
+            partner_ids = sorted({int(sr["odoo_partner_id"]) for sr in local_partner_rows})
+            found_partner_ids: set[int] = set()
+            for i in range(0, len(partner_ids), batch_size):
+                pchunk = partner_ids[i : i + batch_size]
+                remote_partners = client.search_read(
+                    "res.partner",
+                    domain=[["id", "in", pchunk]],
+                    fields=["id", "name"],
+                    limit=max(len(pchunk) * 2, 100),
+                )
+                for rp in remote_partners:
+                    if rp.get("id") is not None:
+                        found_partner_ids.add(int(rp["id"]))
+            for sr in local_partner_rows:
+                if int(sr["odoo_partner_id"]) not in found_partner_ids:
+                    unverified_remote_suppliers.append(
+                        {
+                            "supplier_id": int(sr["id"]),
+                            "name": sr["name"],
+                            "odoo_partner_id": int(sr["odoo_partner_id"]),
+                            "reason": "not_found_in_odoo_res_partner",
+                        }
+                    )
+
+        ready = (
+            len(prods) > 0
+            and len(missing_product_ids) == 0
+            and len(products_without_sku) == 0
+            and len(products_without_supplier) == 0
+            and len(missing_skus) == 0
+            and len(ambiguous_skus) == 0
+            and len(missing_suppliers) == 0
+            and len(unverified_remote_suppliers) == 0
+        )
+        return {
+            "ok": ready,
+            "configured": True,
+            "total_products_checked": len(prods),
+            "missing_product_ids": missing_product_ids[:50],
+            "products_without_sku": products_without_sku[:50],
+            "products_without_supplier": products_without_supplier[:50],
+            "total_skus_checked": len(skus),
+            "matched_skus": matched_skus,
+            "missing_skus": missing_skus[:50],
+            "ambiguous_skus": ambiguous_skus[:50],
+            "missing_suppliers": missing_suppliers,
+            "unverified_remote_suppliers": unverified_remote_suppliers,
+            "message": (
+                "100% de productos, SKUs y proveedores verificados en Odoo 19 (solo lectura)."
+                if ready
+                else "Faltan empates exactos verificados en Odoo 19 (SKUs vacíos/faltantes/ambiguos o proveedores faltantes/sin verificar en res.partner)."
+            ),
         }
 
     def _next_ref(self, conn: sqlite3.Connection, prefix: str) -> str:
@@ -331,6 +541,21 @@ class OdooAdapter:
                     now_ts,
                 ),
             )
+            self._record_outbox(
+                conn,
+                idempotency_key=f"panel:prop{proposal_id}:sup{supplier_id}:create",
+                operation="rfq_draft_create",
+                po_id=po_id,
+                proposal_id=proposal_id,
+                supplier_id=supplier_id,
+                payload={
+                    **payload,
+                    "po_id": po_id,
+                    "odoo_partner_id": sup["odoo_partner_id"] if (sup and "odoo_partner_id" in sup.keys()) else None,
+                    "origin": f"panel:prop{proposal_id}:sup{supplier_id}",
+                },
+                created_by=created_by,
+            )
             doc["po_id"] = po_id
             doc["supplier_id"] = supplier_id
             doc["merged"] = False
@@ -503,6 +728,32 @@ class OdooAdapter:
             created_by=created_by,
             on_behalf_of=on_behalf_of,
         )
+        self._record_outbox(
+            conn,
+            idempotency_key=f"panel:prop{proposal_id}:sup{supplier_id}:merge:{int(po['id'])}",
+            operation="rfq_draft_merge",
+            po_id=int(po["id"]),
+            proposal_id=proposal_id,
+            supplier_id=supplier_id,
+            payload={
+                "target_po_id": int(po["id"]),
+                "target_rfq_ref": rfq_ref,
+                "proposal_id": proposal_id,
+                "session_id": session_id,
+                "category": category,
+                "supplier_id": supplier_id,
+                "lines": [
+                    {
+                        "product_id": l["product_id"],
+                        "sku": l.get("sku"),
+                        "qty": float(l["approved_qty"]),
+                        "unit_cost": float(l["unit_cost"]),
+                    }
+                    for l in approved_lines
+                ],
+            },
+            created_by=created_by,
+        )
         doc["po_id"] = int(po["id"])
         doc["external_ref"] = rfq_ref
         doc["supplier_id"] = supplier_id
@@ -568,6 +819,16 @@ class OdooAdapter:
             payload={"po_id": int(po_id), "po_number": po["po_number"], "reason": reason},
             created_by=confirmed_by,
             on_behalf_of=on_behalf_of,
+        )
+        self._record_outbox(
+            conn,
+            idempotency_key=f"panel:po{int(po_id)}:confirm",
+            operation="rfq_confirm",
+            po_id=int(po_id),
+            proposal_id=None,
+            supplier_id=int(po["supplier_id"]) if po["supplier_id"] is not None else None,
+            payload={"po_id": int(po_id), "po_number": po["po_number"], "reason": reason},
+            created_by=confirmed_by,
         )
         doc["po_id"] = int(po_id)
         doc["po_number"] = po["po_number"]

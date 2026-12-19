@@ -38,6 +38,8 @@
       loading: false,
     },
     _kbBound: false,
+    _sendingPreview: false,
+    _pendingSendKey: null,
 
     async mount(container, opts) {
       this.container = container;
@@ -265,6 +267,7 @@
             'success'
           );
         }
+        this._pendingSendKey = null;
         await this.reloadSessionOnly();
       } catch (err) {
         window.App.toast(err.message, 'error');
@@ -394,6 +397,7 @@
         if (res.updated_count) parts.push(`${res.updated_count} líneas`);
         if (res.basket_routed_count) parts.push(`${res.basket_routed_count} a canasta importación`);
         if (res.skipped_count) parts.push(`${res.skipped_count} omitidas`);
+        this._pendingSendKey = null;
         window.App.toast(parts.join(' · ') || 'Sin cambios.', 'success');
         await this.reloadSessionOnly();
       } catch (err) {
@@ -426,29 +430,43 @@
 
     async handleSendToPreview() {
       const sd = this.state.sessionData;
-      if (!sd || !sd.session) return;
-      const tot = sd.totals || {};
-      const ok = await window.App.confirmIrreversible({
-        title: 'Enviar a previsualización',
-        summaryHtml: `
-          <div class="kv-grid">
-            <div class="kv-item"><div class="kv-label">Líneas seleccionadas</div><div class="kv-value num">${window.UI.num(tot.selected_count, 0)}</div></div>
-            <div class="kv-item"><div class="kv-label">Piezas</div><div class="kv-value num">${window.UI.num(tot.selected_units, 0)}</div></div>
-            <div class="kv-item"><div class="kv-label">Costo sin IVA</div><div class="kv-value money">${window.UI.money(tot.selected_cost_no_iva, 'costo')}</div></div>
-            <div class="kv-item"><div class="kv-label">Costo con IVA</div><div class="kv-value money">${window.UI.money(tot.selected_cost_with_iva, 'costo')}</div></div>
-          </div>
-        `,
-        confirmLabel: 'Enviar a previsualización',
-      });
-      if (!ok) return;
+      if (!sd || !sd.session || this._sendingPreview) return;
+      this._sendingPreview = true;
+      const sendBtn = this.container && this.container.querySelector('#ps-send-preview');
+      if (sendBtn) sendBtn.disabled = true;
       try {
-        const res = await window.API.sendSessionToPreview(sd.session.id, {
-          idempotency_key: `ps-${sd.session.id}-${Date.now()}`,
+        const tot = sd.totals || {};
+        const ok = await window.App.confirmIrreversible({
+          title: 'Enviar a previsualización',
+          summaryHtml: `
+            <div class="kv-grid">
+              <div class="kv-item"><div class="kv-label">Líneas seleccionadas</div><div class="kv-value num">${window.UI.num(tot.selected_count, 0)}</div></div>
+              <div class="kv-item"><div class="kv-label">Piezas</div><div class="kv-value num">${window.UI.num(tot.selected_units, 0)}</div></div>
+              <div class="kv-item"><div class="kv-label">Costo sin IVA</div><div class="kv-value money">${window.UI.money(tot.selected_cost_no_iva, 'costo')}</div></div>
+              <div class="kv-item"><div class="kv-label">Costo con IVA</div><div class="kv-value money">${window.UI.money(tot.selected_cost_with_iva, 'costo_iva')}</div></div>
+            </div>
+          `,
+          confirmLabel: 'Enviar a previsualización',
         });
+        if (!ok) {
+          this._pendingSendKey = null;
+          return;
+        }
+        if (!this._pendingSendKey || !this._pendingSendKey.startsWith(`ps-${sd.session.id}-`)) {
+          this._pendingSendKey = `ps-${sd.session.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        }
+        const idempKey = this._pendingSendKey;
+        const res = await window.API.sendSessionToPreview(sd.session.id, {
+          idempotency_key: idempKey,
+        });
+        this._pendingSendKey = null;
         window.App.toast(`Propuesta #${res.proposal_id} enviada a previsualización.`, 'success');
         window.App.navigate('presupuesto', { tab: 'aprobacion', proposal_id: res.proposal_id });
       } catch (err) {
         window.App.toast(err.message, 'error');
+      } finally {
+        this._sendingPreview = false;
+        if (sendBtn) sendBtn.disabled = false;
       }
     },
 
@@ -719,7 +737,7 @@
                       ${
                         !isStore
                           ? `<td class="money">${window.UI.money(r.line_cost_no_iva, 'costo')}</td>
-                             <td class="money">${window.UI.money(r.line_cost_with_iva, 'costo')}</td>`
+                             <td class="money">${window.UI.money(r.line_cost_with_iva, 'costo_iva')}</td>`
                           : ''
                       }
                       <td>
@@ -915,7 +933,7 @@
                               <td class="num">${window.UI.num(l.qty, 0)}</td>
                               <td class="num">${window.UI.num(l.line_cbm, 2)}</td>
                               <td class="money">${window.UI.money(l.line_cost_no_iva, 'costo')}</td>
-                              <td class="money">${window.UI.money(l.line_cost_with_iva, 'costo')}</td>
+                              <td class="money">${window.UI.money(l.line_cost_with_iva, 'costo_iva')}</td>
                               ${canEdit ? `<td><button type="button" class="btn btn-xs js-rm-basket-line" data-sid="${b.supplier_id}" data-lid="${l.id}">Quitar</button></td>` : ''}
                             </tr>`
                           )

@@ -24,13 +24,13 @@
 
   function prodCell(r) {
     const img = r.photo_product_url
-      ? `<img src="${window.UI.esc(r.photo_product_url)}" alt="${window.UI.esc(r.name || '')}" class="inv-thumb" width="44" height="44" loading="lazy" decoding="async">`
+      ? `<img src="${window.UI.esc(r.photo_product_url)}" alt="${window.UI.esc(r.name || r.model_name || '')}" class="inv-thumb" width="44" height="44" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'inv-thumb inv-thumb-empty\\'>Sin foto</div>'">`
       : '<div class="inv-thumb inv-thumb-empty">Sin foto</div>';
     return `<div class="inv-prod-cell">
-      <button type="button" class="inv-prod-link js-open-product" data-product-id="${window.UI.esc(r.product_id)}">
+      <button type="button" class="inv-prod-link js-open-product" data-product-id="${window.UI.esc(r.product_id || r.primary_product_id || '')}">
         ${img}
         <div class="inv-prod-meta">
-          <strong>${window.UI.esc(r.name || '')}</strong>
+          <strong>${window.UI.esc(r.name || r.model_name || '')}</strong>
           <div class="prod-sku">${window.UI.esc(r.sku || '')}${r.category ? ` · ${window.UI.esc(r.category)}` : ''}</div>
         </div>
       </button>

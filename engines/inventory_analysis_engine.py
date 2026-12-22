@@ -1025,22 +1025,30 @@ def compute_inventory_analysis(
 
     winners_rows: List[Dict[str, Any]] = []
     winner_models_missing_by_store: Dict[int, Set[str]] = defaultdict(set)
-    for wg in sorted_winners:
+    for rank_idx, wg in enumerate(sorted_winners, start=1):
         tot_s = wg["total_sales_12m"]
         no_backup = (wg["cedis_qty"] <= 0) and (wg["incoming_qty"] <= 0)
         per_store_comp: List[Dict[str, Any]] = []
         readings: List[str] = []
+        missing_store_names: List[str] = []
         if no_backup:
             readings.append("Sin respaldo")
+        best_st_name = None
+        best_st_sales = -1
         for sid in store_ids_ordered:
             st_name = stores_by_id[sid]["name"]
             st_s = wg["by_store_sales"].get(sid, 0.0)
             st_e = wg["by_store_exhibited"].get(sid, 0.0)
+            st_s_int = int(round(st_s))
+            if st_s_int > best_st_sales:
+                best_st_sales = st_s_int
+                best_st_name = st_name
             share_pct = (st_s / tot_s * 100.0) if tot_s > 0 else 0.0
             st_reading = ""
             if st_s >= winner_missing_min_sales and st_e <= 0:
                 st_reading = "Vende y no está exhibido"
-                readings.append(f"{st_name}: vende {int(round(st_s))} y no está exhibido")
+                readings.append(f"{st_name}: vende {st_s_int} y no está exhibido")
+                missing_store_names.append(st_name)
                 winner_models_missing_by_store[sid].add(wg["model_name"].upper())
             elif st_e > 0 and tot_s >= winner_slow_min_model_sales and share_pct < winner_slow_max_share_pct:
                 st_reading = "Rota poco"
@@ -1049,22 +1057,31 @@ def compute_inventory_analysis(
                 "store_id": sid,
                 "store_code": stores_by_id[sid]["code"],
                 "store_name": st_name,
-                "sold_12m": int(round(st_s)),
+                "sold_12m": st_s_int,
                 "exhibited_qty": int(round(st_e)),
                 "share_pct": round(share_pct, 1),
                 "reading": st_reading,
             })
+        prim_pid = sorted(wg["product_ids"])[0] if wg["product_ids"] else None
         winners_rows.append({
+            "rank": rank_idx,
+            "product_id": prim_pid,
+            "sku": f"{len(wg['product_ids'])} clave(s)",
+            "name": wg["model_name"],
             "model_name": wg["model_name"],
             "broad_category": wg["broad_category"],
             "category": wg["category"],
             "product_ids": sorted(wg["product_ids"]),
-            "primary_product_id": sorted(wg["product_ids"])[0] if wg["product_ids"] else None,
+            "primary_product_id": prim_pid,
             "supplier_id": wg["supplier_id"],
             "supplier_name": wg["supplier_name"],
             "photo_product_url": wg["photo_product_url"],
             "photo_finish_url": wg["photo_finish_url"],
             "total_sales_12m": int(round(tot_s)),
+            "sales_12m_total": int(round(tot_s)),
+            "best_store_name": best_st_name if best_st_sales > 0 else None,
+            "best_store_sales_12m": max(0, best_st_sales),
+            "missing_stores": missing_store_names,
             "cedis_qty": int(round(wg["cedis_qty"])),
             "incoming_qty": int(round(wg["incoming_qty"])),
             "no_backup": no_backup,

@@ -1515,7 +1515,7 @@
       this.closeExcelFilterPopover();
       this._activeFilterKey = colKey;
 
-      const colMeta = this.getAllColumns().find((c) => c.key === colKey) || { key: colKey, label: colKey };
+      const colMeta = this.getAllColumnDefs().find((c) => c.key === colKey) || { key: colKey, label: colKey };
       const isNum = colMeta.align === 'right' || colMeta.type === 'number' || colMeta.type === 'currency' || colMeta.type === 'percent';
       const baseRows = this.getRowsFilteredIgnoringCol(colKey);
 

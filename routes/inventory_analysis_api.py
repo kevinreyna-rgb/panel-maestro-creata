@@ -1105,8 +1105,8 @@ def add_to_discount_batch():
         validated_lines.append({
             "product": prod,
             "old_discount_pct": float(prod.get("current_discount_pct") or 0.0),
-            "new_discount_pct": float(check["discount_pct"]),
-            "margin_after_pct": float(check["margin_pct"]),
+            "new_discount_pct": float(req_disc),
+            "margin_after_pct": float(check.get("margin_after_pct", 0.0)),
             "reason": str(it.get("reason") or reason).strip(),
         })
 

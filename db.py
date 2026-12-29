@@ -450,10 +450,6 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE INDEX IF NOT EXISTS ix_products_category ON products(category);
 CREATE INDEX IF NOT EXISTS ix_products_model ON products(model_name);
 CREATE INDEX IF NOT EXISTS ix_products_status ON products(status);
-CREATE INDEX IF NOT EXISTS ix_products_creata_cat ON products(creata_category);
-CREATE INDEX IF NOT EXISTS ix_products_base_prod ON products(base_product_id);
-CREATE INDEX IF NOT EXISTS ix_products_cat_review ON products(category_pinned, category_review_date);
-CREATE INDEX IF NOT EXISTS ix_products_kit ON products(kit_component, kit_size);
 CREATE INDEX IF NOT EXISTS ix_products_supplier ON products(supplier_id);
 CREATE INDEX IF NOT EXISTS ix_products_set ON products(set_number);
 

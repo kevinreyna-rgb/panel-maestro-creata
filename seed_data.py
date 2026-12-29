@@ -243,7 +243,7 @@ def _seed_parameters(conn: sqlite3.Connection, now: str) -> None:
         ("maestra_min_margin_pct", "global", "*", "35.0", "float", "Margen mínimo en exhibición maestra", "Piso de margen sobre costo de proveedor sin IVA para estatus Maestra.", "%"),
         ("aggressive_discount_min_pct", "global", "*", "35.0", "float", "Venta a descuento agresivo", "Descuento igual o superior a este umbral se clasifica como descuento agresivo.", "%"),
         ("discount_ladder_steps", "global", "*", "[20, 25, 30, 35, 40, 45, 50, 55, 60]", "json", "Escalera de descuentos", "Escalones válidos de descuento permitidos por política comercial.", "%"),
-        ("rezagado_step1_pct", "global", "*", "40.0", "float", "Reloj de rezagados — escalón 1", "Descuento inicial del reloj de rezagados (días 0 a 13).", "%"),
+        ("rezagado_step1_pct", "global", "*", "30.0", "float", "Reloj de rezagados / DESCON — escalón 1", "Descuento inicial del ciclo DESCON / reloj de rezagados (días 0 a 13).", "%"),
         ("rezagado_step1_days", "global", "*", "14", "int", "Reloj de rezagados — días por escalón", "Días de permanencia antes de subir 5 puntos en el reloj de rezagados.", "días"),
         ("rezagado_step2_pct", "global", "*", "45.0", "float", "Reloj de rezagados — escalón 2", "Descuento del reloj de rezagados del día 14 al 27.", "%"),
         ("rezagado_step2_days", "global", "*", "28", "int", "Reloj de rezagados — inicio escalón 3", "Día a partir del cual aplica el tope de 50% en el reloj de rezagados.", "días"),
@@ -2517,6 +2517,8 @@ def seed_all(db_path: Optional[str | Path] = None) -> Dict[str, Any]:
         _seed_parameters(conn, now)
         subcat_ids, sup_ids = _seed_taxonomy_and_suppliers(conn, now)
         prod_ids = _seed_products(conn, subcat_ids, sup_ids, now, base_dt)
+        from db import backfill_creata_categories
+        backfill_creata_categories(conn)
         _seed_inventory_and_pos(conn, prod_ids, sup_ids, store_ids, loc_ids, now, base_dt)
         _seed_sales_and_peaks(conn, prod_ids, store_ids, now, base_dt)
         _seed_daily_snapshots(conn, prod_ids, loc_ids, base_dt)

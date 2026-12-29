@@ -22,6 +22,7 @@ from security import (
     check_space_access,
     get_user_by_id,
     invalidate_role_permissions_cache,
+    is_session_version_valid,
     is_system_owner,
     sanitize_payload_for_user,
 )
@@ -101,13 +102,28 @@ def close_db(exc: Optional[BaseException] = None) -> None:
 
 
 def get_current_user(conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
-    """Obtiene el usuario autenticado de la sesión actual."""
+    """Obtiene el usuario autenticado de la sesión actual validando `active` y `session_version`."""
     user_id = session.get("user_id")
     if not user_id:
         return None
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        session.clear()
+        return None
     db_conn = conn or get_db()
-    user = get_user_by_id(db_conn, int(user_id))
+    user = get_user_by_id(db_conn, uid)
     if not user or not user.get("active", 1):
+        session.clear()
+        return None
+
+    sess_sv = session.get("session_version")
+    db_sv = int(user.get("session_version") or 1)
+    if sess_sv is not None:
+        if not is_session_version_valid(user, sess_sv):
+            session.clear()
+            return None
+    elif db_sv > 1:
         session.clear()
         return None
     return user
@@ -164,9 +180,14 @@ def json_ok(
     *,
     allow_keys: Optional[Tuple[str, ...]] = None,
 ):
-    """Devuelve respuesta JSON sanitizada por rol (`gerente_tienda` nunca recibe costos/márgenes/presupuesto)."""
+    """Devuelve respuesta JSON sanitizada por rol (`gerente_tienda` y roles con `hide_financials`/`own_store_only`)."""
     active_user = user if user is not None else getattr(g, "current_user", None)
-    cleaned = sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys) if active_user else payload
+    db_conn = getattr(g, "_panel_db_conn", None)
+    cleaned = (
+        sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys, conn=db_conn)
+        if active_user
+        else payload
+    )
     return jsonify(cleaned), status
 
 
@@ -201,7 +222,7 @@ def cached_json_ok(
 ) -> Response:
     """Sirve respuestas GET JSON desde caché RAM con ETag/304 y gzip precomputado.
 
-    - Aislado estrictamente por `(db_path, state_stamp, role, store_id_if_store_manager, cache_key)`.
+    - Aislado estrictamente por `(db_path, state_stamp, role, store_id, cache_key)`.
     - Garantiza sanitización D3 ANTES de cachear.
     """
     active_user = user if user is not None else getattr(g, "current_user", None)
@@ -215,7 +236,7 @@ def cached_json_ok(
             has_custom = str(raw_custom or "").strip() not in ("", "{}")
         role_scope = (
             active_user["role"],
-            active_user.get("store_id") if active_user["role"] == "gerente_tienda" else None,
+            active_user.get("store_id"),
             is_system_owner(active_user),
             can_manage_accounts(active_user),
             active_user["id"] if has_custom else None,
@@ -231,7 +252,11 @@ def cached_json_ok(
 
     if entry is None:
         payload = builder_fn()
-        cleaned = sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys) if active_user else payload
+        cleaned = (
+            sanitize_payload_for_user(payload, active_user, allow_keys=allow_keys, conn=db_conn)
+            if active_user
+            else payload
+        )
         raw_bytes = json.dumps(
             cleaned,
             ensure_ascii=False,

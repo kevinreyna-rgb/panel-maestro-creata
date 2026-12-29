@@ -24,23 +24,39 @@ Reglas estrictas (`GEMINI.md` y Prompt Maestro Sec. 6, 16 y 20):
 from __future__ import annotations
 
 import base64
-import gzip
 import json
 import os
 import re
 import threading
 import time
+import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
 
 ALLOWED_MCP_READONLY: bool = True
+MCP_MAX_GZIP_DECOMPRESSED_BYTES: int = 32 * 1024 * 1024
+MCP_DEFAULT_TIMEOUT_SEC: float = 10.0
 
 MCP_REPO_OWNER: str = os.environ.get("MCP_REPO_OWNER", os.environ.get("PANEL_MAESTRO_PHOTOS_OWNER", "ikerreyna3942-debug"))
 MCP_REPO_NAME: str = os.environ.get("MCP_REPO_NAME", os.environ.get("PANEL_MAESTRO_PHOTOS_REPO", "MCP-REPOCITORIO"))
 MCP_REPO_BRANCH: str = os.environ.get("MCP_REPO_BRANCH", os.environ.get("PANEL_MAESTRO_PHOTOS_BRANCH", "main"))
 MCP_CACHE_TTL_SECONDS: int = int(os.environ.get("PANEL_MAESTRO_MCP_TTL_SEC", "900"))
+
+
+def _safe_gzip_decompress(compressed_bytes: bytes, max_bytes: int = MCP_MAX_GZIP_DECOMPRESSED_BYTES) -> bytes:
+    """Descomprime gzip en RAM con tope estricto de bytes para evitar bombas gzip."""
+    if len(compressed_bytes) > max_bytes:
+        raise ValueError("Payload comprimido excede el límite permitido en RAM.")
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = decomp.decompress(compressed_bytes, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise ValueError(f"Payload gzip descomprimido excede el límite de {max_bytes} bytes.")
+    tail = decomp.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError(f"Payload gzip descomprimido excede el límite de {max_bytes} bytes.")
+    return out + tail
 
 MCP_INCLUDED_FILES: Tuple[str, ...] = (
     "admin-data-1.js",
@@ -272,6 +288,7 @@ class MCPRepositorioReadOnlyClient:
         self.raw_base_url = f"https://raw.githubusercontent.com/{self.owner}/{self.repo}/{self.branch}"
         self.allowed_photos_prefix = f"{self.raw_base_url}/fotos/"
         self._lock = threading.RLock()
+        self._http_lock = threading.Lock()
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "CREATA-Panel-Maestro-MCP-ReadOnly/1.0"})
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
@@ -296,7 +313,7 @@ class MCPRepositorioReadOnlyClient:
             return f"{self.raw_base_url}/{txt}"
         return None
 
-    def _fetch_raw_text(self, rel_path: str, timeout: float = 20.0) -> Optional[str]:
+    def _fetch_raw_text(self, rel_path: str, timeout: float = MCP_DEFAULT_TIMEOUT_SEC) -> Optional[str]:
         """Descarga en RAM vía HTTPS GET con soporte ETag (`If-None-Match`). Cero copias en disco."""
         if not ALLOWED_MCP_READONLY:
             raise PermissionError("El conector MCP-REPOCITORIO opera estrictamente en solo lectura.")
@@ -308,7 +325,9 @@ class MCPRepositorioReadOnlyClient:
         if etag and cached_txt is not None:
             headers["If-None-Match"] = etag
 
-        resp = self._session.get(url, headers=headers, timeout=timeout)
+        eff_timeout = min(float(timeout), MCP_DEFAULT_TIMEOUT_SEC) if timeout and float(timeout) > 0 else MCP_DEFAULT_TIMEOUT_SEC
+        with self._http_lock:
+            resp = self._session.get(url, headers=headers, timeout=eff_timeout)
         if resp.status_code == 304 and cached_txt is not None:
             return cached_txt
         if resp.status_code != 200:
@@ -430,7 +449,7 @@ class MCPRepositorioReadOnlyClient:
                 if fid and not entry["finish_drive_file_id"]:
                     entry["finish_drive_file_id"] = fid
 
-    def fetch_mcp_catalog(self, *, force: bool = False, timeout: float = 20.0) -> Dict[str, Any]:
+    def fetch_mcp_catalog(self, *, force: bool = False, timeout: float = MCP_DEFAULT_TIMEOUT_SEC) -> Dict[str, Any]:
         """Lee y parsea en RAM los datos de catálogo/fotos solicitados de `MCP-REPOCITORIO`."""
         with self._lock:
             if (
@@ -667,7 +686,7 @@ class MCPRepositorioReadOnlyClient:
                 part_txt = self._fetch_raw_text(f"inventario-data-{part_idx}.js", timeout=timeout)
                 inv_b64_chunks.extend(re.findall(r'"([A-Za-z0-9+/=]+)"', part_txt or ""))
             if inv_b64_chunks:
-                cols = json.loads(gzip.decompress(base64.b64decode("".join(inv_b64_chunks))).decode("utf-8"))
+                cols = json.loads(_safe_gzip_decompress(base64.b64decode("".join(inv_b64_chunks))).decode("utf-8"))
                 if isinstance(cols, list) and len(cols) >= 17 and isinstance(cols[0], list):
                     row_count = len(cols[0])
                     source_counts["inventario_data_rows"] = row_count
@@ -809,7 +828,7 @@ def get_mcp_repositorio_client() -> MCPRepositorioReadOnlyClient:
         return _DEFAULT_MCP_CLIENT
 
 
-def fetch_mcp_catalog(*, force: bool = False, timeout: float = 20.0) -> Dict[str, Any]:
+def fetch_mcp_catalog(*, force: bool = False, timeout: float = MCP_DEFAULT_TIMEOUT_SEC) -> Dict[str, Any]:
     """Atajo de módulo para leer el catálogo enriquecido en RAM desde `MCP-REPOCITORIO`."""
     return get_mcp_repositorio_client().fetch_mcp_catalog(force=force, timeout=timeout)
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from db import now_iso, today_iso
@@ -922,6 +922,34 @@ class OdooAdapter:
         request_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Crea un traslado interno borrador (o ejecuta movimiento Piso <-> Bodega en sandbox)."""
+        if execute_balance_move:
+            required_by_prod_loc: Dict[tuple, float] = {}
+            for l in lines:
+                pid = int(l["product_id"])
+                qty = float(l.get("qty", 1))
+                src_loc = int(l["from_location_id"])
+                dst_loc = int(l["to_location_id"])
+                if qty <= 0:
+                    raise ValueError(f"La cantidad a trasladar para el producto #{pid} debe ser mayor a cero.")
+                if src_loc == dst_loc:
+                    raise ValueError(f"La ubicación origen y destino (#{src_loc}) no pueden ser la misma.")
+                required_by_prod_loc[(pid, src_loc)] = required_by_prod_loc.get((pid, src_loc), 0.0) + qty
+
+            for (pid, src_loc), req_qty in required_by_prod_loc.items():
+                src_row = conn.execute(
+                    "SELECT id, qty_physical, qty_reserved FROM inventory_balances WHERE product_id = ? AND location_id = ?",
+                    (pid, src_loc),
+                ).fetchone()
+                avail_qty = (
+                    float(src_row["qty_physical"] or 0.0) - float(src_row["qty_reserved"] or 0.0)
+                    if src_row
+                    else 0.0
+                )
+                if not src_row or avail_qty + 1e-9 < req_qty:
+                    raise ValueError(
+                        f"Existencia disponible insuficiente (libre de apartado) en ubicación origen #{src_loc} para el producto #{pid}."
+                    )
+
         payload = {
             "transfer_kind": transfer_kind,
             "store_id": store_id,
@@ -953,14 +981,19 @@ class OdooAdapter:
                 qty = float(l.get("qty", 1))
                 src_loc = int(l["from_location_id"])
                 dst_loc = int(l["to_location_id"])
-                # Descontar origen
+                # Descontar origen (validando nuevamente existencia libre de apartado)
                 src_row = conn.execute(
-                    "SELECT id, qty_physical FROM inventory_balances WHERE product_id = ? AND location_id = ?",
+                    "SELECT id, qty_physical, qty_reserved FROM inventory_balances WHERE product_id = ? AND location_id = ?",
                     (pid, src_loc),
                 ).fetchone()
-                if not src_row or float(src_row["qty_physical"]) < qty:
+                avail_qty = (
+                    float(src_row["qty_physical"] or 0.0) - float(src_row["qty_reserved"] or 0.0)
+                    if src_row
+                    else 0.0
+                )
+                if not src_row or avail_qty + 1e-9 < qty:
                     raise ValueError(
-                        f"Existencia insuficiente en ubicación origen #{src_loc} para el producto #{pid}."
+                        f"Existencia disponible insuficiente (libre de apartado) en ubicación origen #{src_loc} para el producto #{pid}."
                     )
                 conn.execute(
                     "UPDATE inventory_balances SET qty_physical = qty_physical - ?, updated_at = ? WHERE id = ?",
@@ -1013,6 +1046,12 @@ class OdooAdapter:
         po = conn.execute("SELECT * FROM purchase_orders WHERE id = ?", (po_id,)).fetchone()
         if not po:
             raise ValueError(f"Orden de compra #{po_id} no encontrada.")
+        po_status = str(po["status"] or "").strip().lower()
+        if po_status == "received":
+            raise ValueError(f"No se puede cancelar la OC {po['po_number']} porque ya fue recibida.")
+        if po_status == "cancelled":
+            raise ValueError(f"La OC {po['po_number']} ya se encuentra cancelada.")
+
         conn.execute("UPDATE purchase_orders SET status = 'cancelled' WHERE id = ?", (po_id,))
         conn.execute("UPDATE purchase_order_lines SET line_status = 'cancelled' WHERE po_id = ?", (po_id,))
         # Liberar bloqueo anti-duplicidad de líneas de sesión ligadas a esta OC (Claude C6)
@@ -1058,10 +1097,36 @@ class OdooAdapter:
         po = conn.execute("SELECT * FROM purchase_orders WHERE id = ?", (po_id,)).fetchone()
         if not po:
             raise ValueError(f"Orden de compra #{po_id} no encontrada.")
+        po_status = str(po["status"] or "").strip().lower()
+        if po_status in ("received", "cancelled"):
+            raise ValueError(
+                f"No se puede reprogramar la OC {po['po_number']} en estatus '{po['status']}'."
+            )
+
+        clean_date = str(new_promised_date or "").strip()[:10]
+        if len(clean_date) != 10:
+            raise ValueError("La nueva fecha compromiso debe tener formato válido YYYY-MM-DD.")
+        try:
+            parsed_new_dt = date.fromisoformat(clean_date)
+        except ValueError:
+            raise ValueError("La nueva fecha compromiso debe tener formato válido YYYY-MM-DD.")
+
+        raw_order_dt = str(po["order_date"] or "").strip()[:10]
+        if len(raw_order_dt) == 10:
+            try:
+                order_dt = date.fromisoformat(raw_order_dt)
+                if parsed_new_dt < order_dt:
+                    raise ValueError(
+                        f"La nueva fecha compromiso ({clean_date}) no puede ser anterior a la fecha de la orden ({raw_order_dt})."
+                    )
+            except ValueError as exc:
+                if "no puede ser anterior" in str(exc):
+                    raise
+
         old_date = po["current_promised_date"]
         conn.execute(
             "UPDATE purchase_orders SET current_promised_date = ? WHERE id = ?",
-            (new_promised_date, po_id),
+            (clean_date, po_id),
         )
         conn.execute(
             """
@@ -1070,18 +1135,18 @@ class OdooAdapter:
                 comment, created_by, created_at
             ) VALUES (?, 'request_date', ?, ?, ?, ?, ?)
             """,
-            (po_id, old_date, new_promised_date, comment, created_by, now_iso()),
+            (po_id, old_date, clean_date, comment, created_by, now_iso()),
         )
         return self._log_sandbox_doc(
             conn,
             doc_type="po_reschedule",
             prefix="POR",
-            summary=f"Nueva fecha compromiso OC {po['po_number']}: {old_date} → {new_promised_date}",
+            summary=f"Nueva fecha compromiso OC {po['po_number']}: {old_date} → {clean_date}",
             payload={
                 "po_id": po_id,
                 "po_number": po["po_number"],
                 "old_promised_date": old_date,
-                "new_promised_date": new_promised_date,
+                "new_promised_date": clean_date,
                 "comment": comment,
             },
             created_by=created_by,

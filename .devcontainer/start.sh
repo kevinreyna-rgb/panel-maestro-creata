@@ -24,8 +24,8 @@ if ! is_running; then
   done
 fi
 
-if [ -n "${CODESPACE_NAME:-}" ] && command -v gh >/dev/null 2>&1; then
-  gh codespace ports visibility "${PORT}:public" -c "${CODESPACE_NAME}" >/dev/null 2>&1 || true
+if [ -n "${CODESPACE_NAME:-}" ]; then
+  # Puerto privado por defecto en Codespaces (no exponer públicamente de forma automática)
   echo "Panel Maestro CREATA disponible en: https://${CODESPACE_NAME}-${PORT}.app.github.dev"
 else
   echo "Panel Maestro CREATA escuchando en: http://127.0.0.1:${PORT}"

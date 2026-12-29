@@ -221,13 +221,30 @@
         input.focus();
       });
 
+      document.addEventListener('error', (e) => {
+        const img = e.target;
+        if (!img || img.tagName !== 'IMG') return;
+        const fallback = img.getAttribute('data-fallback');
+        if (!fallback) return;
+        const div = document.createElement('div');
+        div.className = img.getAttribute('data-fallback-class') || 'thumb-missing';
+        div.textContent = fallback;
+        img.replaceWith(div);
+      }, true);
+
       document.addEventListener('keydown', (e) => {
+        const overlay = document.getElementById('modal-overlay');
+        const modalOpen = overlay && !overlay.classList.contains('hidden');
         if (e.key === 'Escape') {
-          if (!document.getElementById('modal-overlay').classList.contains('hidden')) {
+          if (modalOpen) {
             this.closeModal();
           } else if (window.FichaProducto && window.FichaProducto.isOpen()) {
             window.FichaProducto.closeDrawer();
           }
+          return;
+        }
+        if (e.key === 'Tab' && modalOpen) {
+          this._trapModalTab(e, overlay);
         }
       });
     },
@@ -519,7 +536,11 @@
           } else {
             this.ensureFichaLoaded().then((fp) => {
               if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
-            }).catch(() => {});
+            }).catch((err) => {
+              if (!window.API.isAbortError(err)) {
+                this.toast(err.message || 'No se pudo cargar la ficha del producto.', 'error');
+              }
+            });
           }
         });
         rootEl.addEventListener('mouseout', (e) => {
@@ -530,15 +551,38 @@
         });
       }
 
-      rootEl.addEventListener('click', async (e) => {
-        const trig = e.target.closest('.js-photo-trigger');
-        if (!trig) return;
-        e.preventDefault();
+      const activateTrigger = async (trig) => {
         const pid = trig.getAttribute('data-product-id') || trig.getAttribute('data-pid');
         const row = rowMap.get(String(pid));
         if (!row) return;
         const fp = await this.ensureFichaLoaded();
         if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+      };
+
+      rootEl.addEventListener('click', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        e.preventDefault();
+        await activateTrigger(trig);
+      });
+
+      rootEl.addEventListener('keydown', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        if (e.key === ' ') {
+          e.preventDefault();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          await activateTrigger(trig);
+        }
+      });
+
+      rootEl.addEventListener('keyup', async (e) => {
+        if (e.key !== ' ') return;
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        e.preventDefault();
+        await activateTrigger(trig);
       });
     },
 
@@ -631,9 +675,44 @@
        Modales reutilizables
        ====================================================================== */
 
+    _getModalFocusables(modalEl) {
+      if (!modalEl) return [];
+      const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      return Array.from(modalEl.querySelectorAll(selector)).filter((el) => {
+        if (el.closest('.hidden')) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      });
+    },
+
+    _trapModalTab(e, modalOverlay) {
+      const dialog = document.getElementById('modal-dialog') || modalOverlay;
+      const focusables = this._getModalFocusables(dialog);
+      if (!focusables.length) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    },
+
     openModal({ title, bodyHtml, footerHtml, wide, onBind, onClose }) {
       const overlay = document.getElementById('modal-overlay');
       const dialog = document.getElementById('modal-dialog');
+      if (overlay.classList.contains('hidden')) {
+        const active = document.activeElement;
+        this._lastModalTrigger = active && active !== document.body ? active : null;
+      }
       this._onModalClose = typeof onClose === 'function' ? onClose : null;
       dialog.classList.toggle('modal-wide', Boolean(wide));
       document.getElementById('modal-title').textContent = title || '';
@@ -641,10 +720,20 @@
       document.getElementById('modal-footer').innerHTML = footerHtml || '';
       overlay.classList.remove('hidden');
       if (typeof onBind === 'function') onBind(dialog);
+      if (!dialog.contains(document.activeElement)) {
+        const focusables = this._getModalFocusables(dialog);
+        if (focusables.length) focusables[0].focus();
+      }
     },
 
     closeModal() {
-      document.getElementById('modal-overlay').classList.add('hidden');
+      const overlay = document.getElementById('modal-overlay');
+      if (overlay) overlay.classList.add('hidden');
+      const trigger = this._lastModalTrigger;
+      this._lastModalTrigger = null;
+      if (trigger && trigger.isConnected && trigger !== document.body && typeof trigger.focus === 'function') {
+        try { trigger.focus(); } catch (_) {}
+      }
       const cb = this._onModalClose;
       this._onModalClose = null;
       if (typeof cb === 'function') cb();
@@ -657,7 +746,7 @@
           if (resolved) return;
           resolved = true;
           this._onModalClose = null;
-          document.getElementById('modal-overlay').classList.add('hidden');
+          this.closeModal();
           resolve(val);
         };
 
@@ -718,7 +807,7 @@
           if (resolved) return;
           resolved = true;
           this._onModalClose = null;
-          document.getElementById('modal-overlay').classList.add('hidden');
+          this.closeModal();
           resolve(ok);
         };
         this.openModal({
@@ -750,7 +839,7 @@
               <div class="step-code">${window.UI.esc(step.code || step.step || '•')}</div>
               <div>
                 <div><strong>${window.UI.esc(step.label || step.name || '')}</strong></div>
-                ${step.detail || step.formula ? `<div class="muted" style="">${window.UI.esc(step.detail || step.formula)}</div>` : ''}
+                ${step.detail || step.formula ? `<div class="muted">${window.UI.esc(step.detail || step.formula)}</div>` : ''}
               </div>
               <div class="num"><strong>${window.UI.esc(step.display_value !== undefined ? step.display_value : step.value)}</strong></div>
             </div>`
@@ -770,7 +859,7 @@
                   <div class="step-code">${window.UI.esc(s.code || s.step || i + 1)}</div>
                   <div>
                     <div><strong>${window.UI.esc(s.label || s.name || s.rule || '')}</strong></div>
-                    ${s.formula || s.detail || s.note ? `<div class="muted" style="">${window.UI.esc(s.formula || s.detail || s.note)}</div>` : ''}
+                    ${s.formula || s.detail || s.note ? `<div class="muted">${window.UI.esc(s.formula || s.detail || s.note)}</div>` : ''}
                   </div>
                   <div class="num"><strong>${window.UI.esc(s.display_value !== undefined ? s.display_value : s.value !== undefined ? s.value : '')}</strong></div>
                 </div>`

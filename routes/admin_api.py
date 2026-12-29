@@ -5,6 +5,7 @@ Certificaciones y Log de modo sandbox Odoo 19.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any, Dict, List
 
@@ -23,12 +24,16 @@ from security import (
     ROLE_LABELS,
     ROLES,
     SPACE_ACCESS,
+    SYSTEM_OWNER_EMAILS,
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
+    bump_role_session_version,
+    bump_user_session_version,
     can_manage_accounts,
     check_accounts_admin,
     check_system_owner,
+    get_active_delegations,
     get_all_role_permissions,
     get_field_access_for_user,
     get_user_by_id,
@@ -49,6 +54,26 @@ from services.excel_service import (
 from services.github_photos import get_photo_index
 
 admin_bp = Blueprint("admin_api", __name__)
+
+VALID_STATUSES = frozenset(
+    {
+        "Candidato",
+        "Prueba",
+        "Maestra",
+        "Complemento",
+        "Bajo pedido",
+        "Rezagado",
+        "Outlet",
+        "Sustituto",
+        "Baja",
+        "Sin definir",
+    }
+)
+
+
+def _escape_like(term: str) -> str:
+    """Escapa comodines SQL LIKE (`\\`, `%`, `_`) para búsqueda literal segura."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _required_cert_fields_for_product(row: Dict[str, Any]) -> List[str]:
@@ -465,8 +490,8 @@ def save_user():
 
     if role and role not in ROLES:
         raise ValidationSecurityError(f"Rol no válido: {role}")
-    if new_password is not None and str(new_password) != "" and len(str(new_password)) < 4:
-        raise ValidationSecurityError("La contraseña asignada debe tener al menos 4 caracteres.")
+    if new_password is not None and str(new_password) != "" and len(str(new_password)) < 6:
+        raise ValidationSecurityError("La contraseña asignada debe tener al menos 6 caracteres.")
 
     if target_id:
         existing = get_user_by_id(conn, int(target_id))
@@ -495,7 +520,30 @@ def save_user():
         if new_role not in ("gerente_tienda", "asesor_ventas"):
             new_store_id = None
 
-        # Proteger la cuenta del propietario técnico frente a desactivación/bloqueo por terceros
+        # Proteger la cuenta del propietario técnico y bloquear escalada a SYSTEM_OWNER_EMAILS por terceros
+        if not is_system_owner(user):
+            existing_identities = {
+                "username": (existing.get("username") or "").strip().lower(),
+                "email": (existing.get("email") or "").strip().lower(),
+                "alt_email": (existing.get("alt_email") or "").strip().lower(),
+            }
+            new_identities = {
+                "username": (new_username or "").strip().lower(),
+                "email": (new_email or "").strip().lower(),
+                "alt_email": (new_alt_email or "").strip().lower(),
+            }
+            for id_field, id_val in new_identities.items():
+                if id_val and id_val in SYSTEM_OWNER_EMAILS and (
+                    not is_system_owner(existing) or id_val != existing_identities[id_field]
+                ):
+                    raise PermissionDeniedError(
+                        "Solo el propietario técnico del sistema puede asignar correos reservados del propietario."
+                    )
+                if is_system_owner(existing) and id_val != existing_identities[id_field]:
+                    raise PermissionDeniedError(
+                        "No se pueden modificar los correos ni el usuario del propietario técnico del sistema."
+                    )
+
         if is_system_owner(existing) and not is_system_owner(user):
             if new_active == 0 or new_role == "asesor_ventas" or new_password:
                 raise PermissionDeniedError(
@@ -547,6 +595,14 @@ def save_user():
             )
             pwd_note = f",password_reset=true,must_change_password={new_must_change}"
 
+        if (
+            new_password
+            or new_active == 0
+            or new_role != existing["role"]
+            or new_custom_json != (existing.get("custom_permissions_json") or "{}")
+        ):
+            bump_user_session_version(conn, int(target_id))
+
         old_summary = (
             f"username={existing['username']},role={existing['role']},active={existing['active']},"
             f"store={existing['store_id']},must_change={int(existing.get('must_change_password') or 0)},"
@@ -587,6 +643,17 @@ def save_user():
         raise ValidationSecurityError("El rol Gerente de tienda requiere asignar una tienda.")
 
     final_email = email or (username if "@" in username else "")
+    if not is_system_owner(user):
+        candidate_identities = {
+            val.strip().lower()
+            for val in (username, final_email, alt_email or "")
+            if val and val.strip()
+        }
+        if candidate_identities & SYSTEM_OWNER_EMAILS:
+            raise PermissionDeniedError(
+                "Solo el propietario técnico del sistema puede asignar correos reservados del propietario."
+            )
+
     final_store_id = int(store_id) if (store_id and role in ("gerente_tienda", "asesor_ventas")) else None
     final_must_change = 1 if (not has_must_change or bool(data.get("must_change_password"))) else 0
     final_custom_json = json.dumps(custom_perms_clean or {}, ensure_ascii=False)
@@ -669,14 +736,15 @@ def reset_user_temp_password(user_id: int):
         )
 
     temp_pwd = data.get("new_password") or data.get("temp_password") or ""
-    if len(str(temp_pwd)) < 4:
-        raise ValidationSecurityError("La contraseña temporal debe tener al menos 4 caracteres.")
+    if len(str(temp_pwd)) < 6:
+        raise ValidationSecurityError("La contraseña temporal debe tener al menos 6 caracteres.")
 
     must_change = 1 if data.get("must_change_password", True) else 0
     conn.execute(
         "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
         (hash_password(str(temp_pwd)), must_change, int(user_id)),
     )
+    bump_user_session_version(conn, int(user_id))
     record_audit(
         conn,
         user=user,
@@ -789,6 +857,8 @@ def save_roles_permissions():
             acting_user=user,
             reason=auth_info["reason"],
         )
+        if not saved["capabilities"].get("can_access_panel", True):
+            bump_role_session_version(conn, role_key)
         updated_entries.append(saved)
 
     conn.commit()
@@ -863,15 +933,17 @@ def get_audit_log():
             clauses.append("a.product_id = ?")
             params.append(int(product_id))
         else:
-            clauses.append("(LOWER(COALESCE(p.sku, '')) LIKE ? OR LOWER(COALESCE(p.name, '')) LIKE ?)")
-            like = f"%{product_id.lower()}%"
+            clauses.append(
+                "(LOWER(COALESCE(p.sku, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.name, '')) LIKE ? ESCAPE '\\')"
+            )
+            like = f"%{_escape_like(product_id.lower())}%"
             params.extend([like, like])
     if username:
-        clauses.append("LOWER(a.username) LIKE ?")
-        params.append(f"%{username.lower()}%")
+        clauses.append("LOWER(a.username) LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(username.lower())}%")
     if field:
-        clauses.append("LOWER(a.field_name) LIKE ?")
-        params.append(f"%{field.lower()}%")
+        clauses.append("LOWER(a.field_name) LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(field.lower())}%")
     if date_from:
         clauses.append("substr(a.created_at, 1, 10) >= ?")
         params.append(date_from)
@@ -962,7 +1034,10 @@ def import_excel():
     if not file_bytes:
         raise ValidationSecurityError("El archivo Excel está vacío.")
 
-    parsed = parse_master_data_excel(file_bytes)
+    try:
+        parsed = parse_master_data_excel(file_bytes)
+    except Exception as exc:
+        raise ValidationSecurityError("No se pudo leer el archivo Excel (.xlsx). Verifica que sea válido.") from exc
     if parsed["errors"] and not parsed["rows"]:
         return json_ok({"ok": False, "updated": 0, "errors": parsed["errors"]}, user, status=400)
 
@@ -981,9 +1056,20 @@ def import_excel():
         "set_code": "set_number",
     }
 
-    updated_count = 0
-    audit_entries: List[Dict[str, Any]] = []
+    # Precomputar permisos por campo según FIELD_PERMISSIONS del actor (y suplencias activas)
+    active_delegations = get_active_delegations(conn, int(user["id"]))
+    can_edit_field: Dict[str, bool] = {}
+    for db_col in set(editable_col_map.values()):
+        if db_col in FIELD_PERMISSIONS:
+            can_edit_field[db_col] = bool(
+                get_field_access_for_user(
+                    conn, user, db_col, active_delegations=active_delegations
+                )["editable"]
+            )
+
     row_errors = list(parsed["errors"])
+    unauthorized_fields: set[str] = set()
+    planned_updates: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
 
     for item in parsed["rows"]:
         sku = item["sku"]
@@ -996,14 +1082,69 @@ def import_excel():
 
         prod_dict = dict(prod)
         updates: Dict[str, Any] = {}
+        item_errs: List[str] = []
         for src_key, db_col in editable_col_map.items():
-            if src_key in item and item[src_key] is not None:
-                if str(prod_dict.get(db_col)) != str(item[src_key]):
-                    updates[db_col] = item[src_key]
+            if src_key not in item or item[src_key] is None:
+                continue
+            new_val = item[src_key]
+            if db_col == "status":
+                new_val = str(new_val).strip()
+            if str(prod_dict.get(db_col)) == str(new_val):
+                continue
 
-        if not updates:
-            continue
+            if db_col in FIELD_PERMISSIONS and not can_edit_field.get(db_col, False):
+                unauthorized_fields.add(db_col)
+                continue
 
+            if db_col == "status" and new_val not in VALID_STATUSES:
+                item_errs.append(f"Estatus inválido '{new_val}'.")
+                continue
+            if db_col in ("min_order_qty", "order_multiple") and int(new_val) < 1:
+                item_errs.append(f"{db_col} debe ser al menos 1.")
+                continue
+            if db_col in ("cost", "list_price", "cbm"):
+                fval = float(new_val)
+                if not math.isfinite(fval) or fval < 0:
+                    item_errs.append(f"{db_col} debe ser un número mayor o igual a 0.")
+                    continue
+                new_val = fval
+            elif db_col == "production_days":
+                ival = int(new_val)
+                if ival < 0:
+                    item_errs.append("production_days no puede ser negativo.")
+                    continue
+                new_val = ival
+
+            updates[db_col] = new_val
+
+        if item_errs:
+            row_errors.append({"row": item.get("_row_num"), "sku": sku, "error": "; ".join(item_errs)})
+        if updates:
+            planned_updates.append((prod_dict, updates))
+
+    if unauthorized_fields:
+        raise PermissionDeniedError(
+            f"Tu rol ({ROLE_LABELS.get(user['role'], user['role'])}) no tiene permiso para modificar los campos: "
+            + ", ".join(sorted(unauthorized_fields))
+            + "."
+        )
+
+    if not planned_updates and row_errors:
+        return json_ok(
+            {
+                "ok": False,
+                "updated": 0,
+                "imported": 0,
+                "errors": row_errors,
+                "headers_found": parsed["headers_found"],
+            },
+            user,
+            status=400,
+        )
+
+    updated_count = 0
+    audit_entries: List[Dict[str, Any]] = []
+    for prod_dict, updates in planned_updates:
         set_clause = ", ".join(f"{col} = ?" for col in updates)
         conn.execute(
             f"UPDATE products SET {set_clause} WHERE id = ?",
@@ -1110,9 +1251,13 @@ def certify_product():
     conn = get_db()
     user = g.current_user
     data = request.get_json(silent=True) or {}
-    product_id = data.get("product_id")
-    if not product_id:
+    raw_product_id = data.get("product_id")
+    if not raw_product_id or isinstance(raw_product_id, bool):
         raise ValidationSecurityError("Falta el identificador del producto.")
+    try:
+        product_id = int(raw_product_id)
+    except (TypeError, ValueError) as exc:
+        raise ValidationSecurityError("Identificador de producto inválido.") from exc
 
     auth_info = authorize_field_edit(
         conn,
@@ -1122,7 +1267,7 @@ def certify_product():
         reason=data.get("reason"),
     )
 
-    prod = conn.execute("SELECT * FROM products WHERE id = ?", (int(product_id),)).fetchone()
+    prod = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if not prod:
         raise ValidationSecurityError("Producto no encontrado.")
     prod_dict = dict(prod)
@@ -1151,9 +1296,34 @@ def certify_product():
         }
         for k, v in fields_input.items():
             db_col = field_alias.get(k)
-            if db_col and v is not None and str(v).strip() != "":
-                db_updates[db_col] = v
-                cert_map[db_col] = cert_stamp
+            if not db_col or v is None or str(v).strip() == "":
+                continue
+            if db_col in ("cost", "list_price", "cbm"):
+                if isinstance(v, bool):
+                    raise ValidationSecurityError(f"El valor de '{db_col}' debe ser numérico mayor o igual a 0.")
+                try:
+                    num = float(v)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationSecurityError(f"El valor de '{db_col}' no es un número válido.") from exc
+                if not math.isfinite(num) or num < 0.0:
+                    raise ValidationSecurityError(f"El valor de '{db_col}' debe ser mayor o igual a 0.")
+                db_updates[db_col] = num
+            elif db_col == "production_days":
+                if isinstance(v, bool):
+                    raise ValidationSecurityError("Los días de producción deben ser un entero mayor o igual a 0.")
+                try:
+                    num_f = float(v)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationSecurityError("Los días de producción deben ser un entero válido.") from exc
+                if not math.isfinite(num_f) or num_f < 0.0 or not num_f.is_integer():
+                    raise ValidationSecurityError("Los días de producción deben ser un entero mayor o igual a 0.")
+                db_updates[db_col] = int(num_f)
+            elif db_col == "status":
+                status_val = str(v).strip()
+                if status_val not in VALID_STATUSES:
+                    raise ValidationSecurityError(f"Estatus inválido: '{status_val}'.")
+                db_updates[db_col] = status_val
+            cert_map[db_col] = cert_stamp
     else:
         # Certifica todos los campos críticos que ya tengan valor válido
         for fkey in ("cost", "list_price", "cbm", "production_days", "status"):
@@ -1162,7 +1332,7 @@ def certify_product():
                 continue
             if fkey in ("list_price", "cbm", "production_days") and (val is None or float(val or 0) <= 0):
                 continue
-            if fkey == "status" and (not val or val == "Sin definir"):
+            if fkey == "status" and (not val or val == "Sin definir" or val not in VALID_STATUSES):
                 continue
             cert_map[fkey] = cert_stamp
 
@@ -1170,20 +1340,20 @@ def certify_product():
         set_clause = ", ".join(f"{col} = ?" for col in db_updates)
         conn.execute(
             f"UPDATE products SET {set_clause}, certified_fields_json = ? WHERE id = ?",
-            list(db_updates.values()) + [json.dumps(cert_map, ensure_ascii=False), int(product_id)],
+            list(db_updates.values()) + [json.dumps(cert_map, ensure_ascii=False), product_id],
         )
     else:
         conn.execute(
             "UPDATE products SET certified_fields_json = ? WHERE id = ?",
-            (json.dumps(cert_map, ensure_ascii=False), int(product_id)),
+            (json.dumps(cert_map, ensure_ascii=False), product_id),
         )
 
     record_audit(
         conn,
         user=user,
         entity_type="product",
-        entity_id=int(product_id),
-        product_id=int(product_id),
+        entity_id=product_id,
+        product_id=product_id,
         field_name="certified_fields_json",
         old_value=prod_dict.get("certified_fields_json"),
         new_value=cert_map,
@@ -1193,7 +1363,7 @@ def certify_product():
     conn.commit()
     trigger_recompute(conn)
 
-    return json_ok({"ok": True, "product_id": int(product_id), "certified_fields": cert_map}, user)
+    return json_ok({"ok": True, "product_id": product_id, "certified_fields": cert_map}, user)
 
 
 @admin_bp.route("/api/config/products/approve-onboarding", methods=["POST"])

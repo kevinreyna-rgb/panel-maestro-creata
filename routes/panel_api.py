@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import unicodedata
 import uuid
 from collections import defaultdict
@@ -17,13 +18,28 @@ from flask import Blueprint, Response, abort, current_app, g, request, send_file
 
 from connectors.odoo_adapter import get_odoo_adapter
 from db import get_param, load_parameters_map, now_iso, today_iso
-from engines import load_param_resolver
+from engines import (
+    CREATA_CATEGORIES,
+    CREATA_CATEGORY_LABELS,
+    DIRECCION_APPROVAL_CATEGORIES,
+    load_param_resolver,
+    parse_date,
+)
+from engines.category_engine import (
+    INTERNAL_STOCK_LOCATION_TYPES,
+    apply_category_decision,
+    compute_category_proposals,
+    get_product_category_history,
+    import_initial_categories_xlsx,
+    map_category_to_legacy_status,
+    normalize_creata_category,
+    resolve_product_category,
+    validate_onboarding_category,
+)
 from engines.discount_engine import DiscountOverrideRequired, validate_discount_assignment
 from engines.pipeline import (
     get_product_detail as engine_get_product_detail,
-    load_cached_budgets,
     load_cached_panel,
-    recompute_all,
     recompute_products_incremental,
 )
 from routes import (
@@ -40,12 +56,16 @@ from routes import (
     trigger_recompute,
 )
 from security import (
+    ROLES,
     PermissionDeniedError,
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
     check_system_owner,
+    get_active_delegations,
+    get_all_role_permissions,
     get_field_access_for_user,
+    has_action_permission,
     is_system_owner,
     record_audit,
     record_bulk_audit,
@@ -58,6 +78,48 @@ panel_bp = Blueprint("panel_api", __name__)
 
 # Pila de deshacer en memoria por usuario (solo para cambios no protegidos de la sesión)
 _UNDO_STACK: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+_UNDO_LOCK = threading.Lock()
+
+
+def _parse_custom_perms(user: Dict[str, Any]) -> Dict[str, Any]:
+    raw_custom = user.get("custom_permissions_json")
+    if isinstance(raw_custom, dict):
+        return raw_custom
+    if isinstance(raw_custom, str) and raw_custom.strip():
+        try:
+            parsed = json.loads(raw_custom)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _user_hides_financials(conn: sqlite3.Connection, user: Dict[str, Any]) -> bool:
+    """Respeta `capabilities.hide_financials` desde `role_permissions` (y overrides de usuario)."""
+    role = user.get("role", "")
+    if role == "gerente_tienda":
+        return True
+    role_perms = get_all_role_permissions(conn)
+    caps = ((role_perms.get(role) or {}).get("capabilities")) or {}
+    hide_fin = bool(caps.get("hide_financials", False))
+    custom = _parse_custom_perms(user)
+    if isinstance(custom.get("hide_financials"), bool):
+        hide_fin = custom["hide_financials"]
+    return hide_fin
+
+
+def _user_own_store_only(conn: sqlite3.Connection, user: Dict[str, Any]) -> bool:
+    """Respeta `capabilities.own_store_only` desde `role_permissions` (y overrides de usuario)."""
+    role = user.get("role", "")
+    if role == "gerente_tienda":
+        return True
+    role_perms = get_all_role_permissions(conn)
+    caps = ((role_perms.get(role) or {}).get("capabilities")) or {}
+    own_only = bool(caps.get("own_store_only", False))
+    custom = _parse_custom_perms(user)
+    if isinstance(custom.get("own_store_only"), bool):
+        own_only = custom["own_store_only"]
+    return own_only
 
 # Caché en memoria del índice de telas (se reconstruye automáticamente cuando cambia la BD)
 _FABRIC_INDEX_CACHE: Dict[str, Any] = {"key": None, "data": None}
@@ -196,10 +258,11 @@ def _get_related_fabrics_for_product(
     if not matched_raw:
         return declared_fabrics, []
 
-    is_store = user.get("role") == "gerente_tienda"
+    is_store = _user_own_store_only(conn, user)
     own_store_id = int(user["store_id"]) if (is_store and user.get("store_id")) else None
     cost_access = get_field_access_for_user(conn, user, "cost")
-    can_see_cost = (not is_store) and bool(cost_access.get("visible", True))
+    hide_financials = _user_hides_financials(conn, user)
+    can_see_cost = (not is_store) and (not hide_financials) and bool(cost_access.get("visible", True))
 
     own_stock_map: Dict[int, float] = {}
     if own_store_id is not None:
@@ -538,18 +601,67 @@ def _attach_last_audit_map(conn, rows: List[Dict[str, Any]]) -> None:
         r["last_audit"] = by_pid.get(int(r["id"]), {})
 
 
+def _load_creata_category_meta_map(
+    conn: sqlite3.Connection,
+    product_ids: Optional[List[int]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Carga los metadatos DOC 4 de categoría desde `products` en una sola consulta."""
+    cols = (
+        "id, creata_category, proposed_category, proposed_category_reason, "
+        "proposed_category_status, category_pinned, category_review_date, "
+        "base_product_id, category_last_changed_at"
+    )
+    if product_ids is not None:
+        pids = sorted({int(pid) for pid in product_ids if pid is not None})
+        if not pids:
+            return {}
+        ph = ",".join("?" for _ in pids)
+        rows = conn.execute(f"SELECT {cols} FROM products WHERE id IN ({ph})", pids).fetchall()
+    else:
+        rows = conn.execute(f"SELECT {cols} FROM products WHERE archived = 0").fetchall()
+    return {int(r["id"]): dict(r) for r in rows}
+
+
+def _attach_creata_category_fields(
+    conn: sqlite3.Connection,
+    rows: List[Dict[str, Any]],
+    *,
+    meta_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> None:
+    """Adjunta campos DOC 4 de categoría a cada fila del panel sin alterar columnas/alias legados."""
+    if not rows:
+        return
+    if meta_by_id is None:
+        pids = [int(r["id"]) for r in rows if r.get("id") is not None]
+        meta_by_id = _load_creata_category_meta_map(conn, pids)
+    for r in rows:
+        pid = r.get("id")
+        meta = meta_by_id.get(int(pid), {}) if pid is not None else {}
+        merged = {**r, **meta} if meta else r
+        ccat = resolve_product_category(merged)
+        r["creata_category"] = ccat
+        r["creata_category_label"] = CREATA_CATEGORY_LABELS.get(ccat, ccat)
+        r["proposed_category"] = meta.get("proposed_category", r.get("proposed_category"))
+        r["proposed_category_reason"] = meta.get("proposed_category_reason", r.get("proposed_category_reason") or "")
+        r["proposed_category_status"] = meta.get("proposed_category_status", r.get("proposed_category_status") or "")
+        r["category_pinned"] = bool(meta.get("category_pinned", r.get("category_pinned") or 0))
+        r["category_review_date"] = meta.get("category_review_date", r.get("category_review_date"))
+        r["base_product_id"] = meta.get("base_product_id", r.get("base_product_id"))
+        r["category_last_changed_at"] = meta.get("category_last_changed_at", r.get("category_last_changed_at"))
+
+
 def _build_columns_for_user(conn, user: Dict[str, Any]) -> List[Dict[str, Any]]:
+    hide_fin = _user_hides_financials(conn, user)
     stamp = get_db_state_stamp(conn)
-    ckey = (stamp[0], stamp[1], stamp[2], user["id"], user["role"])
+    ckey = (stamp[0], stamp[1], stamp[2], user["id"], user["role"], hide_fin)
     with _CACHE_LOCK:
         cached = _COLUMNS_CACHE.get(ckey)
         if cached is not None:
             return cached
 
-    is_store = user["role"] == "gerente_tienda"
     cols_out: List[Dict[str, Any]] = []
     for c in PANEL_COLUMNS_CATALOG:
-        if is_store and c.get("hide_for_store"):
+        if hide_fin and c.get("hide_for_store"):
             continue
         item = {
             "key": c["key"],
@@ -608,11 +720,21 @@ def _compute_top_bar(rows: List[Dict[str, Any]], budgets_by_cat: Dict[str, Dict[
     }
 
 
-def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _filter_panel_rows(
+    rows: List[Dict[str, Any]],
+    args: Dict[str, Any],
+    user: Dict[str, Any],
+    *,
+    cat_meta_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     tab = (args.get("tab") or "panel_maestro").strip().lower()
     search = (args.get("search") or "").strip().lower()
     only_red = str(args.get("only_red") or "").strip().lower() in ("1", "true", "si")
     status_f = (args.get("status") or "").strip()
+    raw_creata_cat_f = (args.get("creata_category") or "").strip()
+    creata_cat_f = normalize_creata_category(raw_creata_cat_f) if raw_creata_cat_f else ""
+    if raw_creata_cat_f and not creata_cat_f:
+        creata_cat_f = raw_creata_cat_f.upper()
     cat_f = (args.get("category") or "").strip()
     subcat_f = (args.get("subcategory") or "").strip()
     sup_f = (args.get("supplier") or "").strip()
@@ -654,23 +776,25 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
     out: List[Dict[str, Any]] = []
     for r in rows:
         st = r.get("status") or ""
+        meta = cat_meta_by_id.get(int(r["id"]), {}) if (cat_meta_by_id and r.get("id") is not None) else {}
+        ccat = resolve_product_category({**r, **meta} if meta else r)
         if tab == "candidatos":
-            if st not in ("Candidato", "Prueba", "Sin definir"):
+            if st not in ("Candidato", "Prueba", "Sin definir") and ccat != "NEW":
                 continue
         elif tab == "rezagados":
-            if st not in ("Rezagado", "Outlet"):
+            if st not in ("Rezagado", "Outlet") and ccat != "DESCON":
                 continue
         elif tab == "bajas":
-            if st != "Baja":
+            if st != "Baja" and ccat != "ARCHIVADO":
                 continue
         else:
-            # Panel maestro principal: todos excepto Baja (salvo que filtren explícitamente Baja)
-            if not status_f and st == "Baja":
+            # Panel maestro principal: todos excepto Baja/ARCHIVADO (salvo que filtren explícitamente)
+            if not status_f and not creata_cat_f and (st == "Baja" or ccat == "ARCHIVADO"):
                 continue
 
         # Excluir categoría Telas por defecto del Panel maestro (las telas viven dentro de cada producto;
         # siguen accesibles solo si el usuario filtra explícitamente category=Telas)
-        if not cat_f and _is_fabric_category(r.get("category")):
+        if not cat_f and not creata_cat_f and _is_fabric_category(r.get("category")):
             continue
 
         if only_red and (r.get("semaphore") or {}).get("color") != "rojo":
@@ -680,6 +804,8 @@ def _filter_panel_rows(rows: List[Dict[str, Any]], args: Dict[str, Any], user: D
             if (r.get("semaphore") or {}).get("color") != norm_sem:
                 continue
         if status_f and st.lower() != status_f.lower():
+            continue
+        if creata_cat_f and ccat != creata_cat_f:
             continue
         if cat_f and (r.get("category") or "").lower() != cat_f.lower():
             continue
@@ -1030,7 +1156,7 @@ def get_inicio():
             "cards": cards,
             "store_home": store_home,
         }
-        if role != "gerente_tienda":
+        if not _user_hides_financials(conn, user):
             out_inicio["unexhibited_60d_cost_mxn"] = kpis.get("unexhibited_60d_cost_mxn", 0.0)
         if is_system_owner(user):
             out_inicio["sandbox_mode"] = get_odoo_adapter().mode == "sandbox"
@@ -1049,7 +1175,8 @@ def get_panel():
     conn = get_db()
     user = g.current_user
     qs_key = "&".join(f"{k}={v}" for k, v in sorted(request.args.items()))
-    can_undo = len(_UNDO_STACK.get(user["id"], [])) > 0
+    with _UNDO_LOCK:
+        can_undo = len(_UNDO_STACK.get(user["id"], ())) > 0
     photo_st = get_photo_index().get_status()
     photo_stamp = (
         photo_st.get("drive_last_scan_at"),
@@ -1060,7 +1187,8 @@ def get_panel():
 
     def _build():
         cached_rows, sku_by_id, budgets = get_cached_panel_rows(conn)
-        filtered_raw = _filter_panel_rows(cached_rows, request.args, user)
+        cat_meta_by_id = _load_creata_category_meta_map(conn)
+        filtered_raw = _filter_panel_rows(cached_rows, request.args, user, cat_meta_by_id=cat_meta_by_id)
 
         group_by = (request.args.get("group_by") or "").strip()
         groups = _build_groups(filtered_raw, group_by)
@@ -1092,6 +1220,7 @@ def get_panel():
             _enrich_row_for_ui(r, sku_by_id, overlay_photos=overlay_now, slim_for_table=True)
             for r in slice_raw
         ]
+        _attach_creata_category_fields(conn, paged_rows, meta_by_id=cat_meta_by_id)
         if len(paged_rows) <= 500:
             _attach_last_audit_map(conn, paged_rows)
 
@@ -1115,6 +1244,7 @@ def get_panel():
             "subcategories": sorted({r["subcategory"] for r in cached_rows if r.get("subcategory")}),
             "suppliers": sorted({r["supplier_name"] for r in cached_rows if r.get("supplier_name")}),
             "statuses": sorted({r["status"] for r in cached_rows if r.get("status")}),
+            "creata_categories": list(CREATA_CATEGORIES),
             "formats": ["Creata", "Living", "Casa"],
             "cities": ["Cancún", "Playa del Carmen"],
             "stores": stores_list,
@@ -1172,9 +1302,16 @@ def get_product_detail(product_id: int):
 
     prod = _enrich_row_for_ui(raw_prod, sku_by_id, overlay_photos=True, slim_for_table=False)
 
-    # Set modular (lectura directa de `products`, siempre fresca tras edición)
+    # Set modular + metadatos de categoría DOC 4 (lectura directa de `products`, siempre fresca tras edición)
     set_row = conn.execute(
-        "SELECT set_number, set_role, set_qty_per_set, is_modular FROM products WHERE id = ?",
+        """
+        SELECT set_number, set_role, set_qty_per_set, is_modular,
+               creata_category, proposed_category, proposed_category_reason,
+               proposed_category_status, category_pinned, category_pin_reason,
+               category_review_date, base_product_id, category_last_changed_at
+        FROM products
+        WHERE id = ?
+        """,
         (product_id,),
     ).fetchone()
     set_siblings: List[Dict[str, Any]] = []
@@ -1183,6 +1320,17 @@ def get_product_detail(product_id: int):
         prod["set_role"] = set_row["set_role"]
         prod["set_qty_per_set"] = int(set_row["set_qty_per_set"] or 1)
         prod["is_modular"] = bool(set_row["is_modular"])
+        ccat = resolve_product_category({**prod, **dict(set_row)})
+        prod["creata_category"] = ccat
+        prod["creata_category_label"] = CREATA_CATEGORY_LABELS.get(ccat, ccat)
+        prod["proposed_category"] = set_row["proposed_category"]
+        prod["proposed_category_reason"] = set_row["proposed_category_reason"] or ""
+        prod["proposed_category_status"] = set_row["proposed_category_status"] or ""
+        prod["category_pinned"] = bool(set_row["category_pinned"])
+        prod["category_pin_reason"] = set_row["category_pin_reason"] or ""
+        prod["category_review_date"] = set_row["category_review_date"]
+        prod["base_product_id"] = set_row["base_product_id"]
+        prod["category_last_changed_at"] = set_row["category_last_changed_at"]
         if (set_row["set_number"] or "").strip():
             sib_rows = conn.execute(
                 """
@@ -1361,6 +1509,7 @@ def get_product_detail(product_id: int):
             "historical_list_prices": prod.get("historical_list_prices"),
             "exhibition_return_flags": exh_return_flags,
             "history": history,
+            "category_history": get_product_category_history(conn, product_id),
             "set_siblings": set_siblings,
             "comments": comments,
             "product_fabrics_meta": declared_fabrics,
@@ -1552,6 +1701,11 @@ def edit_panel_cells():
                     raise ValidationSecurityError(str(exc)) from exc
             if raw_old_val is None:
                 audit_old_val = prod["current_discount_pct"]
+        prev_aux = {
+            acol: prod[acol]
+            for acol in _AUX_UNDO_COLUMNS.get(db_col, ())
+            if acol in prod.keys()
+        }
         validated_plan.append(
             {
                 "product_id": int(pid),
@@ -1559,6 +1713,7 @@ def edit_panel_cells():
                 "sec_field": sec_field,
                 "db_col": db_col,
                 "old_val": raw_old_val,
+                "prev_aux": prev_aux,
                 "audit_old_val": audit_old_val,
                 "new_val": new_val,
                 "revert": revert,
@@ -1629,7 +1784,15 @@ def edit_panel_cells():
                 "new_value": new_val,
             }
         )
-        undo_items.append({"product_id": pid, "db_col": db_col, "sec_field": step["sec_field"], "prev_val": step["old_val"]})
+        undo_items.append(
+            {
+                "product_id": pid,
+                "db_col": db_col,
+                "sec_field": step["sec_field"],
+                "prev_val": step["old_val"],
+                "prev_aux": step["prev_aux"],
+            }
+        )
 
     _, audit_ids = record_bulk_audit(
         conn,
@@ -1642,12 +1805,14 @@ def edit_panel_cells():
 
     # Solo apilar en undo si no fueron celdas protegidas
     undo_token = None
-    if not any_protected:
-        undo_token = str(uuid.uuid4())
-        stack = _UNDO_STACK[user["id"]]
-        stack.append({"token": undo_token, "items": undo_items})
-        if len(stack) > 25:
-            del stack[:-25]
+    with _UNDO_LOCK:
+        if not any_protected:
+            undo_token = str(uuid.uuid4())
+            stack = _UNDO_STACK[user["id"]]
+            stack.append({"token": undo_token, "items": undo_items})
+            if len(stack) > 25:
+                del stack[:-25]
+        can_undo_after = len(_UNDO_STACK.get(user["id"], ())) > 0
 
     updated_set = set(updated_ids)
     recompute_products_incremental(
@@ -1672,10 +1837,31 @@ def edit_panel_cells():
             "top_bar": top_bar,
             "undo_token": undo_token,
             "audit_ids": audit_ids,
-            "can_undo": len(_UNDO_STACK.get(user["id"], [])) > 0,
+            "can_undo": can_undo_after,
         },
         user,
     )
+
+
+_AUX_UNDO_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "manual_order_qty": (
+        "manual_order_qty_by",
+        "manual_order_qty_at",
+        "manual_order_reason",
+    ),
+    "manual_discount_pct": (
+        "manual_discount_by",
+        "manual_discount_at",
+        "manual_discount_reason",
+    ),
+    "status": (
+        "trial_start_date",
+        "rezagado_start_date",
+        "baja_date",
+        "baja_closing_note",
+    ),
+}
+_ALLOWED_UNDO_DB_COLS = frozenset(col for _, col in EDIT_FIELD_MAP.values())
 
 
 @panel_bp.route("/api/panel/undo", methods=["POST"])
@@ -1686,18 +1872,55 @@ def undo_panel_edit():
     data = request.get_json(silent=True) or {}
     req_token = data.get("undo_token")
 
-    stack = _UNDO_STACK.get(user["id"], [])
-    if not stack:
-        raise ValidationSecurityError("No hay cambios recientes para deshacer.")
+    with _UNDO_LOCK:
+        stack = _UNDO_STACK.get(user["id"], [])
+        if not stack:
+            raise ValidationSecurityError("No hay cambios recientes para deshacer.")
+        candidate_entry = None
+        if req_token:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx]["token"] == req_token:
+                    candidate_entry = stack[idx]
+                    break
+        if candidate_entry is None:
+            candidate_entry = stack[-1]
 
-    entry = None
-    if req_token:
+    # Revalidar permiso vigente del campo antes de deshacer
+    on_behalf_of: Optional[str] = None
+    for item in candidate_entry["items"]:
+        db_col = item["db_col"]
+        sec_field = item["sec_field"]
+        if db_col not in _ALLOWED_UNDO_DB_COLS:
+            raise PermissionDeniedError(f"Columna no permitida al deshacer: {db_col}")
+        access = get_field_access_for_user(conn, user, sec_field)
+        if not access.get("editable"):
+            raise PermissionDeniedError(
+                f"No tienes permiso vigente para deshacer cambios en '{sec_field}'."
+            )
+        if access.get("on_behalf_of"):
+            on_behalf_of = access["on_behalf_of"]
+        if access.get("requires_password"):
+            auth_info = authorize_field_edit(
+                conn,
+                user,
+                sec_field,
+                password=data.get("password"),
+                reason=data.get("reason") or "Deshacer cambio en Panel Maestro",
+            )
+            if auth_info.get("on_behalf_of"):
+                on_behalf_of = auth_info["on_behalf_of"]
+
+    with _UNDO_LOCK:
+        stack = _UNDO_STACK.get(user["id"], [])
+        entry = None
+        target_token = candidate_entry["token"]
         for idx in range(len(stack) - 1, -1, -1):
-            if stack[idx]["token"] == req_token:
+            if stack[idx]["token"] == target_token:
                 entry = stack.pop(idx)
                 break
-    if entry is None:
-        entry = stack.pop()
+        if entry is None:
+            raise ValidationSecurityError("No hay cambios recientes para deshacer.")
+        can_undo_left = len(stack) > 0
 
     reverted_ids: List[int] = []
     audit_entries: List[Dict[str, Any]] = []
@@ -1707,7 +1930,24 @@ def undo_panel_edit():
         prev_val = item["prev_val"]
         cur_row = conn.execute(f"SELECT {db_col} FROM products WHERE id = ?", (pid,)).fetchone()
         cur_val = cur_row[db_col] if cur_row else None
-        conn.execute(f"UPDATE products SET {db_col} = ? WHERE id = ?", (prev_val, pid))
+
+        allowed_aux = _AUX_UNDO_COLUMNS.get(db_col, ())
+        raw_prev_aux = item.get("prev_aux")
+        set_parts = [f"{db_col} = ?"]
+        set_vals: List[Any] = [prev_val]
+        if isinstance(raw_prev_aux, dict):
+            for acol in allowed_aux:
+                if acol in raw_prev_aux:
+                    set_parts.append(f"{acol} = ?")
+                    set_vals.append(raw_prev_aux[acol])
+        elif prev_val is None and allowed_aux and db_col in ("manual_order_qty", "manual_discount_pct"):
+            for acol in allowed_aux:
+                set_parts.append(f"{acol} = NULL")
+
+        conn.execute(
+            f"UPDATE products SET {', '.join(set_parts)} WHERE id = ?",
+            (*set_vals, pid),
+        )
         reverted_ids.append(pid)
         audit_entries.append(
             {
@@ -1720,7 +1960,13 @@ def undo_panel_edit():
             }
         )
 
-    record_bulk_audit(conn, user=user, entries=audit_entries, reason="Deshacer cambio en Panel Maestro")
+    record_bulk_audit(
+        conn,
+        user=user,
+        entries=audit_entries,
+        reason="Deshacer cambio en Panel Maestro",
+        on_behalf_of=on_behalf_of,
+    )
     conn.commit()
     recompute_products_incremental(
         conn,
@@ -1736,7 +1982,7 @@ def undo_panel_edit():
             "ok": True,
             "reverted_ids": sorted(set(reverted_ids)),
             "top_bar": top_bar,
-            "can_undo": len(stack) > 0,
+            "can_undo": can_undo_left,
         },
         user,
     )
@@ -1811,7 +2057,15 @@ def save_view():
             "Solo Dirección o Administrador pueden crear vistas compartidas por rol."
         )
     owner_user_id = user["id"] if scope == "personal" else None
-    role_scope = None if scope == "personal" else (data.get("role") or user["role"])
+    if scope == "personal":
+        role_scope = None
+    elif scope in ("global", "all", "todos") and not data.get("role") and not data.get("role_scope"):
+        role_scope = None
+    else:
+        raw_role = data.get("role") or data.get("role_scope") or (user["role"] if scope == "role" else scope)
+        role_scope = str(raw_role).strip()
+        if role_scope not in ROLES:
+            raise ValidationSecurityError(f"Rol no válido para vista compartida: {role_scope}")
     cfg = {
         "columns": data.get("columns") or [],
         "open_blocks": data.get("open_blocks") or [],
@@ -1882,9 +2136,34 @@ def create_product():
     if not supplier_id:
         raise ValidationSecurityError("No hay proveedor asignado para el producto.")
 
-    status = (data.get("status") or "Candidato").strip()
-    if status not in VALID_STATUSES:
-        status = "Candidato"
+    raw_creata_cat = data.get("creata_category")
+    raw_base_pid = data.get("base_product_id")
+    raw_status = (data.get("status") or "").strip()
+
+    if raw_creata_cat not in (None, ""):
+        creata_cat, base_product_id = validate_onboarding_category(
+            conn,
+            raw_creata_cat,
+            base_product_id=raw_base_pid,
+        )
+        if raw_status and raw_status in VALID_STATUSES:
+            status = raw_status
+        else:
+            status, _ = map_category_to_legacy_status(creata_cat, current_status="Candidato")
+    else:
+        status = raw_status if raw_status in VALID_STATUSES else "Candidato"
+        creata_cat = resolve_product_category(
+            {
+                "status": status,
+                "base_product_id": raw_base_pid if raw_base_pid not in (None, "") else None,
+                "category": category,
+                "name": name,
+            }
+        )
+        if creata_cat == "SPEC":
+            _, base_product_id = validate_onboarding_category(conn, "SPEC", base_product_id=raw_base_pid)
+        else:
+            base_product_id = int(raw_base_pid) if raw_base_pid not in (None, "") else None
 
     list_price = float(data.get("list_price") or 0.0)
     cost = float(data.get("supplier_cost") or data.get("cost") or 0.0)
@@ -1898,8 +2177,9 @@ def create_product():
             INSERT INTO products (
                 sku, supplier_sku, photo_key, name, dimensions, category, catalog_subcategory,
                 model_name, collection_name, supplier_id, cost, list_price, cbm, production_days,
-                min_order_qty, order_multiple, status, replaces_product_id, created_at, onboarding_approved
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                min_order_qty, order_multiple, status, creata_category, base_product_id,
+                replaces_product_id, created_at, onboarding_approved
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 sku,
@@ -1919,6 +2199,8 @@ def create_product():
                 int(data.get("min_order_qty") or 1),
                 int(data.get("order_multiple") or 1),
                 status,
+                creata_cat,
+                base_product_id,
                 replaces_id,
                 now_iso(),
             ),
@@ -1942,13 +2224,16 @@ def create_product():
         product_id=new_pid,
         field_name="product_create",
         old_value="",
-        new_value=f"{sku} — {name} ({status})",
+        new_value=f"{sku} — {name} ({status} / {creata_cat})",
         reason=auth_info["reason"] or "Alta de producto",
         on_behalf_of=auth_info["on_behalf_of"],
     )
     conn.commit()
     pipe = trigger_recompute(conn)
-    new_row = pipe["panel_by_product"].get(new_pid, {"id": new_pid, "sku": sku, "name": name})
+    new_row = dict(pipe["panel_by_product"].get(new_pid, {"id": new_pid, "sku": sku, "name": name}))
+    new_row["creata_category"] = creata_cat
+    new_row["creata_category_label"] = CREATA_CATEGORY_LABELS.get(creata_cat, creata_cat)
+    new_row["base_product_id"] = base_product_id
     return json_ok({"ok": True, "product": new_row, "sandbox_doc": sandbox_doc}, user, status=201)
 
 
@@ -2059,6 +2344,7 @@ def export_panel_excel():
     sanitized_rows = sanitize_payload_for_user(filtered, user)
     columns = _build_columns_for_user(conn, user)
 
+    hide_fin = _user_hides_financials(conn, user)
     req_cols = request.args.get("columns", "").strip()
     if req_cols:
         wanted = {c.strip() for c in req_cols.split(",") if c.strip()}
@@ -2068,11 +2354,11 @@ def export_panel_excel():
         for c in columns:
             if c["default_visible"]:
                 export_cols.append(c)
-            elif c["key"] == "unexhibited_money_stopped" and user["role"] != "gerente_tienda":
+            elif c["key"] == "unexhibited_money_stopped" and not hide_fin:
                 export_cols.append(c)
     if not export_cols:
         export_cols = [c for c in columns if c["default_visible"]]
-    if user["role"] == "gerente_tienda":
+    if hide_fin:
         export_cols = [c for c in export_cols if c["key"] != "unexhibited_money_stopped"]
 
     include_photos = request.args.get("include_photos", "1").strip().lower() not in ("0", "false", "no")
@@ -2170,6 +2456,8 @@ def sync_github_photos():
     return json_ok(
         {
             "ok": True,
+            "enabled": True,
+            "disabled": False,
             "primary_source": status.get("primary_source", "google_drive"),
             "mode": status.get("mode", "solo_lectura_drive_ram"),
             "drive_folder_id": status.get("drive_folder_id"),
@@ -2250,3 +2538,351 @@ def stream_local_photo(rel_path: str):
         mimetype=mimetype,
         headers={"Cache-Control": "public, max-age=86400"},
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Categorización única de productos (Complemento 22 dic 2026 — DOC 4)
+# ---------------------------------------------------------------------------
+
+MAX_CATEGORY_XLSX_BYTES = 10 * 1024 * 1024
+
+
+def _require_category_management_authority(conn: sqlite3.Connection, user: Dict[str, Any]) -> None:
+    """Exige rol Comercial o Dirección (o permiso/suplencia vigente) para recalcular o cargar categorías."""
+    if is_system_owner(user) or user.get("role") in ("gerente_comercial", "direccion"):
+        return
+    if has_action_permission(conn, user, "category_proposal_confirm") or has_action_permission(
+        conn, user, "category_proposal_approve_top_exmae"
+    ):
+        return
+    uid = user.get("id")
+    if uid:
+        for d in get_active_delegations(conn, int(uid)):
+            if d.get("scope_role") in ("gerente_comercial", "direccion"):
+                return
+    raise PermissionDeniedError(
+        "Solo Gerente comercial o Dirección pueden recalcular o importar propuestas de categoría."
+    )
+
+
+@panel_bp.route("/api/categories/proposals", methods=["GET"])
+@auth_required("panel_maestro")
+def list_category_proposals():
+    """Lista productos con categoría propuesta pendiente o con fecha de revisión vencida (DOC 4 Sec. 5.3/5.9)."""
+    conn = get_db()
+    user = g.current_user
+    hide_fin = _user_hides_financials(conn, user)
+    today = today_iso()
+
+    status_filter = (request.args.get("status") or "").strip().lower()
+    raw_prop_f = (request.args.get("proposed_category") or "").strip()
+    prop_f = normalize_creata_category(raw_prop_f) if raw_prop_f else ""
+    raw_cur_f = (request.args.get("current_category") or "").strip()
+    cur_f = normalize_creata_category(raw_cur_f) if raw_cur_f else ""
+    only_review_due = str(request.args.get("only_review_due") or "").strip().lower() in ("1", "true", "si")
+    only_direccion = str(request.args.get("only_direccion") or "").strip().lower() in ("1", "true", "si")
+
+    loc_types = sorted(INTERNAL_STOCK_LOCATION_TYPES)
+    ph_lt = ",".join("?" for _ in loc_types)
+    stock_rows = conn.execute(
+        f"""
+        SELECT ib.product_id, COALESCE(SUM(MAX(ib.qty_physical, 0)), 0) AS qty
+        FROM inventory_balances ib
+        JOIN locations l ON l.id = ib.location_id
+        WHERE l.active = 1 AND l.location_type IN ({ph_lt})
+        GROUP BY ib.product_id
+        """,
+        loc_types,
+    ).fetchall()
+    stock_by_pid = {int(r["product_id"]): float(r["qty"] or 0.0) for r in stock_rows}
+
+    rows = conn.execute(
+        """
+        SELECT id, sku, name, category, status, is_top_manual, base_product_id, cost,
+               creata_category, proposed_category, proposed_category_reason,
+               proposed_category_at, proposed_category_status, proposed_category_rejected_month,
+               category_pinned, category_pin_reason, category_review_date, category_last_changed_at
+        FROM products
+        WHERE archived = 0
+          AND (
+              proposed_category_status IN ('pendiente_comercial', 'pendiente_direccion', 'rechazada')
+              OR (proposed_category IS NOT NULL AND proposed_category <> COALESCE(creata_category, ''))
+              OR (category_pinned = 1 AND category_review_date IS NOT NULL AND substr(category_review_date, 1, 10) <= ?)
+          )
+        ORDER BY sku
+        """,
+        (today,),
+    ).fetchall()
+
+    proposals: List[Dict[str, Any]] = []
+    counts_by_status: Dict[str, int] = defaultdict(int)
+    counts_by_proposed: Dict[str, int] = defaultdict(int)
+
+    for r in rows:
+        d = dict(r)
+        pid = int(d["id"])
+        cur_cat = resolve_product_category(d)
+        prop_cat = normalize_creata_category(d.get("proposed_category")) or cur_cat
+        prop_st = (d.get("proposed_category_status") or "").strip()
+        rev_date = (d.get("category_review_date") or "").strip()[:10] or None
+        review_due = bool(int(d.get("category_pinned") or 0) == 1 and rev_date and rev_date <= today)
+
+        if not status_filter:
+            if prop_st == "rechazada" and not review_due:
+                continue
+        elif status_filter != "all" and prop_st.lower() != status_filter:
+            continue
+
+        req_dir = (cur_cat in DIRECCION_APPROVAL_CATEGORIES) or (prop_cat in DIRECCION_APPROVAL_CATEGORIES)
+        if prop_f and prop_cat != prop_f:
+            continue
+        if cur_f and cur_cat != cur_f:
+            continue
+        if only_review_due and not review_due:
+            continue
+        if only_direccion and not req_dir:
+            continue
+
+        stock_qty = int(round(stock_by_pid.get(pid, 0.0)))
+        item: Dict[str, Any] = {
+            "product_id": pid,
+            "sku": d["sku"],
+            "name": d["name"],
+            "category": d["category"],
+            "current_category": cur_cat,
+            "current_category_label": CREATA_CATEGORY_LABELS.get(cur_cat, cur_cat),
+            "proposed_category": prop_cat,
+            "proposed_category_label": CREATA_CATEGORY_LABELS.get(prop_cat, prop_cat),
+            "proposed_category_reason": d.get("proposed_category_reason") or "",
+            "proposed_category_at": d.get("proposed_category_at"),
+            "proposed_category_status": prop_st,
+            "proposed_category_rejected_month": d.get("proposed_category_rejected_month"),
+            "category_pinned": bool(d.get("category_pinned")),
+            "category_pin_reason": d.get("category_pin_reason") or "",
+            "category_review_date": rev_date,
+            "review_due": review_due,
+            "base_product_id": d.get("base_product_id"),
+            "category_last_changed_at": d.get("category_last_changed_at"),
+            "requires_direccion_approval": req_dir,
+            "stock_qty": stock_qty,
+        }
+        if not hide_fin:
+            item["inventory_value"] = round(stock_qty * float(d.get("cost") or 0.0), 2)
+        proposals.append(item)
+        counts_by_status[prop_st or ("revision_vencida" if review_due else "pendiente")] += 1
+        counts_by_proposed[prop_cat] += 1
+
+    proposals.sort(
+        key=lambda x: (
+            0 if x["requires_direccion_approval"] else 1,
+            0 if x["review_due"] else 1,
+            -(x.get("inventory_value") or 0.0),
+            x["sku"],
+        )
+    )
+
+    return json_ok(
+        {
+            "ok": True,
+            "as_of": today,
+            "total": len(proposals),
+            "counts_by_status": dict(counts_by_status),
+            "counts_by_proposed": dict(counts_by_proposed),
+            "proposals": proposals,
+        },
+        user,
+    )
+
+
+@panel_bp.route("/api/categories/recalculate", methods=["POST"])
+@auth_required("panel_maestro")
+def recalculate_categories():
+    """Recalcula propuestas de categoría DOC 4 sin alterar la categoría vigente hasta aprobación."""
+    conn = get_db()
+    user = g.current_user
+    _require_category_management_authority(conn, user)
+
+    data = request.get_json(silent=True) or {}
+    mode = (data.get("mode") or "stable").strip().lower()
+    if mode not in ("stable", "initial_10step"):
+        raise ValidationSecurityError("`mode` debe ser 'stable' o 'initial_10step'.")
+
+    raw_as_of = (data.get("as_of") or "").strip()
+    as_of_dt = None
+    if raw_as_of:
+        as_of_dt = parse_date(raw_as_of)
+        if as_of_dt is None:
+            raise ValidationSecurityError("`as_of` debe tener formato YYYY-MM-DD.")
+
+    write_proposals = bool(data.get("write_proposals", True))
+    force_repropose = bool(data.get("force_repropose", False))
+    only_new_60d = bool(data.get("only_new_60d", False))
+
+    result = compute_category_proposals(
+        conn,
+        as_of=as_of_dt,
+        mode=mode,
+        write_proposals=write_proposals,
+        force_repropose=force_repropose,
+        only_new_60d=only_new_60d,
+    )
+
+    if write_proposals:
+        record_audit(
+            conn,
+            user=user,
+            entity_type="category_recalculate",
+            field_name=mode,
+            old_value="",
+            new_value=f"evaluated={result['total_evaluated']},proposals={result['proposals_count']},as_of={result['as_of']}",
+            reason=(data.get("reason") or f"Recálculo de propuestas de categoría ({mode})").strip()[:280],
+        )
+        conn.commit()
+        invalidate_caches()
+
+    if _user_hides_financials(conn, user):
+        for pr in result.get("proposals") or []:
+            pr.pop("inventory_value", None)
+
+    return json_ok({"ok": True, **result}, user)
+
+
+@panel_bp.route("/api/categories/decide", methods=["POST"])
+@auth_required("panel_maestro")
+def decide_category_change():
+    """Confirma, aprueba (Dirección en TOP/EXMAE), rechaza o fija manualmente la categoría de un producto."""
+    conn = get_db()
+    user = g.current_user
+    data = request.get_json(silent=True) or {}
+
+    raw_pid = data.get("product_id")
+    if raw_pid in (None, "") or isinstance(raw_pid, bool):
+        raise ValidationSecurityError("Falta `product_id` para decidir categoría.")
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        raise ValidationSecurityError("`product_id` inválido.")
+
+    action = (data.get("action") or "confirm").strip().lower()
+    raw_as_of = (data.get("as_of") or "").strip()
+    as_of_dt = None
+    if raw_as_of:
+        as_of_dt = parse_date(raw_as_of)
+        if as_of_dt is None:
+            raise ValidationSecurityError("`as_of` debe tener formato YYYY-MM-DD.")
+
+    result = apply_category_decision(
+        conn,
+        product_id=pid,
+        action=action,
+        user=user,
+        password=data.get("password"),
+        reason=data.get("reason") or "",
+        new_category=data.get("new_category"),
+        review_date=data.get("review_date"),
+        base_product_id=data.get("base_product_id"),
+        change_source=data.get("change_source") or "manual_panel",
+        as_of=as_of_dt,
+    )
+    conn.commit()
+    if result.get("applied"):
+        recompute_products_incremental(
+            conn,
+            {pid},
+            schedule_full_bg=not current_app.config.get("TESTING", False),
+        )
+    invalidate_caches()
+    return json_ok(result, user)
+
+
+@panel_bp.route("/api/categories/import-initial", methods=["POST"])
+@auth_required("configuracion")
+def import_initial_categories():
+    """Carga un archivo Excel `.xlsx` de catálogo categorizado SIEMPRE como `proposed_category` (DOC 4 Sec. 5.10)."""
+    conn = get_db()
+    user = g.current_user
+    _require_category_management_authority(conn, user)
+
+    upload = request.files.get("file")
+    if not upload:
+        raise ValidationSecurityError("Selecciona un archivo Excel (.xlsx).")
+    fname = (upload.filename or "").strip().lower()
+    if fname and not fname.endswith(".xlsx"):
+        raise ValidationSecurityError("Solo se aceptan archivos Excel (.xlsx).")
+    file_bytes = upload.read(MAX_CATEGORY_XLSX_BYTES + 1)
+    if not file_bytes:
+        raise ValidationSecurityError("El archivo Excel está vacío.")
+    if len(file_bytes) > MAX_CATEGORY_XLSX_BYTES:
+        raise ValidationSecurityError("El archivo Excel supera el límite de 10 MB.")
+
+    raw_dry = request.form.get("dry_run")
+    if raw_dry is None:
+        raw_dry = request.args.get("dry_run", "0")
+    dry_run = str(raw_dry).strip().lower() in ("1", "true", "si", "sí", "yes")
+
+    result = import_initial_categories_xlsx(conn, file_bytes, dry_run=dry_run)
+    if not dry_run:
+        record_audit(
+            conn,
+            user=user,
+            entity_type="category_import",
+            field_name="import_initial_xlsx",
+            old_value="",
+            new_value=f"matched={result['matched']},applied_proposals={result['applied_proposals']},missing_as_new={result['missing_from_excel_as_new']}",
+            reason=(request.form.get("reason") or "Carga inicial de categorías propuestas desde Excel").strip()[:280],
+        )
+        conn.commit()
+        invalidate_caches()
+
+    return json_ok(result, user)
+
+
+@panel_bp.route("/api/categories/<int:product_id>/history", methods=["GET"])
+@auth_required("panel_maestro")
+def get_category_history_route(product_id: int):
+    """Devuelve el estado actual de categoría DOC 4 y su bitácora inalterable (`product_category_history`)."""
+    conn = get_db()
+    user = g.current_user
+    prod = conn.execute(
+        """
+        SELECT id, sku, name, category, status, is_top_manual,
+               creata_category, proposed_category, proposed_category_reason,
+               proposed_category_status, category_pinned, category_pin_reason,
+               category_review_date, base_product_id, category_last_changed_at
+        FROM products
+        WHERE id = ?
+        """,
+        (product_id,),
+    ).fetchone()
+    if not prod:
+        return json_ok({"error": "Producto no encontrado.", "code": "not_found"}, user, status=404)
+
+    try:
+        limit = int(request.args.get("limit", "50") or 50)
+    except ValueError:
+        limit = 50
+
+    d = dict(prod)
+    ccat = resolve_product_category(d)
+    history = get_product_category_history(conn, product_id, limit=limit)
+    return json_ok(
+        {
+            "ok": True,
+            "product_id": int(d["id"]),
+            "sku": d["sku"],
+            "name": d["name"],
+            "creata_category": ccat,
+            "creata_category_label": CREATA_CATEGORY_LABELS.get(ccat, ccat),
+            "proposed_category": d.get("proposed_category"),
+            "proposed_category_reason": d.get("proposed_category_reason") or "",
+            "proposed_category_status": d.get("proposed_category_status") or "",
+            "category_pinned": bool(d.get("category_pinned")),
+            "category_pin_reason": d.get("category_pin_reason") or "",
+            "category_review_date": d.get("category_review_date"),
+            "base_product_id": d.get("base_product_id"),
+            "category_last_changed_at": d.get("category_last_changed_at"),
+            "history": history,
+        },
+        user,
+    )
+

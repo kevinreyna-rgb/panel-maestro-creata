@@ -1038,6 +1038,47 @@ class TestPurchaseSessionsComplemento(unittest.TestCase):
         self.assertEqual(r_ok.status_code, 201, r_ok.get_data(as_text=True))
         self.assertTrue(r_ok.get_json().get("proposal_id"))
 
+    def test_08_budget_override_rejects_limit_below_selected_cost(self) -> None:
+        """authorize_session_budget_override debe rechazar (400) cuando authorized_limit < selected_landed_cost."""
+        c_compras = self._login("compras")
+        c_dir = self._login("direccion")
+
+        r_open = c_compras.post("/api/purchase-sessions/open", json={"category": "Recámaras"})
+        self.assertIn(r_open.status_code, (200, 201))
+        sd = r_open.get_json()
+        sid = sd["session"]["id"]
+        ln = next(x for x in sd["lines"] if x["product_id"] == self.rec_p1)
+
+        r_sel = c_compras.patch(
+            f"/api/purchase-sessions/{sid}/lines/{ln['id']}",
+            json={"state": "seleccionado", "qty": 5000, "version": ln["version"]},
+        )
+        self.assertEqual(r_sel.status_code, 200, r_sel.get_data(as_text=True))
+        selected_cost = float(r_sel.get_json()["totals"]["selected_landed_cost"])
+        self.assertGreater(selected_cost, 100.0)
+
+        # Intentar autorizar un límite inferior al costo seleccionado -> debe rechazar con 400
+        r_low = c_dir.post(
+            f"/api/purchase-sessions/{sid}/budget-override",
+            json={
+                "authorized_limit": round(selected_cost / 2.0, 2),
+                "password": CREDS["direccion"],
+                "reason": "Límite insuficiente de prueba",
+            },
+        )
+        self.assertEqual(r_low.status_code, 400, r_low.get_data(as_text=True))
+
+        # Con límite >= selected_landed_cost sí autoriza (200)
+        r_valid = c_dir.post(
+            f"/api/purchase-sessions/{sid}/budget-override",
+            json={
+                "authorized_limit": round(selected_cost + 100.0, 2),
+                "password": CREDS["direccion"],
+                "reason": "Límite suficiente de prueba",
+            },
+        )
+        self.assertEqual(r_valid.status_code, 200, r_valid.get_data(as_text=True))
+
 
 if __name__ == "__main__":
     unittest.main()

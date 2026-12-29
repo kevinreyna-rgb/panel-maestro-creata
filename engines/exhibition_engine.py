@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from db import rows_to_dicts
 from engines import (
+    NO_EXHIBITION_CATEGORIES,
     ParamResolver,
     compute_product_costs,
     get_as_of_date,
@@ -27,6 +28,7 @@ from engines import (
     json_list,
     parse_date,
 )
+from engines.category_engine import resolve_product_category
 
 SEMAPHORE_ICONS = {
     "verde": "check_circle",
@@ -119,10 +121,21 @@ def compute_allowed_stores(
     exceptions: List[Dict[str, Any]],
     as_of: date,
 ) -> Dict[int, Dict[str, Any]]:
-    """Calcula las tiendas permitidas y obligación de exhibición por (formato, ciudad) + excepciones."""
+    """Calcula las tiendas permitidas y obligación de exhibición por categoría DOC 4 + (formato, ciudad) + excepciones."""
     formats = set(json_list(product.get("allowed_formats_json")))
     cities = set(json_list(product.get("allowed_cities_json")))
     status = product.get("status", "")
+    ccat = resolve_product_category(product)
+    is_unapproved_legacy = (
+        status in ("Candidato", "Sin definir")
+        and not product.get("onboarding_approved")
+        and not product.get("creata_category")
+    )
+    no_exhibition = (
+        ccat in NO_EXHIBITION_CATEGORIES
+        or (status in ("Outlet", "Bajo pedido") and ccat not in ("TOP", "EXMAE"))
+        or is_unapproved_legacy
+    )
 
     exc_by_store: Dict[int, Dict[str, Any]] = {}
     for ex in exceptions:
@@ -149,16 +162,17 @@ def compute_allowed_stores(
                 allowed = False
                 exception_note = f"Excluida por excepción: {ex['reason']}"
 
-        if not allowed or status in NO_EXHIBITION_STATUSES:
+        eff_allowed = bool(allowed and not no_exhibition)
+        if not eff_allowed:
             obligation = "no_aplica"
-        elif status == "Maestra":
+        elif ccat in ("TOP", "EXMAE"):
             obligation = "obligatoria"
-        elif status == "Prueba":
+        elif ccat == "NEW":
             obligation = "prueba"
-        elif status == "Rezagado":
-            obligation = "obligatoria"
+        elif ccat in ("LINE", "DESCON"):
+            obligation = "permitida"
         else:
-            obligation = "permitida"  # Complemento, Sustituto
+            obligation = "no_aplica"
 
         result[sid] = {
             "store_id": sid,
@@ -166,7 +180,7 @@ def compute_allowed_stores(
             "store_name": st["name"],
             "format": st["format"],
             "city": st["city"],
-            "allowed": allowed and status not in NO_EXHIBITION_STATUSES,
+            "allowed": eff_allowed,
             "obligation": obligation,
             "exception_note": exception_note,
         }
@@ -514,9 +528,14 @@ def compute_exhibition_state(
         )
         warehouse_qty_total = cedis_av + wh_total_av
 
+        ccat = resolve_product_category(p)
+        skip_unexh_counter = (
+            ccat in NO_EXHIBITION_CATEGORIES
+            or (status in NO_UNEXHIBITED_COUNTER_STATUSES and ccat not in ("TOP", "EXMAE"))
+        )
         # Por tienda: días en la bodega de ESA tienda sin pasar a su piso (solo si esa tienda tiene bodega confiable = Sí)
         store_bodega_unexh: Dict[int, Dict[str, Any]] = {}
-        if status not in NO_UNEXHIBITED_COUNTER_STATUSES:
+        if not skip_unexh_counter:
             for st in stores:
                 sid = st["id"]
                 if not store_wh_reliable.get(sid, False):
@@ -552,8 +571,8 @@ def compute_exhibition_state(
                         "money_stopped": round(wh_q * landed_cost, 2),
                     }
 
-        # No aplica a Bajo pedido, Baja, Sustituto
-        if status in NO_UNEXHIBITED_COUNTER_STATUSES:
+        # Fuera de contador: SPEC, PROJECT, TALLER, SERV, ARCHIVADO (y legados Bajo pedido/Baja/Sustituto)
+        if skip_unexh_counter:
             unexhibited_by_prod[pid] = {
                 "applies": False,
                 "days_without_display": None,
@@ -703,7 +722,19 @@ def compute_exhibition_state(
             worst_maestra_by_subcat[sc_id] = None
 
     for p in products:
-        if p["status"] != "Prueba":
+        ccat = resolve_product_category(p)
+        is_active_new = (
+            p["status"] == "Prueba"
+            or (
+                ccat == "NEW"
+                and (
+                    p["status"] not in ("Candidato", "Sin definir")
+                    or bool(p.get("onboarding_approved"))
+                )
+                and bool(p.get("trial_start_date") or p.get("first_exhibition_date") or p.get("creata_category") == "NEW")
+            )
+        )
+        if not is_active_new or (p["status"] in ("Candidato", "Sin definir") and not p.get("first_exhibition_date") and not p.get("trial_start_date")):
             continue
         pid = p["id"]
         start_dt = parse_date(p.get("trial_start_date")) or parse_date(p.get("first_exhibition_date"))
@@ -742,7 +773,7 @@ def compute_exhibition_state(
             "proposed_maestra_exit": exit_candidate,
         }
 
-    # 4. Sugeridos semanales Sale y Entra por tienda (PM Sec. 9.6 + Complemento 11 dic Sec. 2 pág. 3)
+    # 4. Sugeridos semanales Sale y Entra por tienda (PM Sec. 9.6 + Complemento 11 dic Sec. 2 + DOC 4 Sec. 5.7)
     rez_cand_days = int(params("rezagado_candidate_days"))
     suggested_out_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     suggested_in_by_store: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -768,10 +799,11 @@ def compute_exhibition_state(
             pid = p["id"]
             if floor_qty_by_prod_store[pid].get(sid, 0.0) <= 0:
                 continue
-            # Producto en Prueba dentro de su ventana: NO se mueve (PM Sec. 9.6)
-            if p["status"] == "Prueba":
+            ccat = resolve_product_category(p)
+            # NEW / Prueba: prioridad en piso y NO se mueve durante ventana de prueba (DOC 4 Sec. 5.7)
+            if ccat == "NEW" or p["status"] == "Prueba":
                 te = trial_eval_by_prod.get(pid)
-                if te and not te["at_close"]:
+                if te is None or not te["at_close"]:
                     continue
 
             cat = p["category"]
@@ -788,7 +820,7 @@ def compute_exhibition_state(
                 other_stores_rot = [
                     (osid, odata["units_6m"])
                     for osid, odata in s_info.get("per_store_sales", {}).items()
-                    if osid != sid and odata["units_6m"] > 0
+                    if osid != sid and (odata["units_6m"] > 0 or odata.get("units_12m", 0) > 0)
                 ]
                 other_stores_rot.sort(key=lambda x: x[1], reverse=True)
                 if other_stores_rot:
@@ -799,6 +831,10 @@ def compute_exhibition_state(
                         f"en {target_name} vendió {int(round(target_u))} pzas en 6 meses. Sugerido: traslado."
                     )
                     action_type = "traslado_otra_tienda"
+                elif ccat == "DESCON":
+                    # DESCON: conserva exhibición hasta agotar; intercambio solo hacia tienda donde rota u outlet
+                    reason = f"{dns} días en piso sin venta en {st['name']}; enviar a outlet."
+                    action_type = "enviar_a_outlet"
                 else:
                     reason = f"{dns} días en piso sin venta en {st['name']}; liberar espacio."
                     action_type = "salir_sin_venta"
@@ -808,6 +844,7 @@ def compute_exhibition_state(
                     "name": p["name"],
                     "category": cat,
                     "status": p["status"],
+                    "creata_category": ccat,
                     "days_on_floor_no_sale": dns,
                     "action_type": action_type,
                     "reason": reason,
@@ -816,14 +853,20 @@ def compute_exhibition_state(
                 exit_candidates_by_store_cat[(sid, cat)].append(item)
                 continue
 
-            # Caso B: Exhibido sin respaldo ni por llegar cuando hay otro permitido con inventario en CEDIS
-            if not has_backup and cedis_candidates_by_cat.get(cat) and p["status"] not in ("Maestra",):
+            # Caso B: Exhibido sin respaldo ni por llegar (NO saca a TOP, EXMAE ni DESCON que conserva piso hasta agotar)
+            if (
+                not has_backup
+                and cedis_candidates_by_cat.get(cat)
+                and p["status"] not in ("Maestra",)
+                and ccat not in ("TOP", "EXMAE", "DESCON", "NEW")
+            ):
                 item = {
                     "product_id": pid,
                     "sku": p["sku"],
                     "name": p["name"],
                     "category": cat,
                     "status": p["status"],
+                    "creata_category": ccat,
                     "days_on_floor_no_sale": dns,
                     "action_type": "sin_respaldo",
                     "reason": (
@@ -843,8 +886,15 @@ def compute_exhibition_state(
                 continue
             if floor_qty_by_prod_store[pid].get(sid, 0.0) > 0:
                 continue
+            ccat = resolve_product_category(p)
             s_info = sales_by_prod.get(pid, {})
-            is_top = bool(s_info.get("is_top", False))
+            # DESCON: intercambio solo hacia tienda donde rota (no meter a piso de tienda sin rotación)
+            if ccat == "DESCON":
+                st_sales_here = (s_info.get("per_store_sales") or {}).get(sid, {})
+                if float(st_sales_here.get("units_6m") or 0.0) <= 0 and float(st_sales_here.get("units_12m") or 0.0) <= 0:
+                    continue
+
+            is_top = bool(ccat == "TOP" or s_info.get("is_top", False))
             cedis_qty = cedis_avail_by_prod.get(pid, 0.0)
             wh_qty = wh_qty_by_prod_store[pid].get(sid, 0.0)
             other_rate = s_info.get("pieces_per_month_exhibited_6m_numeric", 0.0) or s_info.get("avg_monthly_sales", 0.0)
@@ -874,19 +924,23 @@ def compute_exhibition_state(
                 cat = p["category"]
                 has_sp = store_has_space.get((sid, cat), True)
                 has_exit = len(exit_candidates_by_store_cat.get((sid, cat), [])) > 0
-                if is_top or has_sp or has_exit:
-                    # Orden exacto Complemento Sec. 2 pág. 3:
-                    # 0 = Top obligatorio, 1 = resto Maestra obligatoria, 2 = permitidos por days_without_display DESC
+                if is_top or ccat == "NEW" or has_sp or has_exit:
+                    # Orden exacto Complemento Sec. 2 + DOC 4 Sec. 5.7:
+                    # 0 = TOP obligatorio, 1 = NEW (prioridad para entrar a piso), 2 = EXMAE obligatoria, 3 = LINE/DESCON permitidos
                     if is_top and ainfo["obligation"] == "obligatoria":
                         priority = 0
-                    elif ainfo["obligation"] == "obligatoria":
+                    elif ccat == "NEW" or ainfo["obligation"] == "prueba":
                         priority = 1
-                    else:
+                    elif ainfo["obligation"] == "obligatoria":
                         priority = 2
+                    else:
+                        priority = 3
                     d_sort = int(d_unexh) if d_unexh is not None else -1
                     if priority == 0:
                         reason = f"Top obligatorio, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
                     elif priority == 1:
+                        reason = f"Nuevo en evaluación (prioridad para entrar a piso), {int(round(cedis_qty + wh_qty))} pzas disponibles."
+                    elif priority == 2:
                         reason = f"Exhibición Maestra obligatoria, {int(round(cedis_qty + wh_qty))} pzas disponibles, falta en piso."
                     elif d_unexh is not None and d_unexh > 0:
                         reason = (
@@ -904,6 +958,7 @@ def compute_exhibition_state(
                         "sku": p["sku"],
                         "name": p["name"],
                         "category": cat,
+                        "creata_category": ccat,
                         "is_top": is_top,
                         "obligation": ainfo["obligation"],
                         "cedis_available": int(round(cedis_qty)),
@@ -1069,9 +1124,11 @@ def evaluate_semaphores_and_alerts(
     pid = product["id"]
     cat = product["category"]
     status = product["status"]
+    ccat = repl_info.get("creata_category") or sales_info.get("creata_category") or resolve_product_category(product)
     days_per_month = float(params("days_per_month"))
 
     avail_amber = int(params("semaphore_availability_amber_days", category=cat))
+    top_alert_cov_days = int(params("cat_top_alert_coverage_days", category=cat, default=30) or 30)
     overstock_days = int(params("overstock_days", category=cat))
     excess_red_days = int(params("semaphore_excess_red_days", category=cat))
     floor_amber_days = int(params("semaphore_floor_amber_days", category=cat))
@@ -1095,13 +1152,15 @@ def evaluate_semaphores_and_alerts(
     incoming_qty = float(repl_info.get("incoming_for_inventory") or 0.0)
     suggested_qty = int(repl_info.get("suggested_order_qty") or 0)
     missing_req = repl_info.get("missing_required_fields") or []
-    is_top = bool(sales_info.get("is_top", False))
+    is_top = bool(ccat == "TOP" or sales_info.get("is_top", False))
 
     # 1. Disponibilidad
-    if missing_req or status in ("Candidato", "Sin definir"):
+    if missing_req or (status in ("Candidato", "Sin definir") and not product.get("creata_category")):
         ind_disp = _sem("gris", "Sin datos", "Faltan datos obligatorios para evaluar disponibilidad.")
-    elif status in ("Rezagado", "Outlet", "Baja", "Bajo pedido"):
-        ind_disp = _sem("verde", "No aplica", f"Estatus {status} fuera de resurtido.")
+    elif ccat in ("DESCON", "SPEC", "PROJECT", "TALLER", "SERV", "ARCHIVADO") or status in ("Rezagado", "Outlet", "Baja", "Bajo pedido"):
+        ind_disp = _sem("verde", "No aplica", f"Categoría {ccat} fuera de resurtido.")
+    elif ccat == "NEW":
+        ind_disp = _sem("verde", "En evaluación", "Producto NEW sin resurtido automático durante prueba.")
     else:
         has_demand = sales_info.get("weighted_monthly_demand", 0.0) > 0 or sales_info.get("units_12m_clean", 0.0) > 0
         if avail_today <= 0 and has_demand:
@@ -1114,6 +1173,14 @@ def evaluate_semaphores_and_alerts(
                 "rojo",
                 "Se agota antes de llegada",
                 f"Cobertura {cov_months:.1f} meses menor a {horizon_days / days_per_month:.1f} meses de llegada.",
+                act,
+            )
+        elif is_top and cov_days is not None and cov_days < top_alert_cov_days:
+            act = "Dar seguimiento" if (suggested_qty == 0 and incoming_qty > 0) else "Pedir"
+            ind_disp = _sem(
+                "rojo",
+                f"Cobertura TOP < {top_alert_cov_days}d",
+                f"Producto TOP con cobertura de {cov_months:.1f} meses (< {top_alert_cov_days} días).",
                 act,
             )
         elif cov_days is not None and cov_days < (horizon_days + avail_amber):
@@ -1130,7 +1197,9 @@ def evaluate_semaphores_and_alerts(
     u12 = float(sales_info.get("units_12m_clean") or 0.0)
     if missing_req:
         ind_exc = _sem("gris", "Sin datos", "Faltan datos para calcular exceso.")
-    elif total_phys > 0 and u12 <= 0 and status not in ("Candidato", "Prueba"):
+    elif ccat in NO_EXHIBITION_CATEGORIES:
+        ind_exc = _sem("verde", "No aplica", f"Categoría {ccat} fuera de medición de exceso comercial.")
+    elif total_phys > 0 and u12 <= 0 and ccat != "NEW" and status not in ("Candidato", "Prueba"):
         ind_exc = _sem("rojo", "Sin venta en 12 meses", f"{int(round(total_phys))} pzas sin venta en 12 meses.", "Enviar a liberación")
     elif cov_days is not None and cov_days > excess_red_days:
         ind_exc = _sem(
@@ -1150,7 +1219,9 @@ def evaluate_semaphores_and_alerts(
 
     # 3. Días en piso sin venta
     dns = exh_state["max_days_no_sale_by_product"].get(pid, 0)
-    if dns >= rez_cand_days:
+    if ccat in NO_EXHIBITION_CATEGORIES:
+        ind_dns = _sem("verde", "No aplica", f"Categoría {ccat} sin exhibición.")
+    elif dns >= rez_cand_days:
         ind_dns = _sem("rojo", f"{dns} días sin venta", f"Acumula {dns} días en piso sin venta.", "Mover de tienda o pasar a rezagado")
     elif dns >= floor_amber_days:
         ind_dns = _sem("ámbar", f"{dns} días sin venta", f"Entre {floor_amber_days} y {rez_cand_days - 1} días en piso sin venta.")
@@ -1165,7 +1236,9 @@ def evaluate_semaphores_and_alerts(
     missing_mandatory = [s for s in mandatory_stores if s["state"] != "En piso"]
     no_space_mandatory = [s for s in mandatory_stores if s["state"] == "Sin espacio"]
 
-    if not allowed_stores and status in ("Sin definir", "Candidato"):
+    if ccat in NO_EXHIBITION_CATEGORIES:
+        ind_exh = _sem("verde", "No aplica", f"Categoría {ccat} fuera de exhibición.")
+    elif not allowed_stores and status in ("Sin definir", "Candidato"):
         ind_exh = _sem("gris", "Sin definir", "Sin tiendas permitidas configuradas.")
     elif total_phys > 0 and allowed_stores and not on_floor_any:
         ind_exh = _sem("rojo", "No exhibido", "Tiene existencia pero no está en piso en ninguna tienda permitida.", "Exhibir")
@@ -1175,10 +1248,10 @@ def evaluate_semaphores_and_alerts(
     else:
         ind_exh = _sem("verde", "Exhibido completo", "Exhibido en todas las tiendas obligatorias.")
 
-    # 5. Margen en Exhibición Maestra
+    # 5. Margen en Exhibición Maestra / TOP
     curr_margin = float(disc_info.get("current_margin_supplier_pct") or 0.0)
-    if status != "Maestra":
-        ind_mgn = _sem("verde", "No aplica", f"Piso de margen aplica a Maestra (margen actual {curr_margin:.1f}%).")
+    if status != "Maestra" and ccat not in ("EXMAE", "TOP"):
+        ind_mgn = _sem("verde", "No aplica", f"Piso de margen aplica a EXMAE/TOP (margen actual {curr_margin:.1f}%).")
     elif float(product.get("cost") or 0.0) <= 0:
         ind_mgn = _sem("gris", "Sin costo", "Falta costo de proveedor.")
     elif float(product.get("list_price") or 0.0) <= 0:
@@ -1194,7 +1267,12 @@ def evaluate_semaphores_and_alerts(
     if budget_cat_info:
         used_pct = float(budget_cat_info.get("used_pct") or 0.0)
         avail_b = float(budget_cat_info.get("available") or 0.0)
-        if avail_b < 0 or used_pct > 100.0:
+        rem_b = float(
+            budget_cat_info["remaining_after_order"]
+            if budget_cat_info.get("remaining_after_order") is not None
+            else avail_b
+        )
+        if avail_b < 0 or rem_b < 0 or used_pct > 100.0:
             ind_bud = _sem("rojo", "Excedido", f"Presupuesto de {cat} excedido ({used_pct:.0f}% usado).", "Ver lista de liberación")
         elif used_pct >= budget_amber_pct:
             ind_bud = _sem("ámbar", f"{used_pct:.0f}% usado", f"Presupuesto de {cat} entre {budget_amber_pct:.0f}% y 100%.")
@@ -1282,18 +1360,31 @@ def evaluate_semaphores_and_alerts(
     worst_ind = max(own_inds, key=lambda x: SEMAPHORE_SEVERITY[x["color"]])
     overall = dict(worst_ind)
 
-    # Lista de alertas (PM Sec. 9.7 + Sec. 16 + D2)
+    # Lista de alertas (PM Sec. 9.7 + Sec. 16 + D2 + DOC 4 Sec. 5.7)
     alerts: List[Dict[str, Any]] = []
 
     def _add_alert(name: str, severity: str, detail: str, actions: Optional[List[str]] = None) -> None:
         alerts.append({"name": name, "severity": severity, "detail": detail, "actions": actions or []})
 
-    if is_top and avail_today <= 0 and (not missing_req or product.get("is_top_manual") == 1):
+    if is_top and avail_today <= 0 and (not missing_req or product.get("is_top_manual") == 1 or ccat == "TOP"):
         _add_alert("Top en quiebre", "rojo", "Producto Top sin existencia disponible.", ["Pedir"])
-    elif ind_disp["color"] == "rojo" or (is_top and not missing_req and cov_days is not None and cov_days < avail_amber):
+    elif ind_disp["color"] == "rojo" or (
+        is_top and not missing_req and cov_days is not None and cov_days < max(avail_amber, top_alert_cov_days)
+    ):
         _add_alert("Quiebre próximo", "rojo", ind_disp["detail"], [ind_disp["action"] or "Pedir"])
 
-    if not missing_req and ((cov_days is not None and cov_days > overstock_days) or (total_phys > 0 and u12 <= 0 and status not in ("Candidato", "Prueba", "Sin definir"))):
+    has_descon_open_po = bool(
+        ccat == "DESCON" and (incoming_qty > 0 or bool(repl_info.get("open_orders")) or repl_info.get("has_open_po_in_descon"))
+    )
+    added_pause_po_alert = False
+    if (
+        not missing_req
+        and ccat not in NO_EXHIBITION_CATEGORIES
+        and (
+            (cov_days is not None and cov_days > overstock_days)
+            or (total_phys > 0 and u12 <= 0 and ccat != "NEW" and status not in ("Candidato", "Prueba", "Sin definir"))
+        )
+    ):
         _add_alert("Sobrestock", "rojo" if ind_exc["color"] == "rojo" else "ámbar", ind_exc["detail"], ["Enviar a liberación"])
         if incoming_qty > 0:
             _add_alert(
@@ -1302,6 +1393,15 @@ def evaluate_semaphores_and_alerts(
                 f"Tiene sobrestock y además {int(round(incoming_qty))} pzas por llegar.",
                 ["Cancelar orden"],
             )
+            added_pause_po_alert = True
+
+    if has_descon_open_po and not added_pause_po_alert:
+        _add_alert(
+            "Pausar o cancelar orden abierta",
+            "rojo",
+            f"Producto en categoría DESCON con orden de compra abierta ({int(round(incoming_qty))} pzas por llegar).",
+            ["Cancelar orden"],
+        )
 
     if dns >= baja_days:
         _add_alert("Sugerencia de baja", "rojo", f"{dns} días en piso sin venta (≥{baja_days}).", ["Mover de tienda o pasar a rezagado"])
@@ -1318,7 +1418,12 @@ def evaluate_semaphores_and_alerts(
     if first_exh_dt and (as_of - first_exh_dt).days < new_days:
         _add_alert("Nuevo", "verde", f"Menos de {new_days} días desde primera exhibición.")
 
-    if u12 <= 0 and sales_info.get("stockout_days_6m", 0) >= 30 and total_phys <= 0:
+    if (
+        u12 <= 0
+        and sales_info.get("stockout_days_6m", 0) >= 30
+        and total_phys <= 0
+        and status not in ("Bajo pedido", "Baja", "Candidato", "Sin definir")
+    ):
         _add_alert("Sin venta por falta de existencia", "ámbar", "Sin venta debido a falta de inventario.")
     elif not missing_req and total_phys > 0 and sales_info.get("units_6m_clean", 0.0) <= 0 and status not in ("Candidato", "Prueba", "Sin definir"):
         _add_alert("Con existencia y sin venta", "ámbar", f"{int(round(total_phys))} pzas disponibles sin venta en 6 meses.")

@@ -73,11 +73,55 @@
       return entry.data;
     },
 
+    _exceedsSizeBudget(root, maxBytes) {
+      let approx = 0;
+      let steps = 0;
+      const stack = [root];
+      while (stack.length) {
+        const cur = stack.pop();
+        steps += 1;
+        if (steps > 6000 || approx > maxBytes) return true;
+        if (cur === null || cur === undefined) {
+          approx += 4;
+        } else if (typeof cur === 'string') {
+          approx += cur.length + 2;
+        } else if (typeof cur === 'number' || typeof cur === 'boolean') {
+          approx += 8;
+        } else if (Array.isArray(cur)) {
+          approx += 2;
+          for (let i = 0; i < cur.length; i += 1) {
+            stack.push(cur[i]);
+          }
+        } else if (typeof cur === 'object') {
+          approx += 2;
+          const keys = Object.keys(cur);
+          for (let i = 0; i < keys.length; i += 1) {
+            approx += keys[i].length + 4;
+            stack.push(cur[keys[i]]);
+          }
+        }
+      }
+      return approx > maxBytes;
+    },
+
     _setCache(fullUrl, data) {
-      let sig = '';
-      try { sig = JSON.stringify(data); } catch (_) { sig = String(Date.now()); }
       const prev = this._cache.get(fullUrl);
-      const changed = !prev || prev.sig !== sig;
+      if (prev && prev.data === data) {
+        this._cache.delete(fullUrl);
+        this._cache.set(fullUrl, { data, sig: prev.sig, ts: Date.now() });
+        return false;
+      }
+      let sig = null;
+      if (!this._exceedsSizeBudget(data, 200 * 1024)) {
+        try {
+          const s = JSON.stringify(data);
+          if (s && s.length <= 200 * 1024) sig = s;
+        } catch (_) {
+          sig = null;
+        }
+      }
+      const changed = !prev || sig === null || prev.sig === null || prev.sig !== sig;
+      this._cache.delete(fullUrl);
       this._cache.set(fullUrl, { data, sig, ts: Date.now() });
       // Limitar tamaño máximo del caché en memoria
       if (this._cache.size > 120) {
@@ -145,8 +189,15 @@
       }
 
       const method = String(opts.method || 'GET').toUpperCase();
-      if ((method === 'POST' || method === 'DELETE' || method === 'PUT' || method === 'PATCH') && !READONLY_POST_URLS.has(url.split('?')[0])) {
-        this.invalidateCache();
+      const reqPath = String(url || '').split('?')[0];
+      if ((method === 'POST' || method === 'DELETE' || method === 'PUT' || method === 'PATCH') && !READONLY_POST_URLS.has(reqPath)) {
+        if (reqPath === '/api/auth/ui-state') {
+          // UI/tour state does not alter domain data cache
+        } else if (reqPath === '/api/views' || reqPath.startsWith('/api/views/')) {
+          this.invalidateCache('/api/views');
+        } else {
+          this.invalidateCache();
+        }
       }
 
       return data;
@@ -274,6 +325,21 @@
       return '/api/export/excel' + (str ? '?' + str : '');
     },
 
+    /* ---- Categorías DOC 4 ---- */
+    getCategoryProposals(params) { return this.get('/api/categories/proposals', params, { cache: false }); },
+    recalculateCategories(payload) { return this.post('/api/categories/recalculate', payload || {}); },
+    decideCategory(payload) { return this.post('/api/categories/decide', payload); },
+    importInitialCategoriesExcel(file, dryRun, reason) {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('dry_run', dryRun ? '1' : '0');
+      if (reason) fd.append('reason', reason);
+      return this.request('/api/categories/import-initial', { method: 'POST', body: fd });
+    },
+    getCategoryHistory(productId, limit) {
+      return this.get(`/api/categories/${encodeURIComponent(productId)}/history`, limit ? { limit } : null, { cache: false });
+    },
+
     /* ---- Presupuesto y Pedidos ---- */
     getBudget(key) { return key ? this.getCancellable(key, '/api/budget') : this.get('/api/budget'); },
     simulateBudget(payload) { return this.post('/api/budget/simulate', payload); },
@@ -372,6 +438,17 @@
     },
     migrateDiscountsTo5(payload) { return this.post('/api/inventory-analysis/migrate-discounts-5', payload); },
     getDiscountMigrationReport() { return this.get('/api/inventory-analysis/discount-migration-report'); },
+    getDoc5Summary(params, key) {
+      return key
+        ? this.getCancellable(key, '/api/inventory-analysis/doc5-summary', params)
+        : this.get('/api/inventory-analysis/doc5-summary', params);
+    },
+    exportDoc5PlanUrl(params) {
+      return this.buildUrl('/api/inventory-analysis/export-doc5-plan', params);
+    },
+    exportDoc5DiscountsUrl(params) {
+      return this.buildUrl('/api/inventory-analysis/export-doc5-discounts', params);
+    },
 
     /* ---- Configuración ---- */
     getParameters(key) { return key ? this.getCancellable(key, '/api/config/parameters') : this.get('/api/config/parameters'); },
@@ -517,29 +594,58 @@
       return `<span class="sem-badge sem-${c}"><span aria-hidden="true">${this.esc(icon)}</span><span>${this.esc(text)}</span></span>`;
     },
 
+    safeImgUrl(url) {
+      if (url === null || url === undefined) return '';
+      const s = String(url).trim();
+      if (!s || /[\u0000-\u001f\u007f]/.test(s)) return '';
+      if (s.startsWith('/')) {
+        if (s.startsWith('//') || s.startsWith('/\\')) return '';
+        return s;
+      }
+      try {
+        const parsed = new URL(s);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return parsed.href;
+        }
+      } catch (_) {}
+      return '';
+    },
+
+    safeUrl(url) {
+      return this.safeImgUrl(url);
+    },
+
+    toast(message, type) {
+      if (window.App && typeof window.App.toast === 'function') {
+        window.App.toast(message, type);
+      }
+    },
+
     dualPhotos(productUrl, finishUrl, name, productId, options) {
       const opts = options || {};
       const hideFinish = opts.hideFinish !== false;
       const pidAttr = productId !== undefined && productId !== null ? ` data-product-id="${this.esc(productId)}"` : '';
       const altProd = this.esc(name || 'Producto');
       const dim = hideFinish ? 68 : 42;
-      const imgProd = productUrl
-        ? `<img src="${this.esc(productUrl)}" alt="${altProd}" width="${dim}" height="${dim}" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin foto</div>'">`
+      const safeProdUrl = this.safeImgUrl(productUrl);
+      const safeFinUrl = this.safeImgUrl(finishUrl);
+      const imgProd = safeProdUrl
+        ? `<img src="${this.esc(safeProdUrl)}" alt="${altProd}" width="${dim}" height="${dim}" loading="lazy" decoding="async" data-fallback="Sin foto">`
         : `<div class="thumb-missing">Sin foto</div>`;
 
       if (hideFinish) {
         return `<div class="dual-photos dual-photos-single"${pidAttr}>
-          <div class="thumb-wrap thumb-single js-photo-trigger"${pidAttr}>${imgProd}</div>
+          <div class="thumb-wrap thumb-single js-photo-trigger"${pidAttr} role="button" tabindex="0" aria-label="${altProd}">${imgProd}</div>
         </div>`;
       }
 
-      const imgFinish = finishUrl
-        ? `<img src="${this.esc(finishUrl)}" alt="Tela o acabado de ${altProd}" width="42" height="42" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'thumb-missing\\'>Sin tela</div>'">`
+      const imgFinish = safeFinUrl
+        ? `<img src="${this.esc(safeFinUrl)}" alt="Tela o acabado de ${altProd}" width="42" height="42" loading="lazy" decoding="async" data-fallback="Sin tela">`
         : `<div class="thumb-missing">Sin tela</div>`;
 
       return `<div class="dual-photos"${pidAttr}>
-        <div class="thumb-wrap js-photo-trigger"${pidAttr}>${imgProd}</div>
-        <div class="thumb-wrap js-photo-trigger"${pidAttr}>${imgFinish}${finishUrl ? '<span class="thumb-tag">Tela</span>' : ''}</div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr} role="button" tabindex="0" aria-label="${altProd}">${imgProd}</div>
+        <div class="thumb-wrap js-photo-trigger"${pidAttr} role="button" tabindex="0" aria-label="Tela o acabado de ${altProd}">${imgFinish}${safeFinUrl ? '<span class="thumb-tag">Tela</span>' : ''}</div>
       </div>`;
     },
 

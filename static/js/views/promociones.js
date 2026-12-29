@@ -58,7 +58,7 @@
         <section class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">Ciclo comercial</div>
-            <div class="kpi-value" style="">${window.UI.esc((d.cycle && d.cycle.label) || 'Día 26 al 25')}</div>
+            <div class="kpi-value">${window.UI.esc((d.cycle && d.cycle.label) || 'Día 26 al 25')}</div>
             <div class="kpi-sub">${window.UI.esc((d.cycle && d.cycle.next_start_date) ? `Siguiente inicio: ${d.cycle.next_start_date}` : '')}</div>
           </div>
           <div class="kpi-card">
@@ -289,7 +289,11 @@
           } else {
             window.App.ensureFichaLoaded().then((fp) => {
               if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
-            }).catch(() => {});
+            }).catch((err) => {
+              if (!window.API.isAbortError(err)) {
+                window.App.toast(err.message || 'No se pudo cargar la ficha del producto.', 'error');
+              }
+            });
           }
         });
         el.addEventListener('mouseout', (e) => {
@@ -300,15 +304,38 @@
         });
       }
 
-      el.addEventListener('click', async (e) => {
-        const trig = e.target.closest('.js-photo-trigger, .js-pr-open');
-        if (!trig) return;
-        e.preventDefault();
+      const activateTrigger = async (trig) => {
         const pid = trig.getAttribute('data-product-id') || trig.getAttribute('data-pid');
         const row = rowMap.get(String(pid));
         if (!row) return;
         const fp = await window.App.ensureFichaLoaded();
         if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+      };
+
+      el.addEventListener('click', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger, .js-pr-open');
+        if (!trig) return;
+        e.preventDefault();
+        await activateTrigger(trig);
+      });
+
+      el.addEventListener('keydown', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        if (e.key === ' ') {
+          e.preventDefault();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          await activateTrigger(trig);
+        }
+      });
+
+      el.addEventListener('keyup', async (e) => {
+        if (e.key !== ' ') return;
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        e.preventDefault();
+        await activateTrigger(trig);
       });
 
       el.querySelectorAll('.js-promo-disc').forEach((sel) => {
@@ -361,7 +388,7 @@
           </div>
           <div class="field-group"><label>Motivo (una línea, obligatorio)</label><input type="text" id="sc-reason" required></div>
           <div class="field-group"><label for="sc-pass">Contraseña personal</label>${window.UI.passwordInput('sc-pass', 'autocomplete="current-password" required')}</div>
-          <div class="muted" style="">Se programarán ${items.length} productos. En la fecha de inicio se actualizan precios y se genera el archivo imprimible.</div>
+          <div class="muted">Se programarán ${items.length} productos. En la fecha de inicio se actualizan precios y se genera el archivo imprimible.</div>
           <div id="sc-err" class="form-error hidden"></div>
         `,
         footerHtml: `

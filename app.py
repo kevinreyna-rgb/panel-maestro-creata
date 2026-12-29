@@ -16,6 +16,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import os
+import secrets
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -316,6 +317,44 @@ def _start_cloud_drive_photo_refresh_or_warmup(
     return t
 
 
+def _resolve_secret_key(*, testing: bool) -> str:
+    """Resuelve SECRET_KEY de forma segura: obligatoria en producción, efímera segura en dev/test."""
+    configured = (os.environ.get("PANEL_MAESTRO_SECRET_KEY") or "").strip()
+    if configured:
+        return configured
+    env_mode = (os.environ.get("PANEL_MAESTRO_ENV") or "").strip().lower()
+    is_production = (
+        bool(os.environ.get("RENDER"))
+        or bool(os.environ.get("DYNO"))
+        or env_mode in ("production", "prod")
+    )
+    if is_production and not testing:
+        raise RuntimeError(
+            "PANEL_MAESTRO_SECRET_KEY es obligatoria en entorno de producción."
+        )
+    return secrets.token_hex(32)
+
+
+def _build_allowed_cors_origins() -> set[str]:
+    """Construye conjunto de orígenes CORS permitidos por igualdad exacta."""
+    port = (os.environ.get("PORT") or os.environ.get("PANEL_MAESTRO_PORT") or "5050").strip()
+    origins = {
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://127.0.0.1:5050",
+        "http://localhost:5050",
+    }
+    if port.isdigit():
+        origins.add(f"http://127.0.0.1:{port}")
+        origins.add(f"http://localhost:{port}")
+    extra = os.environ.get("PANEL_MAESTRO_CORS_ORIGINS") or ""
+    for raw in extra.split(","):
+        cleaned = raw.strip().rstrip("/")
+        if cleaned:
+            origins.add(cleaned)
+    return origins
+
+
 def create_app(
     *,
     db_path: Optional[str | Path] = None,
@@ -337,8 +376,9 @@ def create_app(
     resolved_db = Path(db_path) if db_path is not None else (Path(env_db) if env_db else DEFAULT_DB_PATH)
     app.config["DB_PATH"] = str(resolved_db)
     app.config["TESTING"] = testing
-    app.config["SECRET_KEY"] = os.environ.get(
-        "PANEL_MAESTRO_SECRET_KEY", "creata-panel-maestro-sandbox-local-key"
+    app.config["SECRET_KEY"] = _resolve_secret_key(testing=testing)
+    app.config["MAX_CONTENT_LENGTH"] = int(
+        os.environ.get("PANEL_MAESTRO_MAX_CONTENT_LENGTH") or (64 * 1024 * 1024)
     )
     app.config["JSON_AS_ASCII"] = False
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 31536000
@@ -350,6 +390,7 @@ def create_app(
         "PANEL_MAESTRO_COOKIE_SECURE", ""
     ).strip().lower() in ("1", "true", "yes")
     app.session_interface = _DynamicSecureSessionInterface()
+    allowed_cors_origins = _build_allowed_cors_origins()
 
     # Soporte para operar detrás de proxy inverso HTTPS (túnel público / Render)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
@@ -439,19 +480,21 @@ def create_app(
     # Registro de blueprints REST y manejadores de error
     register_blueprints(app)
 
-    # Headers JSON, CORS local, Cache-Control de estáticos y compresión gzip automática
+    # Headers JSON, CORS local por igualdad exacta, seguridad HTTP, Cache-Control de estáticos y compresión gzip automática
     @app.after_request
     def finalize_response(response):
-        origin = request.headers.get("Origin")
-        if origin and (
-            origin.startswith("http://127.0.0.1")
-            or origin.startswith("http://localhost")
-        ):
+        origin = (request.headers.get("Origin") or "").strip()
+        if origin and origin in allowed_cors_origins:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
             response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Requested-With"
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+            vary = response.headers.get("Vary", "")
+            if "origin" not in vary.lower():
+                response.headers["Vary"] = f"{vary}, Origin".strip(", ")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
 
         # Cache-Control largo para estáticos (immutable cuando lleva ?v=...)
         if request.path.startswith("/static/") and response.status_code == 200:

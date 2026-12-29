@@ -15,7 +15,20 @@ coberturas en meses con 1 decimal. Todo monto indica costo o precio sin IVA.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+_PREPOSITIVE_ABBREVS = frozenset({
+    "mín", "min", "máx", "max", "aprox", "prom", "vs", "ej", "p.ej",
+    "no", "núm", "num", "pág", "pag", "sec", "art", "cap", "ref",
+    "dr", "dra", "sr", "sra", "lic", "ing", "arq", "av", "col", "cve", "tel",
+})
+_UNIT_OR_TRAILING_ABBREVS = frozenset({
+    "pza", "pzas", "ud", "uds", "etc", "s.a", "c.v",
+})
+_SENTENCE_PUNCT_RE = re.compile(r"[.!?]+(?:[)\"'»\]]+)?(?=\s+|$)")
+_PREV_TOKEN_RE = re.compile(r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ.]+)$")
 
 
 COMMERCIAL_LABELS = (
@@ -61,10 +74,45 @@ def _truncate_words(text: str, max_words: int) -> str:
 
 
 def _limit_sentences(text: str, max_sentences: int) -> str:
-    parts = [p.strip() for p in text.replace("\n", " ").split(".") if p.strip()]
-    if len(parts) <= max_sentences:
-        return ". ".join(parts) + ("." if parts else "")
-    return ". ".join(parts[:max_sentences]) + "."
+    cleaned = re.sub(r"\s+", " ", (text or "").replace("\n", " ")).strip()
+    if not cleaned or max_sentences <= 0:
+        return ""
+
+    sentences: List[str] = []
+    start_idx = 0
+    n = len(cleaned)
+    for match in _SENTENCE_PUNCT_RE.finditer(cleaned):
+        end_idx = match.end()
+        punct = match.group(0)
+        if end_idx < n and punct.startswith("."):
+            prev_m = _PREV_TOKEN_RE.search(cleaned[start_idx:match.start()])
+            prev_w = prev_m.group(1).strip(".").lower() if prev_m else ""
+            next_ch = cleaned[end_idx:].lstrip()[:1]
+            if prev_w in _PREPOSITIVE_ABBREVS or (len(prev_w) == 1 and prev_w.isalpha()):
+                continue
+            if prev_w in _UNIT_OR_TRAILING_ABBREVS and next_ch and not (next_ch.isupper() or next_ch in "¿¡"):
+                continue
+            if next_ch and next_ch.islower():
+                continue
+        seg = cleaned[start_idx:end_idx].strip()
+        if seg:
+            sentences.append(seg)
+            if len(sentences) >= max_sentences:
+                start_idx = n
+                break
+        start_idx = end_idx
+
+    if start_idx < n and len(sentences) < max_sentences:
+        tail = cleaned[start_idx:].strip()
+        if tail:
+            sentences.append(tail)
+
+    if not sentences:
+        return ""
+    out = " ".join(sentences[:max_sentences]).strip()
+    if out and out[-1] not in ".!?\"'»)]":
+        out += "."
+    return out
 
 
 def compute_commercial_signals(
@@ -225,11 +273,7 @@ def classify_commercial_label(
     ):
         return "Limitado por existencia", "aumentar stock", confidence
 
-    # 2. Depende del descuento
-    if signals["aggressive_share_pct"] >= aggressive_dep_pct and signals["monthly_avg_clean"] > 0:
-        return "Depende del descuento", "ajustar descuento", confidence
-
-    # 3. Limitado por exhibición
+    # 2. Limitado por exhibición
     if (
         len(signals["missing_stores"]) > 0
         and signals["exhibited_stores_count"] > 0

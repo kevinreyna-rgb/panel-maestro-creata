@@ -23,8 +23,9 @@
   };
 
   function prodCell(r) {
-    const img = r.photo_product_url
-      ? `<img src="${window.UI.esc(r.photo_product_url)}" alt="${window.UI.esc(r.name || r.model_name || '')}" class="inv-thumb" width="44" height="44" loading="lazy" decoding="async" onerror="this.outerHTML='<div class=\\'inv-thumb inv-thumb-empty\\'>Sin foto</div>'">`
+    const safePhotoUrl = window.UI.safeImgUrl(r.photo_product_url);
+    const img = safePhotoUrl
+      ? `<img src="${window.UI.esc(safePhotoUrl)}" alt="${window.UI.esc(r.name || r.model_name || '')}" class="inv-thumb" width="44" height="44" loading="lazy" decoding="async" data-fallback="Sin foto" data-fallback-class="inv-thumb inv-thumb-empty">`
       : '<div class="inv-thumb inv-thumb-empty">Sin foto</div>';
     return `<div class="inv-prod-cell">
       <button type="button" class="inv-prod-link js-open-product" data-product-id="${window.UI.esc(r.product_id || r.primary_product_id || '')}">
@@ -114,8 +115,13 @@
       const isStoreMgr = d.role_view === 'gerente_tienda';
       const blocks = d.blocks || {};
 
-      // Acciones en barra superior
-      const topBtns = [];
+      const planUrl = window.API.exportDoc5PlanUrl({ store_id: this.state.filters.store_id || undefined });
+      const discUrl = window.API.exportDoc5DiscountsUrl({});
+      const topBtns = [
+        '<button type="button" class="btn btn-sm" id="ia-doc5-summary">Resumen DOC 5</button>',
+        `<a class="btn btn-sm" id="ia-doc5-plan-xlsx" href="${window.UI.esc(planUrl)}" target="_blank" rel="noopener">Excel Plan DOC 5</a>`,
+        `<a class="btn btn-sm" id="ia-doc5-disc-xlsx" href="${window.UI.esc(discUrl)}" target="_blank" rel="noopener">Excel Descuentos DOC 5</a>`,
+      ];
       if (perms.can_save_cut) {
         topBtns.push('<button type="button" class="btn btn-sm btn-primary" id="ia-save-cut">Guardar corte</button>');
       }
@@ -131,6 +137,8 @@
         topBtns.push('<button type="button" class="btn btn-sm" id="ia-migrate-5">Migrar descuentos a múltiplos de 5</button>');
       }
       window.App.setTopbarActions(topBtns.join(''), (el) => {
+        const bDoc5 = el.querySelector('#ia-doc5-summary');
+        if (bDoc5) bDoc5.addEventListener('click', () => this.openDoc5SummaryModal());
         const bSave = el.querySelector('#ia-save-cut');
         if (bSave) bSave.addEventListener('click', () => this.onSaveCut());
         const bRot = el.querySelector('#ia-toggle-rotation');
@@ -875,9 +883,12 @@
                             <td>
                               <div class="row-gap">
                                 ${(insp.photos || [])
-                                  .map(
-                                    (ph) => `<a href="${window.UI.esc(ph.url)}" target="_blank" rel="noopener"><img src="${window.UI.esc(ph.url)}" alt="${window.UI.esc(ph.filename)}" class="inv-thumb" width="44" height="44"></a>`
-                                  )
+                                  .map((ph) => {
+                                    const safeUrl = window.UI.safeImgUrl(ph.url);
+                                    return safeUrl
+                                      ? `<a href="${window.UI.esc(safeUrl)}" target="_blank" rel="noopener"><img src="${window.UI.esc(safeUrl)}" alt="${window.UI.esc(ph.filename)}" class="inv-thumb" width="44" height="44"></a>`
+                                      : '';
+                                  })
                                   .join('')}
                               </div>
                             </td>
@@ -1501,7 +1512,12 @@
             <div class="muted">Tienda origen: ${window.UI.esc(insp.store_name)} · Piezas: ${window.UI.num(insp.qty, 0)} · Días en piso: ${window.UI.num(insp.floor_days_at_return, 0)}</div>
             <div class="row-gap">
               ${(insp.photos || [])
-                .map((ph) => `<a href="${window.UI.esc(ph.url)}" target="_blank" rel="noopener"><img src="${window.UI.esc(ph.url)}" alt="" class="inv-thumb-lg" width="96" height="96"></a>`)
+                .map((ph) => {
+                  const safeUrl = window.UI.safeImgUrl(ph.url);
+                  return safeUrl
+                    ? `<a href="${window.UI.esc(safeUrl)}" target="_blank" rel="noopener"><img src="${window.UI.esc(safeUrl)}" alt="" class="inv-thumb-lg" width="96" height="96"></a>`
+                    : '';
+                })
                 .join('')}
             </div>
             <div class="field-group">
@@ -1545,6 +1561,418 @@
             } catch (err) {
               window.App.toast(err.message || 'No se pudo registrar el dictamen.', 'error');
             }
+          });
+        },
+      });
+    },
+
+    async openDoc5SummaryModal() {
+      const esc = window.UI.esc;
+      const isStoreMgr = this.state.data && this.state.data.role_view === 'gerente_tienda';
+      let res;
+      try {
+        res = await window.API.getDoc5Summary(
+          { store_id: this.state.filters.store_id || undefined },
+          'doc5_summary'
+        );
+      } catch (err) {
+        if (window.API.isAbortError(err)) return;
+        window.App.toast(err.message || 'No se pudo cargar el resumen DOC 5.', 'error');
+        return;
+      }
+
+      const prot = res.protected_display || {};
+      const protSum = prot.summary || {};
+      const bedsMap = prot.beds_by_store_size || {};
+      const kitBoard = res.bed_kit_board || [];
+      const kitTransfers = res.kit_transfer_suggestions || [];
+      const dispProt = res.display_protected || [];
+
+      const disc = res.doc5_discounts || {};
+      const discSum = disc.summary || {};
+      const discRows = disc.discounts_by_product || [];
+      const topExcess = disc.top_with_excess || [];
+      const newEval = disc.new_in_evaluation || [];
+
+      const red = res.doc5_redistribution || {};
+      const redSum = red.summary || {};
+      const slowByStore = red.slow_by_store || {};
+      const unexRows = red.unexhibited_warehouse || [];
+      const pairsRows = red.enter_exit_pairs || [];
+      const incOrders = red.incoherent_orders || [];
+
+      const qval = res.quarterly_threshold_validation || {};
+      const stores = res.stores || [];
+      const canSeeFinancials = !isStoreMgr && discSum.below_cost_count !== undefined;
+
+      const renderKitTab = () => {
+        const bedRows = stores
+          .map((s) => {
+            const bm = bedsMap[String(s.id)] || {};
+            return `<tr>
+              <td><strong>${esc(s.name)}</strong></td>
+              <td class="num">${window.UI.num(bm.king || 0, 0)}</td>
+              <td class="num">${window.UI.num(bm.queen_matrimonial || 0, 0)}</td>
+              <td class="num">${window.UI.num(bm.individual || 0, 0)}</td>
+            </tr>`;
+          })
+          .join('');
+
+        return `<div class="stack-md">
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">Camas exhibidas</div><div class="kv-value num">${window.UI.num(protSum.total_beds_exhibited ?? 0, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Piezas protegidas</div><div class="kv-value num">${window.UI.num(protSum.protected_pieces_total ?? 0, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Faltantes kit</div><div class="kv-value num">${window.UI.num(protSum.kit_shortage_total ?? 0, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Desde CEDIS</div><div class="kv-value num">${window.UI.num(protSum.kit_from_cedis_count ?? 0, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Traslados entre tiendas</div><div class="kv-value num">${window.UI.num(protSum.kit_transfers_count ?? 0, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Compras sugeridas</div><div class="kv-value num">${window.UI.num(protSum.kit_buy_count ?? 0, 0)}</div></div>
+          </div>
+          ${stores.length ? `<div class="data-table-wrap"><table class="data-table">
+            <thead><tr><th>Tienda (camas exhibidas)</th><th class="num">King</th><th class="num">Queen / Mat.</th><th class="num">Individual</th></tr></thead>
+            <tbody>${bedRows}</tbody>
+          </table></div>` : ''}
+          ${
+            kitBoard.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>Tienda</th><th>Componente</th><th>Medida</th><th class="num">Camas</th><th class="num">Req.</th><th class="num">Cubierto</th><th class="num">Faltante</th><th class="num">Excedente</th><th class="num">CEDIS</th></tr></thead>
+                  <tbody>${kitBoard
+                    .filter((b) => (b.required_qty || 0) > 0 || (b.surplus_in_store_qty || 0) > 0)
+                    .map(
+                      (b) => `<tr class="${(b.shortage_qty || 0) > 0 ? 'inv-row-danger' : ''}">
+                        <td>${esc(b.store_name)}</td>
+                        <td>${esc(b.kit_component_label || b.kit_component)}</td>
+                        <td>${esc(b.kit_size_label || b.kit_size)}</td>
+                        <td class="num">${window.UI.num(b.beds_exhibited, 0)}</td>
+                        <td class="num">${window.UI.num(b.required_qty, 0)}</td>
+                        <td class="num">${window.UI.num(b.covered_qty, 0)}</td>
+                        <td class="num">${window.UI.num(b.shortage_qty, 0)}</td>
+                        <td class="num">${window.UI.num(b.surplus_in_store_qty, 0)}</td>
+                        <td class="num">${window.UI.num(b.cedis_available_qty, 0)}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>`
+              : '<div class="muted">Sin registros en tablero de kit de camas.</div>'
+          }
+          ${
+            kitTransfers.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>Acción</th><th>SKU / Producto</th><th>Origen</th><th>Destino</th><th class="num">Piezas</th><th>Motivo</th></tr></thead>
+                  <tbody>${kitTransfers
+                    .map(
+                      (t) => `<tr>
+                        <td><span class="pill ${t.action === 'comprar' ? 'pill-amber' : 'pill-green'}">${esc(t.action)}</span></td>
+                        <td><strong>${esc(t.sku || '—')}</strong> · ${esc(t.name || '')}</td>
+                        <td>${esc(t.from_location || '—')}</td>
+                        <td>${esc(t.to_store_name || '—')}</td>
+                        <td class="num">${window.UI.num(t.qty, 0)}</td>
+                        <td>${esc(t.reason || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>`
+              : ''
+          }
+          ${
+            dispProt.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>SKU / Producto</th><th>Tienda</th><th>Tipo</th><th class="num">Piso</th><th class="num">Protegidas</th><th class="num">Libres</th><th>Motivo</th></tr></thead>
+                  <tbody>${dispProt
+                    .map(
+                      (dp) => `<tr>
+                        <td><strong>${esc(dp.sku)}</strong> · ${esc(dp.name)}</td>
+                        <td>${esc(dp.store_name)}</td>
+                        <td><span class="pill pill-accent">${esc(dp.protected_type)}</span></td>
+                        <td class="num">${window.UI.num(dp.total_store_qty, 0)}</td>
+                        <td class="num">${window.UI.num(dp.protected_qty, 0)}</td>
+                        <td class="num">${window.UI.num(dp.unprotected_store_qty, 0)}</td>
+                        <td>${esc(dp.reason || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>`
+              : ''
+          }
+        </div>`;
+      };
+
+      const renderDiscountsTab = () => `<div class="stack-md">
+        <div class="kv-grid">
+          <div class="kv-item"><div class="kv-label">Evaluados</div><div class="kv-value num">${window.UI.num(discSum.total_evaluated ?? 0, 0)}</div></div>
+          <div class="kv-item"><div class="kv-label">Con descuento</div><div class="kv-value num">${window.UI.num(discSum.with_discount_count ?? 0, 0)}</div></div>
+          ${canSeeFinancials ? `<div class="kv-item"><div class="kv-label">Bajo costo (sin piso margen)</div><div class="kv-value num" style="${(discSum.below_cost_count || 0) > 0 ? 'color:var(--red);' : ''}">${window.UI.num(discSum.below_cost_count ?? 0, 0)}</div></div>` : ''}
+          <div class="kv-item"><div class="kv-label">Sugerir outlet</div><div class="kv-value num">${window.UI.num(discSum.suggest_outlet_count ?? 0, 0)}</div></div>
+          <div class="kv-item"><div class="kv-label">TOP con exceso &gt;8m</div><div class="kv-value num">${window.UI.num(discSum.top_with_excess_count ?? 0, 0)}</div></div>
+          <div class="kv-item"><div class="kv-label">Nuevos &lt;60d</div><div class="kv-value num">${window.UI.num(discSum.new_in_evaluation_count ?? 0, 0)}</div></div>
+        </div>
+        ${
+          discRows.length
+            ? `<div class="data-table-wrap"><table class="data-table">
+                <thead>
+                  <tr>
+                    <th>SKU / Producto</th>
+                    <th>Cat.</th>
+                    <th>Familia</th>
+                    <th class="num">Lista</th>
+                    <th class="num">Vigente</th>
+                    <th class="num">Sugerido</th>
+                    <th class="num">P. desc.</th>
+                    ${canSeeFinancials ? '<th class="num">Costo</th><th class="num">Margen</th><th>Alerta costo</th>' : ''}
+                    <th>Outlet</th>
+                    <th>Regla (14 pasos)</th>
+                  </tr>
+                </thead>
+                <tbody>${discRows
+                  .map(
+                    (r) => `<tr class="${canSeeFinancials && r.below_cost ? 'inv-row-danger' : ''}">
+                      <td><strong>${esc(r.sku)}</strong><div class="muted">${esc(r.name)}</div></td>
+                      <td><span class="pill">${esc(r.creata_category || '—')}</span></td>
+                      <td>${esc(r.family || '—')}</td>
+                      <td class="num">${window.UI.moneyInline(r.list_price)}</td>
+                      <td class="num">${window.UI.pct(r.current_discount_pct)}</td>
+                      <td class="num"><strong>${window.UI.pct(r.suggested_discount_pct)}</strong>${r.exmae_capped ? ' <span class="pill">Tope 35%</span>' : ''}</td>
+                      <td class="num">${r.discounted_price !== null && r.discounted_price !== undefined ? window.UI.moneyInline(r.discounted_price) : '—'}</td>
+                      ${
+                        canSeeFinancials
+                          ? `<td class="num">${window.UI.moneyInline(r.unit_cost)}</td>
+                             <td class="num">${r.margin_after_pct !== null && r.margin_after_pct !== undefined ? window.UI.pct(r.margin_after_pct, 1) : '—'}</td>
+                             <td>${r.below_cost ? '<span class="pill pill-red">Bajo costo</span>' : '—'}</td>`
+                          : ''
+                      }
+                      <td>${r.suggest_outlet ? '<span class="pill pill-amber">Outlet</span>' : '—'}</td>
+                      <td>#${esc(r.rule_step)} · ${esc(r.reason || '')}</td>
+                    </tr>`
+                  )
+                  .join('')}</tbody>
+              </table></div>`
+            : '<div class="muted">Sin descuentos sugeridos activos.</div>'
+        }
+        ${
+          topExcess.length
+            ? `<div class="card">
+                <h4 class="inv-section-title" style="margin-bottom:8px;">TOP con exceso (&gt; 8 meses cobertura)</h4>
+                <div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>SKU / Producto</th><th class="num">Piezas</th><th class="num">Cobertura</th><th class="num">Vta/mes aj.</th><th>Motivo</th></tr></thead>
+                  <tbody>${topExcess
+                    .map(
+                      (r) => `<tr>
+                        <td><strong>${esc(r.sku)}</strong> · ${esc(r.name)}</td>
+                        <td class="num">${window.UI.num(r.pieces, 0)}</td>
+                        <td class="num">${window.UI.months(r.coverage_months)}</td>
+                        <td class="num">${window.UI.num(r.adjusted_monthly_sales, 1)}</td>
+                        <td>${esc(r.reason || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>
+              </div>`
+            : ''
+        }
+        ${
+          newEval.length
+            ? `<div class="card">
+                <h4 class="inv-section-title" style="margin-bottom:8px;">Nuevos en evaluación (&lt; 60d, sin descuento)</h4>
+                <div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>SKU / Producto</th><th class="num">Días disp.</th><th class="num">Piezas</th><th class="num">Vta/mes aj.</th><th>Motivo</th></tr></thead>
+                  <tbody>${newEval
+                    .map(
+                      (r) => `<tr>
+                        <td><strong>${esc(r.sku)}</strong> · ${esc(r.name)}</td>
+                        <td class="num">${window.UI.num(r.days_available, 0)}</td>
+                        <td class="num">${window.UI.num(r.pieces, 0)}</td>
+                        <td class="num">${window.UI.num(r.adjusted_monthly_sales, 1)}</td>
+                        <td>${esc(r.reason || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>
+              </div>`
+            : ''
+        }
+      </div>`;
+
+      const renderRedistributionTab = () => {
+        const slowFlat = [];
+        stores.forEach((s) => {
+          (slowByStore[String(s.id)] || []).forEach((r) => slowFlat.push(r));
+        });
+        return `<div class="stack-md">
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">Lentos en tienda</div><div class="kv-value num">${window.UI.num(redSum.slow_total_rows ?? slowFlat.length, 0)}</div></div>
+            <div class="kv-item"><div class="kv-label">Emparejamientos Entra/Sale</div><div class="kv-value num">${window.UI.num(redSum.enter_exit_pairs_count ?? pairsRows.length, 0)}</div></div>
+            ${!isStoreMgr ? `<div class="kv-item"><div class="kv-label">Almacén sin exhibir</div><div class="kv-value num">${window.UI.num(redSum.unexhibited_count ?? unexRows.length, 0)}</div></div>` : ''}
+            ${!isStoreMgr ? `<div class="kv-item"><div class="kv-label">Órdenes sin coherencia</div><div class="kv-value num">${window.UI.num(redSum.incoherent_orders_count ?? incOrders.length, 0)}${canSeeFinancials && redSum.incoherent_orders_cost !== undefined ? ` · ${window.UI.moneyInline(redSum.incoherent_orders_cost)}` : ''}</div></div>` : ''}
+          </div>
+          ${
+            slowFlat.length
+              ? `<div class="data-table-wrap"><table class="data-table">
+                  <thead><tr><th>Tienda</th><th>SKU / Producto</th><th class="num">Piezas</th><th class="num">Días s/vta</th><th>Acción</th><th>Destino</th><th class="num">Desc. sug.</th><th>Explicación</th></tr></thead>
+                  <tbody>${slowFlat
+                    .map(
+                      (r) => `<tr>
+                        <td>${esc(r.store_name)}</td>
+                        <td><strong>${esc(r.sku)}</strong> · ${esc(r.name)}</td>
+                        <td class="num">${window.UI.num(r.pieces, 0)}</td>
+                        <td class="num">${window.UI.num(r.days_no_sale, 0)}</td>
+                        <td><span class="pill ${r.action_code === 'SALE_REMATAR' || r.action_code === 'REMATE_EN_PISO' ? 'pill-red' : 'pill-amber'}">${esc(r.action_label)}</span></td>
+                        <td>${esc(r.target_store_name || '—')}</td>
+                        <td class="num">${window.UI.pct(r.suggested_discount_pct)}</td>
+                        <td>${esc(r.explanation || '')}</td>
+                      </tr>`
+                    )
+                    .join('')}</tbody>
+                </table></div>`
+              : '<div class="muted">Sin lentos en tienda en el alcance actual.</div>'
+          }
+          ${
+            pairsRows.length
+              ? `<div class="card">
+                  <h4 class="inv-section-title" style="margin-bottom:8px;">Emparejamiento ENTRA / SALE</h4>
+                  <div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Tienda</th><th>Categoría</th><th>Sale</th><th>Entra</th><th>Motivo</th></tr></thead>
+                    <tbody>${pairsRows
+                      .map(
+                        (pr) => `<tr>
+                          <td>${esc(pr.store_name)}</td>
+                          <td>${esc(pr.broad_category)}</td>
+                          <td><strong>${esc(pr.exit_sku)}</strong> · ${esc(pr.exit_name)}</td>
+                          <td><strong>${esc(pr.enter_sku)}</strong> · ${esc(pr.enter_name)}${pr.enter_is_new ? ' <span class="pill pill-green">Recién llegado</span>' : ''}</td>
+                          <td>${esc(pr.reason || '')}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>
+                </div>`
+              : ''
+          }
+          ${
+            !isStoreMgr && unexRows.length
+              ? `<div class="card">
+                  <h4 class="inv-section-title" style="margin-bottom:8px;">Almacén sin exhibir (Casa Creata ref. 70% PC)</h4>
+                  <div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>SKU / Producto</th><th>Grupo</th><th class="num">CEDIS</th><th>Tienda ideal</th><th>Motivo</th></tr></thead>
+                    <tbody>${unexRows
+                      .map(
+                        (u) => `<tr>
+                          <td><strong>${esc(u.sku)}</strong> · ${esc(u.name)}</td>
+                          <td><span class="pill">${esc(u.group_label)}</span></td>
+                          <td class="num">${window.UI.num(u.cedis_qty, 0)}</td>
+                          <td>${esc(u.ideal_store_name || '—')}</td>
+                          <td>${esc(u.ideal_store_reason || '')}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>
+                </div>`
+              : ''
+          }
+          ${
+            !isStoreMgr && incOrders.length
+              ? `<div class="card">
+                  <h4 class="inv-section-title" style="margin-bottom:8px;">Órdenes sin coherencia</h4>
+                  <div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>SKU / Producto</th><th>Cat.</th><th class="num">OC abiertas</th>${canSeeFinancials ? '<th class="num">Costo OC</th>' : ''}<th class="num">Años cubiertos</th><th class="num">Cobertura</th><th>Motivo</th></tr></thead>
+                    <tbody>${incOrders
+                      .map(
+                        (o) => `<tr>
+                          <td><strong>${esc(o.sku)}</strong> · ${esc(o.name)}</td>
+                          <td><span class="pill">${esc(o.creata_category || '—')}</span></td>
+                          <td class="num">${window.UI.num(o.open_po_qty, 0)}</td>
+                          ${canSeeFinancials ? `<td class="num">${window.UI.moneyInline(o.open_po_cost)}</td>` : ''}
+                          <td class="num">${o.years_covered !== null && o.years_covered !== undefined ? window.UI.num(o.years_covered, 1) : '—'}</td>
+                          <td class="num">${window.UI.months(o.coverage_months)}</td>
+                          <td>${esc(o.reason || '')}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>
+                </div>`
+              : ''
+          }
+        </div>`;
+      };
+
+      const renderQuarterlyTab = () => {
+        const totPct = qval.total_first_sale_pct_by_day || {};
+        const byFam = qval.by_family || {};
+        const famLabels = { accessories: 'Accesorios', decor: 'Decoración', furniture: 'Muebles' };
+        return `<div class="stack-md">
+          <div class="row-gap">
+            <span class="pill pill-accent">Solo lectura · No modifica parámetros</span>
+            <span class="pill">Cohorte &gt; ${window.UI.num(qval.min_age_days ?? 240, 0)} días (${window.UI.num(qval.total_cohort_size ?? 0, 0)} productos)</span>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-label">1ª venta ≤ 30d</div><div class="kv-value num">${window.UI.pct(totPct.d30_pct, 1)}</div></div>
+            <div class="kv-item"><div class="kv-label">1ª venta ≤ 60d</div><div class="kv-value num">${window.UI.pct(totPct.d60_pct, 1)}</div></div>
+            <div class="kv-item"><div class="kv-label">1ª venta ≤ 90d</div><div class="kv-value num">${window.UI.pct(totPct.d90_pct, 1)}</div></div>
+            <div class="kv-item"><div class="kv-label">1ª venta ≤ 120d</div><div class="kv-value num">${window.UI.pct(totPct.d120_pct, 1)}</div></div>
+            <div class="kv-item"><div class="kv-label">1ª venta ≤ 180d</div><div class="kv-value num">${window.UI.pct(totPct.d180_pct, 1)}</div></div>
+            <div class="kv-item"><div class="kv-label">Sin venta al plazo → vendió +90d</div><div class="kv-value num">${window.UI.pct(qval.total_sold_in_next_90d_pct, 1)}</div></div>
+          </div>
+          <div class="data-table-wrap"><table class="data-table">
+            <thead>
+              <tr><th>Familia</th><th class="num">Plazo actual</th><th class="num">Cohorte</th><th class="num">30d</th><th class="num">60d</th><th class="num">90d</th><th class="num">120d</th><th class="num">150d</th><th class="num">180d</th><th class="num">240d</th><th class="num">Sin venta al plazo</th><th class="num">Vendió +90d</th></tr>
+            </thead>
+            <tbody>
+              ${['accessories', 'decor', 'furniture']
+                .map((fk) => {
+                  const f = byFam[fk] || {};
+                  const fp = f.first_sale_pct_by_day || {};
+                  return `<tr>
+                    <td><strong>${esc(famLabels[fk] || fk)}</strong></td>
+                    <td class="num">${window.UI.num(f.current_slow_days ?? 0, 0)} d</td>
+                    <td class="num">${window.UI.num(f.cohort_size ?? 0, 0)}</td>
+                    <td class="num">${window.UI.pct(fp.d30_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d60_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d90_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d120_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d150_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d180_pct, 1)}</td>
+                    <td class="num">${window.UI.pct(fp.d240_pct, 1)}</td>
+                    <td class="num">${window.UI.num(f.reached_threshold_unsold_count ?? 0, 0)}</td>
+                    <td class="num">${window.UI.pct(f.sold_in_next_90d_pct, 1)}</td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table></div>
+        </div>`;
+      };
+
+      const tabRenderers = {
+        kit: renderKitTab,
+        discounts: renderDiscountsTab,
+        redistribution: renderRedistributionTab,
+        quarterly: renderQuarterlyTab,
+      };
+      let activeTab = 'kit';
+
+      window.App.openModal({
+        title: `Resumen DOC 5 · ${res.as_of || ''}`,
+        wide: true,
+        bodyHtml: `
+          <div class="tabs-bar" id="doc5-tabs">
+            <button type="button" class="tab-btn active" data-doc5-tab="kit">Display protegido y Kit</button>
+            <button type="button" class="tab-btn" data-doc5-tab="discounts">Descuentos 14 pasos</button>
+            <button type="button" class="tab-btn" data-doc5-tab="redistribution">Redistribución y OC</button>
+            <button type="button" class="tab-btn" data-doc5-tab="quarterly">Validación trimestral</button>
+          </div>
+          <div id="doc5-tab-content">${tabRenderers[activeTab]()}</div>
+        `,
+        footerHtml: '<button type="button" class="btn" id="doc5-close">Cerrar</button>',
+        onBind: (dialog) => {
+          dialog.querySelector('#doc5-close').addEventListener('click', () => window.App.closeModal());
+          const contentEl = dialog.querySelector('#doc5-tab-content');
+          dialog.querySelectorAll('[data-doc5-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const nextTab = btn.getAttribute('data-doc5-tab');
+              if (!tabRenderers[nextTab]) return;
+              activeTab = nextTab;
+              dialog.querySelectorAll('[data-doc5-tab]').forEach((b) => {
+                b.classList.toggle('active', b.getAttribute('data-doc5-tab') === activeTab);
+              });
+              contentEl.innerHTML = tabRenderers[activeTab]();
+            });
           });
         },
       });

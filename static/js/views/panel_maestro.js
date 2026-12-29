@@ -159,7 +159,6 @@
       totalCount: 0,
       hasMore: false,
       searchTimer: null,
-      colFilterTimer: null,
     },
     _renderGen: 0,
     _rafHandle: null,
@@ -233,16 +232,19 @@
     bindKeyboardOnce() {
       if (this._kbBound) return;
       this._kbBound = true;
+      const cssEsc = (v) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(v ?? '')) : String(v ?? '').replace(/["\\]/g, '\\$&'));
       document.addEventListener('keydown', (e) => {
         if (window.App.state.currentSpace !== 'panel_maestro') return;
+        if (e.defaultPrevented) return;
         const tag = (e.target && e.target.tagName || '').toLowerCase();
         if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        if (e.target && e.target.closest && e.target.closest('.js-photo-trigger, button, a')) return;
         const sc = this.state.selectedCell;
         if (!sc) return;
 
         if (e.key === 'Enter') {
           e.preventDefault();
-          const td = this.container && this.container.querySelector(`td[data-pid="${sc.productId}"][data-field="${sc.field}"]`);
+          const td = this.container && this.container.querySelector(`td[data-pid="${cssEsc(sc.productId)}"][data-field="${cssEsc(sc.field)}"]`);
           if (td) this.startCellEdit(td, sc.productId, sc.field);
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
           this.state.clipboardVal = sc.value;
@@ -261,7 +263,11 @@
         const res = await window.API.getViews();
         this.state.savedViews = Array.isArray(res) ? res : (res && res.views) || [];
         this.renderViewsDropdown();
-      } catch (_) {}
+      } catch (err) {
+        if (!window.API.isAbortError(err)) {
+          window.App.toast(err.message || 'No se pudieron cargar las vistas guardadas.', 'error');
+        }
+      }
     },
 
     async loadData(forceFresh) {
@@ -390,12 +396,20 @@
     renderTopbarActions() {
       const canSubmit = window.App.hasRole(['compras', 'direccion']);
       const canCreate = window.App.hasRole(['compras', 'gerente_comercial', 'direccion']);
+      const canManageCategories =
+        window.App.isSystemOwner() ||
+        window.App.hasRole(['gerente_comercial', 'direccion']) ||
+        window.App.hasAction('category_proposal_confirm') ||
+        window.App.hasAction('category_proposal_approve_top_exmae') ||
+        window.App.canApproveRole('gerente_comercial') ||
+        window.App.canApproveRole('direccion');
       const isStore = window.App.isStoreManager();
       const isOwner = window.App.isSystemOwner();
 
       window.App.setTopbarActions(
         `
           ${canSubmit ? '<button type="button" class="btn btn-primary btn-sm" id="pm-open-session" title="Abre la sesión de compra por categoría con selección explícita">Abrir sesión</button>' : ''}
+          ${canManageCategories ? '<button type="button" class="btn btn-sm" id="pm-categories-doc4">Categorías DOC 4</button>' : ''}
           ${canCreate ? '<button type="button" class="btn btn-sm" id="pm-new-product" title="Registra un nuevo producto en el catálogo">Alta de producto</button>' : ''}
           <button type="button" class="btn btn-sm" id="pm-undo-btn" title="Revierte el último cambio normal de esta sesión" ${this.state.canUndo ? '' : 'disabled'}>Deshacer</button>
           ${isOwner ? '<button type="button" class="btn btn-sm" id="pm-sync-photos" title="Actualiza el índice de fotos de productos y telas">Refrescar fotos</button>' : ''}
@@ -410,6 +424,8 @@
               this.renderAll();
             });
           }
+          const cat4Btn = el.querySelector('#pm-categories-doc4');
+          if (cat4Btn) cat4Btn.addEventListener('click', () => this.openCategoriesDoc4Modal());
           const nw = el.querySelector('#pm-new-product');
           if (nw) nw.addEventListener('click', () => this.openNewProductModal());
           const undo = el.querySelector('#pm-undo-btn');
@@ -1155,8 +1171,8 @@
         const s6 = Array.isArray(r.sales_6m) ? r.sales_6m : [];
         const list = s6.map((m) => (m.out_of_stock_full_month ? `<span class="muted" title="Mes completo sin existencia">${m.units}*</span>` : m.units)).join(' · ');
         return `<td class="num" style="min-width:155px;">
-          <div><strong>${window.UI.num(r.avg_monthly_sales, 1)}</strong> <span class="muted" style="">/ mes</span></div>
-          ${list ? `<div class="muted" style="">${list}</div>` : ''}
+          <div><strong>${window.UI.num(r.avg_monthly_sales, 1)}</strong> <span class="muted">/ mes</span></div>
+          ${list ? `<div class="muted">${list}</div>` : ''}
         </td>`;
       }
 
@@ -1186,7 +1202,7 @@
         const badge90 = r.has_overdue_90 ? `<div>${window.UI.semBadge('rojo', `Orden vencida >90d (${r.overdue_90_qty})`)}</div>` : '';
         return `<td class="num">
           <div>${window.UI.num(r.incoming_qty, 0)}</div>
-          ${r.next_arrival_date ? `<div class="muted" style="">${window.UI.esc(r.next_arrival_date)}</div>` : ''}
+          ${r.next_arrival_date ? `<div class="muted">${window.UI.esc(r.next_arrival_date)}</div>` : ''}
           ${badge90}
         </td>`;
       }
@@ -1748,7 +1764,11 @@
           } else {
             window.App.ensureFichaLoaded().then((fp) => {
               if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
-            }).catch(() => {});
+            }).catch((err) => {
+              if (!window.API.isAbortError(err)) {
+                window.App.toast(err.message || 'No se pudo cargar la ficha del producto.', 'error');
+              }
+            });
           }
         });
         wrap.addEventListener('mouseout', (e) => {
@@ -1758,6 +1778,31 @@
           window.FichaProducto.hideQuickView(180);
         });
       }
+
+      wrap.addEventListener('keydown', async (e) => {
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        if (e.key === ' ') {
+          e.preventDefault();
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const row = this._rowById.get(String(trig.getAttribute('data-product-id')));
+          if (!row) return;
+          const fp = await window.App.ensureFichaLoaded();
+          if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+        }
+      });
+
+      wrap.addEventListener('keyup', async (e) => {
+        if (e.key !== ' ') return;
+        const trig = e.target.closest('.js-photo-trigger');
+        if (!trig) return;
+        e.preventDefault();
+        const row = this._rowById.get(String(trig.getAttribute('data-product-id')));
+        if (!row) return;
+        const fp = await window.App.ensureFichaLoaded();
+        if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+      });
 
       wrap.addEventListener('mousedown', (e) => {
         const handle = e.target.closest('.col-resize-handle');
@@ -2126,36 +2171,6 @@
       }
     },
 
-    async submitProposalFlow() {
-      const orderRows = this.state.rawRows.filter((r) => Number(r.order_qty) > 0);
-      if (!orderRows.length) {
-        window.App.toast('No hay productos con cantidad a pedir mayor a cero.', 'error');
-        return;
-      }
-      const totalCost = orderRows.reduce((s, r) => s + (Number(r.order_qty) || 0) * (Number(r.landed_cost ?? r.supplier_cost) || 0), 0);
-      const totalUnits = orderRows.reduce((s, r) => s + (Number(r.order_qty) || 0), 0);
-      const ok = await window.App.confirmIrreversible({
-        title: 'Enviar a aprobación',
-        summaryHtml: `
-          <div>Se enviará el pedido propuesto a Dirección para previsualización y aprobación:</div>
-          <div class="kv-grid" style="margin-top:10px;">
-            <div class="kv-item"><div class="kv-label">Productos</div><div class="kv-value num">${window.UI.num(orderRows.length, 0)}</div></div>
-            <div class="kv-item"><div class="kv-label">Piezas</div><div class="kv-value num">${window.UI.num(totalUnits, 0)}</div></div>
-            <div class="kv-item"><div class="kv-label">Costo estimado sin IVA</div><div class="kv-value num">${window.UI.moneyInline(totalCost)}</div></div>
-          </div>
-        `,
-        confirmLabel: 'Enviar a aprobación',
-      });
-      if (!ok) return;
-      try {
-        await window.API.submitProposal({ product_ids: orderRows.map((r) => r.id), notes: '' });
-        window.App.toast('Pedido enviado a aprobación de Dirección.', 'success');
-        window.App.navigate('presupuesto', { tab: 'aprobacion' });
-      } catch (err) {
-        window.App.toast(err.message, 'error');
-      }
-    },
-
     openColumnPickerModal() {
       const allCols = this.getAllColumnDefs();
       window.App.openModal({
@@ -2307,7 +2322,7 @@
             <div class="field-group"><label>Número de set</label><input type="text" id="np-set"></div>
             <div class="field-group" style="grid-column:1 / -1;"><label>Sustituye a (clave o ID opcional)</label><input type="text" id="np-replaces"></div>
           </div>
-          <div class="muted" style="">Requisitos de alta: imagen, clave, categoría, costo, precio, medidas, CBM, días de producción, mínimo de compra, tiendas permitidas, set y sustituye a. Sin lista completa queda en bandeja de datos pendientes.</div>
+          <div class="muted">Requisitos de alta: imagen, clave, categoría, costo, precio, medidas, CBM, días de producción, mínimo de compra, tiendas permitidas, set y sustituye a. Sin lista completa queda en bandeja de datos pendientes.</div>
           <div id="np-err" class="form-error hidden"></div>
         `,
         footerHtml: `
@@ -2341,6 +2356,342 @@
             } catch (err) {
               d.querySelector('#np-err').textContent = err.message;
               d.querySelector('#np-err').classList.remove('hidden');
+            }
+          });
+        },
+      });
+    },
+
+    async openCategoriesDoc4Modal(statusFilter = '') {
+      const esc = window.UI.esc;
+      const canApproveDireccion =
+        window.App.isSystemOwner() ||
+        window.App.hasRole(['direccion']) ||
+        window.App.hasAction('category_proposal_approve_top_exmae') ||
+        window.App.canApproveRole('direccion');
+
+      const queryParams = {};
+      if (statusFilter === 'review_due') queryParams.only_review_due = 1;
+      else if (statusFilter) queryParams.status = statusFilter;
+
+      let res;
+      try {
+        res = await window.API.getCategoryProposals(queryParams);
+      } catch (err) {
+        window.App.toast(err.message || 'No se pudieron cargar las propuestas de categoría.', 'error');
+        return;
+      }
+
+      const proposals = Array.isArray(res && res.proposals) ? res.proposals : [];
+      const itemById = new Map(proposals.map((it) => [String(it.product_id), it]));
+      const statusLabels = {
+        pendiente_comercial: 'Pendiente Comercial',
+        pendiente_direccion: 'Pendiente Dirección',
+        rechazada: 'Rechazada',
+        aprobada: 'Aprobada',
+      };
+
+      const renderRows = () => {
+        if (!proposals.length) {
+          return '<div class="empty-state"><div class="empty-state-title">Sin propuestas pendientes para este filtro</div></div>';
+        }
+        return `<div class="data-table-wrap"><table class="data-table">
+          <thead>
+            <tr>
+              <th>SKU</th>
+              <th>Actual → Propuesta</th>
+              <th>Motivo</th>
+              <th>Estado</th>
+              <th class="num">Existencia</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${proposals
+              .map((it) => {
+                const pst = it.proposed_category_status || '';
+                const stText = statusLabels[pst] || (it.review_due ? 'Revisión vencida' : 'Propuesta');
+                const canConfirmNew =
+                  it.proposed_category &&
+                  (it.proposed_category !== it.current_category || pst === 'pendiente_comercial');
+                const stockInfo =
+                  it.inventory_value !== undefined
+                    ? `${window.UI.num(it.stock_qty, 0)} · ${window.UI.moneyInline(it.inventory_value)}`
+                    : window.UI.num(it.stock_qty, 0);
+                return `<tr>
+                  <td>
+                    <strong>${esc(it.sku)}</strong>
+                    <div class="muted">${esc(it.name || '')}</div>
+                    ${it.category_pinned ? `<span class="pill">Fijada (${esc(it.category_review_date || 'sin fecha')})</span>` : ''}
+                  </td>
+                  <td>
+                    <span class="pill">${esc(it.current_category)}</span>
+                    →
+                    <span class="pill pill-accent">${esc(it.proposed_category)}</span>
+                    ${it.requires_direccion_approval ? '<div style="margin-top:4px;"><span class="pill pill-amber">Requiere Dirección</span></div>' : ''}
+                  </td>
+                  <td>${esc(it.proposed_category_reason || it.category_pin_reason || '—')}</td>
+                  <td>
+                    <span class="pill ${pst === 'pendiente_direccion' ? 'pill-amber' : ''}">${esc(stText)}</span>
+                    ${it.review_due ? '<div style="margin-top:4px;"><span class="pill pill-red">Revisión vencida</span></div>' : ''}
+                  </td>
+                  <td class="num">${esc(stockInfo)}</td>
+                  <td>
+                    <div class="row-gap">
+                      ${
+                        pst === 'pendiente_direccion'
+                          ? canApproveDireccion
+                            ? `<button type="button" class="btn btn-xs btn-primary js-cat4-act" data-act="approve_direccion" data-pid="${esc(it.product_id)}">Aprobar Dirección</button>`
+                            : '<span class="pill pill-amber">Solo Dirección</span>'
+                          : canConfirmNew
+                            ? `<button type="button" class="btn btn-xs btn-primary js-cat4-act" data-act="confirm" data-pid="${esc(it.product_id)}">Confirmar</button>`
+                            : ''
+                      }
+                      ${
+                        it.proposed_category && pst !== 'rechazada'
+                          ? `<button type="button" class="btn btn-xs btn-danger js-cat4-act" data-act="reject" data-pid="${esc(it.product_id)}">Rechazar</button>`
+                          : ''
+                      }
+                      <button type="button" class="btn btn-xs js-cat4-act" data-act="pin" data-pid="${esc(it.product_id)}">Fijar</button>
+                      ${
+                        it.category_pinned
+                          ? `<button type="button" class="btn btn-xs js-cat4-act" data-act="unpin" data-pid="${esc(it.product_id)}">Soltar</button>`
+                          : ''
+                      }
+                    </div>
+                  </td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table></div>`;
+      };
+
+      window.App.openModal({
+        title: `Categorías DOC 4 (${proposals.length})`,
+        wide: true,
+        bodyHtml: `
+          <div class="row-between">
+            <div class="row-gap">
+              <select id="cat4-status-filter" aria-label="Filtrar propuestas">
+                <option value="" ${statusFilter === '' ? 'selected' : ''}>Pendientes y revisiones</option>
+                <option value="pendiente_comercial" ${statusFilter === 'pendiente_comercial' ? 'selected' : ''}>Pendiente Comercial</option>
+                <option value="pendiente_direccion" ${statusFilter === 'pendiente_direccion' ? 'selected' : ''}>Pendiente Dirección</option>
+                <option value="review_due" ${statusFilter === 'review_due' ? 'selected' : ''}>Revisión vencida</option>
+                <option value="all" ${statusFilter === 'all' ? 'selected' : ''}>Todas (incl. rechazadas)</option>
+              </select>
+              <select id="cat4-mode" aria-label="Modo de recálculo">
+                <option value="stable">Régimen estable (6 pasos)</option>
+                <option value="initial_10step">Cascada inicial (10 pasos)</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-primary" id="cat4-recalc-btn">Recalcular propuestas</button>
+            </div>
+            <div class="row-gap">
+              <input type="file" id="cat4-xlsx-file" accept=".xlsx" class="hidden">
+              <button type="button" class="btn btn-sm" id="cat4-import-btn">Importar Excel inicial</button>
+            </div>
+          </div>
+          ${renderRows()}
+        `,
+        footerHtml: '<button type="button" class="btn" id="cat4-close">Cerrar</button>',
+        onBind: (d) => {
+          d.querySelector('#cat4-close').addEventListener('click', () => window.App.closeModal());
+
+          const fSel = d.querySelector('#cat4-status-filter');
+          if (fSel) {
+            fSel.addEventListener('change', () => this.openCategoriesDoc4Modal(fSel.value));
+          }
+
+          const recalcBtn = d.querySelector('#cat4-recalc-btn');
+          if (recalcBtn) {
+            recalcBtn.addEventListener('click', async () => {
+              const mode = (d.querySelector('#cat4-mode') && d.querySelector('#cat4-mode').value) || 'stable';
+              recalcBtn.disabled = true;
+              try {
+                const r = await window.API.recalculateCategories({ mode, write_proposals: true });
+                window.App.toast(
+                  `Recálculo (${r.mode}): ${window.UI.num(r.proposals_count ?? 0, 0)} propuestas generadas.`,
+                  'success'
+                );
+                await this.openCategoriesDoc4Modal(statusFilter);
+              } catch (err) {
+                recalcBtn.disabled = false;
+                window.App.toast(err.message || 'Error al recalcular propuestas.', 'error');
+              }
+            });
+          }
+
+          const importBtn = d.querySelector('#cat4-import-btn');
+          const fileInput = d.querySelector('#cat4-xlsx-file');
+          if (importBtn && fileInput) {
+            importBtn.addEventListener('click', () => fileInput.click());
+            fileInput.addEventListener('change', async () => {
+              const file = fileInput.files && fileInput.files[0];
+              if (!file) return;
+              importBtn.disabled = true;
+              try {
+                const r = await window.API.importInitialCategoriesExcel(file, false);
+                window.App.toast(
+                  `Excel importado: ${window.UI.num(r.matched ?? 0, 0)} empatados, ${window.UI.num(r.applied_proposals ?? 0, 0)} propuestas cargadas.`,
+                  'success'
+                );
+                await this.openCategoriesDoc4Modal(statusFilter);
+              } catch (err) {
+                window.App.toast(err.message || 'No se pudo importar el Excel.', 'error');
+              } finally {
+                fileInput.value = '';
+                importBtn.disabled = false;
+              }
+            });
+          }
+
+          d.querySelectorAll('.js-cat4-act').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const act = btn.getAttribute('data-act');
+              const pid = btn.getAttribute('data-pid');
+              const item = itemById.get(String(pid));
+              if (!item) return;
+
+              if (act === 'pin') {
+                this.openPinCategoryModal(item, () => this.openCategoriesDoc4Modal(statusFilter));
+                return;
+              }
+
+              const titles = {
+                confirm: `Confirmar categoría · ${item.sku}`,
+                approve_direccion: `Aprobar categoría (Dirección) · ${item.sku}`,
+                reject: `Rechazar propuesta · ${item.sku}`,
+                unpin: `Soltar fijación · ${item.sku}`,
+              };
+              const confirmLabels = {
+                confirm: 'Confirmar',
+                approve_direccion: 'Aprobar',
+                reject: 'Rechazar',
+                unpin: 'Soltar',
+              };
+              const summaryHtml =
+                act === 'unpin'
+                  ? `Se quitará la fijación manual de <strong>${esc(item.current_category)}</strong>.`
+                  : `<strong>${esc(item.current_category)}</strong> → <strong>${esc(item.proposed_category)}</strong>`;
+
+              const auth = await window.App.promptProtectedAction({
+                title: titles[act] || `Decisión de categoría · ${item.sku}`,
+                summaryHtml,
+                confirmLabel: confirmLabels[act] || 'Confirmar',
+                danger: act === 'reject',
+              });
+              if (!auth) {
+                this.openCategoriesDoc4Modal(statusFilter);
+                return;
+              }
+
+              try {
+                const r = await window.API.decideCategory({
+                  product_id: item.product_id,
+                  action: act,
+                  password: auth.password,
+                  reason: auth.reason,
+                });
+                if (r && r.requires_direccion_approval && !r.applied) {
+                  window.App.toast('Confirmado por Comercial; enviado a aprobación de Dirección.', 'success');
+                } else {
+                  window.App.toast('Decisión de categoría registrada.', 'success');
+                }
+                this.loadData(true).catch((e) => {
+                  if (!window.API.isAbortError(e)) window.App.toast(e.message || 'Error al refrescar panel.', 'error');
+                });
+              } catch (err) {
+                window.App.toast(err.message || 'No se pudo aplicar la decisión.', 'error');
+              }
+              this.openCategoriesDoc4Modal(statusFilter);
+            });
+          });
+        },
+      });
+    },
+
+    openPinCategoryModal(item, onDone) {
+      const esc = window.UI.esc;
+      const cats = ['TOP', 'EXMAE', 'LINE', 'NEW', 'DESCON', 'SPEC', 'PROJECT', 'SERV', 'TALLER', 'ARCHIVADO'];
+      window.App.openModal({
+        title: `Fijar categoría · ${item.sku}`,
+        bodyHtml: `
+          <div class="field-group">
+            <label for="pin-cat">Categoría DOC 4</label>
+            <select id="pin-cat">
+              ${cats.map((c) => `<option value="${esc(c)}" ${c === item.current_category ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field-group ${item.current_category === 'SPEC' ? '' : 'hidden'}" id="pin-base-wrap">
+            <label for="pin-base-id">ID producto base (obligatorio en SPEC)</label>
+            <input type="number" id="pin-base-id" min="1" step="1" value="${esc(item.base_product_id || '')}">
+          </div>
+          <div class="field-group">
+            <label for="pin-review-date">Fecha de revisión (obligatoria)</label>
+            <input type="date" id="pin-review-date" value="${esc(item.category_review_date || '')}" required>
+          </div>
+          <div class="field-group">
+            <label for="pin-reason">Motivo (una línea, obligatorio)</label>
+            <input type="text" id="pin-reason" maxlength="240" required>
+          </div>
+          <div class="field-group">
+            <label for="pin-pass">Contraseña personal</label>
+            ${window.UI.passwordInput('pin-pass', 'autocomplete="current-password" required')}
+          </div>
+          <div id="pin-err" class="form-error hidden"></div>
+        `,
+        footerHtml: `
+          <button type="button" class="btn" id="pin-cancel">Cancelar</button>
+          <button type="button" class="btn btn-primary" id="pin-save">Fijar categoría</button>
+        `,
+        onBind: (d) => {
+          const catSel = d.querySelector('#pin-cat');
+          const baseWrap = d.querySelector('#pin-base-wrap');
+          catSel.addEventListener('change', () => {
+            baseWrap.classList.toggle('hidden', catSel.value !== 'SPEC');
+          });
+          d.querySelector('#pin-cancel').addEventListener('click', () => {
+            window.App.closeModal();
+            if (onDone) onDone();
+          });
+          d.querySelector('#pin-save').addEventListener('click', async () => {
+            const new_category = catSel.value;
+            const review_date = (d.querySelector('#pin-review-date').value || '').trim();
+            const reason = (d.querySelector('#pin-reason').value || '').trim();
+            const password = d.querySelector('#pin-pass').value || '';
+            const baseRaw = d.querySelector('#pin-base-id').value;
+            const errEl = d.querySelector('#pin-err');
+
+            if (!review_date || !reason || !password) {
+              errEl.textContent = 'Completa fecha de revisión, motivo y contraseña personal.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            if (new_category === 'SPEC' && !baseRaw) {
+              errEl.textContent = 'SPEC requiere el ID del producto base.';
+              errEl.classList.remove('hidden');
+              return;
+            }
+
+            try {
+              await window.API.decideCategory({
+                product_id: item.product_id,
+                action: 'pin',
+                new_category,
+                review_date,
+                base_product_id: new_category === 'SPEC' ? Number(baseRaw) : undefined,
+                reason,
+                password,
+              });
+              window.App.closeModal();
+              window.App.toast('Categoría fijada correctamente.', 'success');
+              this.loadData(true).catch((e) => {
+                if (!window.API.isAbortError(e)) window.App.toast(e.message || 'Error al refrescar panel.', 'error');
+              });
+              if (onDone) onDone();
+            } catch (err) {
+              errEl.textContent = err.message || 'No se pudo fijar la categoría.';
+              errEl.classList.remove('hidden');
             }
           });
         },

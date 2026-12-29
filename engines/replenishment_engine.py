@@ -28,19 +28,20 @@ import math
 import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from db import rows_to_dicts
 from engines import (
+    NO_REORDER_CATEGORIES,
     ParamResolver,
     _is_field_certified,
     compute_product_costs,
     get_as_of_date,
     is_store_warehouse_reliable,
-    json_dict,
     parse_date,
 )
 from engines.budget_engine import apply_budget_cap
+from engines.category_engine import resolve_product_category
 
 NO_REORDER_STATUSES = {"Rezagado", "Outlet", "Baja", "Bajo pedido", "Candidato", "Sin definir"}
 
@@ -54,11 +55,13 @@ def _promotion_cycle_label(target_dt: date, params: ParamResolver) -> str:
         m1 = target_dt.month
         y1 = target_dt.year
         m2 = 1 if m1 == 12 else m1 + 1
+        y2 = y1 + 1 if m1 == 12 else y1
     else:
         m2 = target_dt.month
+        y2 = target_dt.year
         m1 = 12 if m2 == 1 else m2 - 1
-        y1 = target_dt.year - 1 if m2 == 1 else target_dt.year
-    return f"Ciclo {start_day} {months_es[m1 - 1]} – {end_day} {months_es[m2 - 1]} {y1 if m2 > m1 else target_dt.year}"
+        y1 = y2 - 1 if m2 == 1 else y2
+    return f"Ciclo {start_day} {months_es[m1 - 1]} – {end_day} {months_es[m2 - 1]} {y2}"
 
 
 def compute_replenishment_engine(
@@ -316,6 +319,7 @@ def compute_replenishment_engine(
         status = p["status"]
         sup = suppliers.get(p["supplier_id"], {"name": "", "origin": "nacional"})
         sup_name = sup.get("name", "")
+        ccat = resolve_product_category({**p, "supplier_type": sup.get("supplier_type")})
         costs = compute_product_costs(p, sup, params)
         s_info = sales_by_prod.get(pid, {})
         inv_b = inv_breakdown[pid]
@@ -327,10 +331,14 @@ def compute_replenishment_engine(
             missing_required.append("costo")
         if not cat:
             missing_required.append("categoría")
-        if status in ("Sin definir", ""):
+        if status in ("Sin definir", "") and not p.get("creata_category"):
             missing_required.append("estatus")
         allowed_map = exh_state["allowed_by_product"].get(pid, {})
-        if not any(a["allowed"] for a in allowed_map.values()) and status not in ("Bajo pedido", "Baja", "Outlet", "Candidato"):
+        if (
+            not any(a["allowed"] for a in allowed_map.values())
+            and status not in ("Bajo pedido", "Baja", "Outlet", "Candidato")
+            and ccat not in ("SPEC", "PROJECT", "TALLER", "SERV", "ARCHIVADO", "NEW")
+        ):
             missing_required.append("tiendas permitidas")
         if not p.get("onboarding_approved"):
             missing_required.append("aprobación de alta")
@@ -411,7 +419,7 @@ def compute_replenishment_engine(
             if inherited > 0:
                 monthly_demand = inherited
                 demand_source = f"heredada_sustituido:{products_by_id[rep_id]['sku']}"
-        elif monthly_demand <= 0 and status in ("Prueba", "Maestra") and age_days <= new_inh_days:
+        elif monthly_demand <= 0 and ccat in ("TOP", "EXMAE") and age_days <= new_inh_days:
             sc_med = (subcats.get(p.get("top_subcategory_id")) or {}).get("median_monthly_demand", 0.0)
             if sc_med > 0:
                 monthly_demand = float(sc_med)
@@ -457,50 +465,48 @@ def compute_replenishment_engine(
             and (available_today <= 0 or (coverage_days is not None and coverage_days < next_arr_horizon))
         )
 
-        # Stock de exhibición con los 4 filtros en orden (PM Sec. 16 p. 27)
+        # Stock de exhibición DOC 4 Sec. 5.7:
+        # - TOP y EXMAE: exhibición obligatoria (con los 4 filtros cuando sell_from_store=False)
+        # - LINE: solo por cobertura, 0 compra por exhibición
+        # - NEW, DESCON, SPEC, PROJECT, TALLER, SERV, ARCHIVADO: 0 compra por exhibición
         target_days = int(params("inventory_target_days", category=cat))
+        top_alert_cov_days = int(params("cat_top_alert_coverage_days", category=cat, default=30) or 30)
         st_status_map = exh_state["store_status_by_product"].get(pid, {})
         exhibition_stock_qty = 0
         exhibition_lines_detail: List[Dict[str, Any]] = []
         exhibition_transfer_suggestions: List[Dict[str, Any]] = []
         maestra_no_space_stores: List[str] = []
 
-        if sell_from_store:
-            # En categorías vendidas desde tienda: 1 pza por tienda permitida (solo Maestra/Prueba)
-            if status in ("Maestra", "Prueba"):
+        if ccat in ("TOP", "EXMAE"):
+            if sell_from_store:
                 exhibition_stock_qty = sum(1 for s in st_status_map.values() if s["allowed"])
-        else:
-            # En Salas, Comedores, Recámaras: solo piezas faltantes que pasen los 4 filtros en orden
-            free_for_floor = max(0.0, available_today + incoming_inv)
-            for sid, sdata in st_status_map.items():
-                if sdata["state"] == "En piso" or sdata["state"] == "En camino":
-                    continue
-                # Filtro 1: exhibición obligatoria en esa tienda
-                if sdata["obligation"] != "obligatoria":
-                    continue
-                # Filtro 2: hay lugar (bajo capacidad o hay producto identificado para salir)
-                if not sdata["has_space_or_exit"]:
-                    maestra_no_space_stores.append(sdata["store_name"])
-                    continue
-                # Filtro 3: no hay pieza libre en CEDIS, bodega o por llegar que pueda ir a piso
-                if free_for_floor >= 1.0:
-                    free_for_floor -= 1.0
-                    exhibition_transfer_suggestions.append({
+            else:
+                free_for_floor = max(0.0, available_today + incoming_inv)
+                for sid, sdata in st_status_map.items():
+                    if sdata["state"] == "En piso" or sdata["state"] == "En camino":
+                        continue
+                    if sdata["obligation"] != "obligatoria":
+                        continue
+                    if not sdata["has_space_or_exit"]:
+                        maestra_no_space_stores.append(sdata["store_name"])
+                        continue
+                    if free_for_floor >= 1.0:
+                        free_for_floor -= 1.0
+                        exhibition_transfer_suggestions.append({
+                            "store_id": sid,
+                            "store_name": sdata["store_name"],
+                            "qty": 1,
+                            "reason": "Trasladar pieza existente a piso en lugar de comprar",
+                        })
+                        continue
+                    exhibition_stock_qty += 1
+                    exhibition_lines_detail.append({
                         "store_id": sid,
                         "store_name": sdata["store_name"],
                         "qty": 1,
-                        "reason": "Trasladar pieza existente a piso en lugar de comprar",
+                        "exit_product": sdata.get("exit_candidate"),
+                        "requires_commercial_confirmation": True,
                     })
-                    continue
-                # Pasa filtros 1-3 -> entra a renglón "para exhibición" pendiente confirmación comercial (Filtro 4)
-                exhibition_stock_qty += 1
-                exhibition_lines_detail.append({
-                    "store_id": sid,
-                    "store_name": sdata["store_name"],
-                    "qty": 1,
-                    "exit_product": sdata.get("exit_candidate"),
-                    "requires_commercial_confirmation": True,
-                })
 
         # Nivel objetivo y sugerido bruto
         use_simplified = (
@@ -568,8 +574,26 @@ def compute_replenishment_engine(
                     "detail": f"Redondeado de {before_mm} a {qty} (mín. {min_q}, múltiplo {mult}).",
                 })
 
-        # === AJUSTE 4 (pre-set): Reglas de estatus ===
+        # === AJUSTE 4 (pre-set): Reglas de categoría DOC 4 Sec. 5.7 y estatus ===
         substituted_stock = 0
+        if status == "Sustituto" and rep_id and rep_id in inv_breakdown:
+            prev_rel_wh = sum(
+                float(q)
+                for sid_w, q in inv_breakdown[rep_id]["by_store_warehouse_avail"].items()
+                if q > 0 and is_store_warehouse_reliable(params, (stores.get(sid_w) or {}).get("code"))
+            )
+            substituted_stock = int(round(inv_breakdown[rep_id]["cedis_available"] + prev_rel_wh))
+
+        has_open_po_in_descon = bool(
+            ccat == "DESCON" and (incoming_inv > 0 or len(po_b["open_orders"]) > 0)
+        )
+        is_top_prod = bool(ccat == "TOP" or s_info.get("is_top", False))
+        top_low_coverage_alert = bool(
+            is_top_prod
+            and not missing_required
+            and (available_today <= 0 or (coverage_days is not None and coverage_days < top_alert_cov_days))
+        )
+
         if missing_required:
             qty = 0
             zero_reason = "datos_faltantes"
@@ -578,47 +602,36 @@ def compute_replenishment_engine(
                 "name": "Datos faltantes",
                 "detail": f"Sin sugerido hasta completar: {', '.join(missing_required)}.",
             })
-        elif status in NO_REORDER_STATUSES:
+        elif ccat == "NEW":
             qty = 0
             zero_reason = "estatus_no_pedir"
             adjustments_log.append({
                 "step": 4,
-                "name": "Regla de estatus",
-                "detail": f"Estatus {status}: no se resurtirá.",
+                "name": "Categoría NEW",
+                "detail": "Nuevo en evaluación: 0 resurtido durante periodo de prueba.",
             })
-        elif status == "Sustituto" and rep_id and rep_id in inv_breakdown:
-            prev_rel_wh = sum(
-                float(q)
-                for sid_w, q in inv_breakdown[rep_id]["by_store_warehouse_avail"].items()
-                if q > 0 and is_store_warehouse_reliable(params, (stores.get(sid_w) or {}).get("code"))
-            )
-            prev_inv = inv_breakdown[rep_id]["cedis_available"] + prev_rel_wh
-            substituted_stock = int(round(prev_inv))
-            if prev_inv > 0:
-                qty = 0
-                zero_reason = "sustituto_con_existencia_anterior"
-                adjustments_log.append({
-                    "step": 4,
-                    "name": "Estatus Sustituto",
-                    "detail": f"Bloqueado mientras queden {substituted_stock} pzas del modelo anterior.",
-                })
-        elif status == "Prueba":
-            # Prueba: solo cantidad de exhibición faltante
-            missing_trial_stores = sum(
-                1 for s in st_status_map.values() if s["allowed"] and s["state"] not in ("En piso", "En camino")
-            )
-            if qty > missing_trial_stores:
-                qty = max(0, missing_trial_stores)
-                adjustments_log.append({
-                    "step": 4,
-                    "name": "Estatus Prueba",
-                    "detail": f"Limitado a {qty} pza(s) de exhibición de prueba.",
-                })
+        elif ccat == "DESCON":
+            qty = 0
+            zero_reason = "sustituto_con_existencia_anterior" if (status == "Sustituto" and substituted_stock > 0) else "estatus_no_pedir"
+            adjustments_log.append({
+                "step": 4,
+                "name": "Categoría DESCON",
+                "detail": "Descontinuado: resurtido bloqueado (0 piezas).",
+            })
+        elif ccat in NO_REORDER_CATEGORIES or status in NO_REORDER_STATUSES:
+            qty = 0
+            zero_reason = "estatus_no_pedir"
+            adjustments_log.append({
+                "step": 4,
+                "name": "Regla de categoría",
+                "detail": f"Categoría {ccat} ({status}): fuera de resurtido (0 piezas).",
+            })
 
         # === AJUSTE 5: Sobrestock (>120d cobertura física) ===
         if (
             coverage_days is not None
             and coverage_days > overstock_days
+            and ccat not in NO_REORDER_CATEGORIES
             and status not in NO_REORDER_STATUSES
             and not missing_required
         ):
@@ -637,6 +650,10 @@ def compute_replenishment_engine(
 
         repl_by_prod[pid] = {
             "product_id": pid,
+            "creata_category": ccat,
+            "has_open_po_in_descon": has_open_po_in_descon,
+            "top_low_coverage_alert": top_low_coverage_alert,
+            "top_alert_coverage_days": top_alert_cov_days,
             "sell_from_store": sell_from_store,
             "origin": costs["origin"],
             "supplier_cost": costs["supplier_cost"],
@@ -727,25 +744,40 @@ def compute_replenishment_engine(
         max_sets = max(avail_ratios) if avail_ratios else 0.0
         is_incomplete = (max_sets - complete_sets) >= 1.0 or (max(floor_ratios) - min(floor_ratios) >= 1.0)
 
-        # Determinar juegos totales deseados a pedir según el miembro ancla (mesa o mayor necesidad en sets)
-        needed_sets = max(
-            (repl_by_prod[m["product_id"]]["qty_before_budget"] / m["qty_per_set"])
+        # Determinar juegos totales deseados a pedir según el miembro ancla (excluyendo categorías bloqueadas DOC 4)
+        eligible_set_members = [
+            m
             for m in members
+            if products_by_id[m["product_id"]]["status"] not in NO_REORDER_STATUSES
+            and repl_by_prod[m["product_id"]]["creata_category"] not in NO_REORDER_CATEGORIES
+        ]
+        needed_sets = max(
+            ((repl_by_prod[m["product_id"]]["qty_before_budget"] / m["qty_per_set"]) for m in eligible_set_members),
+            default=0.0,
         )
         needed_sets_int = int(math.ceil(needed_sets)) if needed_sets > 0 else 0
 
         for m in members:
             mpid = m["product_id"]
             r = repl_by_prod[mpid]
+            m_status = products_by_id[mpid]["status"]
+            m_ccat = r["creata_category"]
             r["complete_sets_available"] = complete_sets
             if is_incomplete:
                 r["is_set_incomplete"] = True
                 r["set_incomplete_detail"] = (
                     f"Set {set_num}: {complete_sets} set(s) completo(s) disponibles; piezas desbalanceadas."
                 )
-            if needed_sets_int > 0 and products_by_id[mpid]["status"] not in NO_REORDER_STATUSES and not r["missing_required_fields"]:
-                req_for_set = needed_sets_int * m["qty_per_set"]
-                if r["qty_before_budget"] < req_for_set and r["zero_reason"] != "sobrestock":
+            if (
+                needed_sets_int > 0
+                and m_status not in NO_REORDER_STATUSES
+                and m_ccat not in NO_REORDER_CATEGORIES
+                and not r["missing_required_fields"]
+                and r["zero_reason"] not in ("sobrestock", "mover_antes_de_comprar", "sustituto_con_existencia_anterior")
+            ):
+                transfer_cov = int(r.get("transfer_suggested_qty") or 0)
+                req_for_set = max(0, needed_sets_int * m["qty_per_set"] - transfer_cov)
+                if r["qty_before_budget"] < req_for_set:
                     old_q = r["qty_before_budget"]
                     min_q = max(1, int(products_by_id[mpid].get("min_order_qty") or 1))
                     mult = max(1, int(products_by_id[mpid].get("order_multiple") or 1))

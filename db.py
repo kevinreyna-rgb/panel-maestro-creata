@@ -331,6 +331,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     must_change_password INTEGER NOT NULL DEFAULT 0,
     custom_permissions_json TEXT NOT NULL DEFAULT '{}',
+    session_version INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -375,6 +376,34 @@ CREATE TABLE IF NOT EXISTS products (
             'Bajo pedido', 'Rezagado', 'Outlet', 'Sustituto', 'Baja', 'Sin definir'
         )
     ),
+    creata_category TEXT CHECK (
+        creata_category IS NULL OR creata_category IN (
+            'TOP', 'EXMAE', 'LINE', 'NEW', 'DESCON',
+            'SPEC', 'PROJECT', 'SERV', 'TALLER', 'ARCHIVADO'
+        )
+    ),
+    proposed_category TEXT CHECK (
+        proposed_category IS NULL OR proposed_category IN (
+            'TOP', 'EXMAE', 'LINE', 'NEW', 'DESCON',
+            'SPEC', 'PROJECT', 'SERV', 'TALLER', 'ARCHIVADO'
+        )
+    ),
+    proposed_category_reason TEXT NOT NULL DEFAULT '',
+    proposed_category_at TEXT,
+    proposed_category_status TEXT NOT NULL DEFAULT '' CHECK (
+        proposed_category_status IN (
+            '', 'pendiente_comercial', 'pendiente_direccion', 'aprobada', 'rechazada'
+        )
+    ),
+    proposed_category_rejected_month TEXT,
+    category_pinned INTEGER NOT NULL DEFAULT 0,
+    category_pin_reason TEXT NOT NULL DEFAULT '',
+    category_review_date TEXT,
+    base_product_id INTEGER REFERENCES products(id),
+    category_last_changed_at TEXT,
+    supplier_discontinued INTEGER NOT NULL DEFAULT 0,
+    kit_component TEXT,
+    kit_size TEXT,
     allowed_formats_json TEXT NOT NULL DEFAULT '["Creata"]',
     allowed_cities_json TEXT NOT NULL DEFAULT '["Todas"]',
     is_top_manual INTEGER,
@@ -421,6 +450,10 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE INDEX IF NOT EXISTS ix_products_category ON products(category);
 CREATE INDEX IF NOT EXISTS ix_products_model ON products(model_name);
 CREATE INDEX IF NOT EXISTS ix_products_status ON products(status);
+CREATE INDEX IF NOT EXISTS ix_products_creata_cat ON products(creata_category);
+CREATE INDEX IF NOT EXISTS ix_products_base_prod ON products(base_product_id);
+CREATE INDEX IF NOT EXISTS ix_products_cat_review ON products(category_pinned, category_review_date);
+CREATE INDEX IF NOT EXISTS ix_products_kit ON products(kit_component, kit_size);
 CREATE INDEX IF NOT EXISTS ix_products_supplier ON products(supplier_id);
 CREATE INDEX IF NOT EXISTS ix_products_set ON products(set_number);
 
@@ -1246,6 +1279,42 @@ CREATE INDEX IF NOT EXISTS ix_discount_lines_batch ON discount_batch_lines(batch
 CREATE INDEX IF NOT EXISTS ix_proposal_lines_prop ON order_proposal_lines(proposal_id);
 CREATE INDEX IF NOT EXISTS ix_delegates_active ON approval_delegates(delegate_user_id, active, start_date, end_date);
 CREATE INDEX IF NOT EXISTS ix_users_lower_username ON users(LOWER(username));
+
+-- 48. Bitácora inalterable de cambios de categoría CREATA (Complemento 22 dic Sec. 5.9)
+CREATE TABLE IF NOT EXISTS product_category_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    changed_at TEXT NOT NULL,
+    old_category TEXT NOT NULL DEFAULT '',
+    new_category TEXT NOT NULL CHECK (
+        new_category IN (
+            'TOP', 'EXMAE', 'LINE', 'NEW', 'DESCON',
+            'SPEC', 'PROJECT', 'SERV', 'TALLER', 'ARCHIVADO'
+        )
+    ),
+    reason TEXT NOT NULL DEFAULT '',
+    proposed_by TEXT NOT NULL DEFAULT 'sistema',
+    confirmed_by TEXT,
+    approved_by TEXT NOT NULL,
+    change_source TEXT NOT NULL DEFAULT 'manual_panel' CHECK (
+        change_source IN ('calculo_mensual', 'new_60d', 'carga_inicial', 'manual_panel', 'sync_odoo', 'migracion')
+    ),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_prod_cat_hist_prod ON product_category_history(product_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_prod_cat_hist_date ON product_category_history(changed_at DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_prod_cat_hist_no_update
+BEFORE UPDATE ON product_category_history
+BEGIN
+    SELECT RAISE(ABORT, 'product_category_history es inalterable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_prod_cat_hist_no_delete
+BEFORE DELETE ON product_category_history
+BEGIN
+    SELECT RAISE(ABORT, 'product_category_history es inalterable');
+END;
 """
 
 
@@ -1254,7 +1323,10 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
         "spaces": ["analisis", "analisis_inventario", "configuracion", "inicio", "panel_maestro", "presupuesto", "promociones", "tiendas"],
         "capabilities": {
             "fields": [
+                "base_product_id",
+                "category_pinned",
                 "comments",
+                "creata_category",
                 "manual_discount_pct",
                 "manual_order_qty",
                 "parameters",
@@ -1267,6 +1339,8 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
                 "admin_manage_delegates",
                 "admin_manage_users",
                 "budget_apply_simulator",
+                "category_proposal_approve_top_exmae",
+                "category_proposal_confirm",
                 "discount_batch_apply",
                 "discount_batch_cancel",
                 "discount_batch_schedule",
@@ -1345,8 +1419,11 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
             "fields": [
                 "allowed_cities_json",
                 "allowed_formats_json",
+                "base_product_id",
+                "category_pinned",
                 "characteristics_json",
                 "comments",
+                "creata_category",
                 "is_top_manual",
                 "list_price",
                 "manual_discount_pct",
@@ -1361,6 +1438,7 @@ DEFAULT_ROLE_PERMISSIONS_SEED: Dict[str, Dict[str, Any]] = {
             ],
             "actions": [
                 "admin_manage_delegates",
+                "category_proposal_confirm",
                 "discount_batch_apply",
                 "discount_batch_cancel",
                 "discount_batch_schedule",
@@ -2491,6 +2569,129 @@ def _migrate_purchase_sessions_permissions(conn: sqlite3.Connection) -> None:
             )
 
 
+def _legacy_status_to_creata_category_sql_row(row: sqlite3.Row) -> str:
+    """Equivalencia determinista DOC 4 Sec. 4 para backfill idempotente de `products.creata_category`."""
+    st = (row["status"] or "").strip()
+    if st == "Baja":
+        return "ARCHIVADO"
+    if st in ("Rezagado", "Outlet", "Sustituto"):
+        return "DESCON"
+    if row["is_top_manual"] is not None and int(row["is_top_manual"] or 0) == 1:
+        return "TOP"
+    if st == "Maestra":
+        return "EXMAE"
+    if st == "Complemento":
+        return "LINE"
+    if st in ("Candidato", "Prueba"):
+        return "NEW"
+    if st == "Bajo pedido":
+        if row["base_product_id"] is not None:
+            return "SPEC"
+        name_l = (row["name"] or "").lower()
+        cat_l = (row["category"] or "").lower()
+        if "proyecto" in cat_l or "proyecto" in name_l:
+            return "PROJECT"
+        if any(k in name_l for k in ("especial", "variante", "sobre medida")):
+            return "SPEC"
+        return "LINE"
+    return "NEW"
+
+
+def backfill_creata_categories(conn: sqlite3.Connection) -> int:
+    """Rellena de forma idempotente `products.creata_category` donde aún sea NULL usando tabla Sec. 4 DOC 4."""
+    rows = conn.execute(
+        """
+        SELECT id, status, is_top_manual, base_product_id, category, name
+        FROM products
+        WHERE creata_category IS NULL
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+    updates = [(_legacy_status_to_creata_category_sql_row(r), int(r["id"])) for r in rows]
+    conn.executemany("UPDATE products SET creata_category = ? WHERE id = ?", updates)
+    return len(updates)
+
+
+def _migrate_creata_category_schema(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente las columnas DOC 4 (Complemento 22 dic) en `products`, índices y backfill."""
+    prod_cols = {row[1] for row in conn.execute("PRAGMA table_info(products);").fetchall()}
+    if not prod_cols:
+        return
+    additions = (
+        ("creata_category", "TEXT"),
+        ("proposed_category", "TEXT"),
+        ("proposed_category_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("proposed_category_at", "TEXT"),
+        ("proposed_category_status", "TEXT NOT NULL DEFAULT ''"),
+        ("proposed_category_rejected_month", "TEXT"),
+        ("category_pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("category_pin_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("category_review_date", "TEXT"),
+        ("base_product_id", "INTEGER REFERENCES products(id)"),
+        ("category_last_changed_at", "TEXT"),
+        ("supplier_discontinued", "INTEGER NOT NULL DEFAULT 0"),
+        ("kit_component", "TEXT"),
+        ("kit_size", "TEXT"),
+    )
+    for cname, cdef in additions:
+        if cname not in prod_cols:
+            conn.execute(f"ALTER TABLE products ADD COLUMN {cname} {cdef};")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_products_creata_cat ON products(creata_category);")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_products_base_prod ON products(base_product_id);")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_products_cat_review ON products(category_pinned, category_review_date);"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_products_kit ON products(kit_component, kit_size);")
+    backfill_creata_categories(conn)
+
+
+def _migrate_creata_category_permissions(conn: sqlite3.Connection) -> None:
+    """Agrega de forma idempotente campos y acciones DOC 4 en `role_permissions` para BDs existentes."""
+    role_specs = {
+        "direccion": {
+            "fields": ("base_product_id", "category_pinned", "creata_category"),
+            "actions": ("category_proposal_approve_top_exmae", "category_proposal_confirm"),
+        },
+        "gerente_comercial": {
+            "fields": ("base_product_id", "category_pinned", "creata_category"),
+            "actions": ("category_proposal_confirm",),
+        },
+    }
+    now = now_iso()
+    for role_name, req in role_specs.items():
+        row = conn.execute(
+            "SELECT capabilities_json FROM role_permissions WHERE role = ?",
+            (role_name,),
+        ).fetchone()
+        if not row:
+            continue
+        try:
+            caps = json.loads(row["capabilities_json"] or "{}")
+        except Exception:
+            caps = {}
+        if not isinstance(caps, dict):
+            caps = {}
+        fields = list(caps.get("fields") or [])
+        actions = list(caps.get("actions") or [])
+        changed = False
+        for fld in req["fields"]:
+            if fld not in fields:
+                fields.append(fld)
+                changed = True
+        for act in req["actions"]:
+            if act not in actions:
+                actions.append(act)
+                changed = True
+        if changed:
+            caps["fields"] = sorted(set(fields))
+            caps["actions"] = sorted(set(actions))
+            conn.execute(
+                "UPDATE role_permissions SET capabilities_json = ?, updated_at = ? WHERE role = ?",
+                (json.dumps(caps, ensure_ascii=False), now, role_name),
+            )
+
+
 def init_db(db_path: Optional[str | Path] = None) -> Path:
     """Crea todas las tablas, índices y triggers inalterables de forma idempotente."""
     path = get_db_path(db_path)
@@ -2512,6 +2713,8 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
             conn.execute("ALTER TABLE users ADD COLUMN custom_permissions_json TEXT NOT NULL DEFAULT '{}';")
         if "tour_state_json" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN tour_state_json TEXT NOT NULL DEFAULT '{}';")
+        if "session_version" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;")
         conn.execute("CREATE INDEX IF NOT EXISTS ix_users_lower_alt_email ON users(LOWER(alt_email));")
 
         # Migraciones seguras Paso 2 (`suppliers`, `sales_history`, `products`, `parameters`, `saved_views`)
@@ -2548,10 +2751,12 @@ def init_db(db_path: Optional[str | Path] = None) -> Path:
         pr_cols = {row[1] for row in conn.execute("PRAGMA table_info(products);").fetchall()}
         if pr_cols and "exhibited_and_sold_in_store" not in pr_cols:
             conn.execute("ALTER TABLE products ADD COLUMN exhibited_and_sold_in_store INTEGER;")
+        _migrate_creata_category_schema(conn)
         _migrate_locations_and_exchanges_for_sec14(conn)
         _migrate_purchase_sessions_schema(conn)
         ensure_default_role_permissions(conn)
         _migrate_purchase_sessions_permissions(conn)
+        _migrate_creata_category_permissions(conn)
         ensure_santiago_full_permissions(conn)
         ensure_paso2_defaults(conn)
         _enforce_temp_password_change_flag(conn)

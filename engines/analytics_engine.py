@@ -20,7 +20,7 @@ import sqlite3
 from collections import defaultdict
 from datetime import date
 from itertools import combinations
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from db import rows_to_dicts
 from engines import ParamResolver, get_as_of_date, json_list, parse_date
@@ -655,10 +655,14 @@ def compute_analytics_reports(
             if sp["actual_lead_days_list"]
             else sp["measured_lead_time_days"]
         )
-        ot_pct = round(sp["orders_on_time"] / sp["orders_received"] * 100.0, 1) if sp["orders_received"] > 0 else (
-            0.0 if sp["orders_overdue_open"] > 0 else 100.0
-        )
-        on_time_rates.append(ot_pct)
+        if sp["orders_received"] > 0:
+            ot_pct: Optional[float] = round(sp["orders_on_time"] / sp["orders_received"] * 100.0, 1)
+            on_time_rates.append(ot_pct)
+        elif sp["orders_overdue_open"] > 0:
+            ot_pct = 0.0
+            on_time_rates.append(ot_pct)
+        else:
+            ot_pct = None
         sup_items.append({
             "supplier_id": sp["supplier_id"],
             "supplier_name": sp["supplier_name"],
@@ -674,7 +678,15 @@ def compute_analytics_reports(
             "orders_overdue_90_open": sp["orders_overdue_90_open"],
             "repair_pieces": sp["repair_pieces"],
         })
-    sup_items.sort(key=lambda x: (-x["orders_overdue_90_open"], -x["orders_overdue_open"], x["on_time_pct"]))
+    sup_items.sort(
+        key=lambda x: (
+            -x["orders_overdue_90_open"],
+            -x["orders_overdue_open"],
+            1 if x["on_time_pct"] is None else 0,
+            x["on_time_pct"] if x["on_time_pct"] is not None else 999.0,
+            x["supplier_name"],
+        )
+    )
     tot_over = sum(s["orders_overdue_open"] for s in sup_items)
     tot_over_90 = sum(s["orders_overdue_90_open"] for s in sup_items)
     report_proveedores = {
@@ -728,8 +740,10 @@ def compute_analytics_reports(
                 "edited_by": pl.get("edited_by") or "",
                 "reason": pl.get("line_reason") or "",
             })
+    modified_unique_prods = len({it["product_id"] for it in qual_items if it.get("product_id") in products_by_id})
     exact_match_pct = round(
-        (1.0 - len(qual_items) / max(1, len(products_by_id))) * 100.0, 1
+        max(0.0, min(100.0, (1.0 - modified_unique_prods / max(1, len(products_by_id))) * 100.0)),
+        1,
     )
     report_calidad = {
         "key": "calidad_sugerido",

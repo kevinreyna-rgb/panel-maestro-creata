@@ -15,16 +15,19 @@ from security import (
     ROLE_LABELS,
     ValidationSecurityError,
     authorize_action,
-    can_manage_accounts,
     change_user_password,
+    check_auth_rate_limit,
     check_panel_access,
     get_active_delegations,
     get_role_capabilities_matrix,
     get_user_by_id,
     get_user_by_username,
+    get_user_session_version,
     is_system_owner,
     public_user_view,
     record_audit,
+    record_auth_failure,
+    reset_auth_rate_limit,
     verify_personal_password,
 )
 from seed_data import DEMO_USERS_CREDENTIALS
@@ -124,10 +127,19 @@ def login():
     if not username or not password:
         raise ValidationSecurityError("Ingresa usuario y contraseña.")
 
+    check_auth_rate_limit("login", username)
+
     conn = get_db()
     user = get_user_by_username(conn, username)
-    if not user or int(user.get("active", 0)) != 1 or not verify_personal_password(user, password):
+    if (
+        not user
+        or int(user.get("active", 0)) != 1
+        or not verify_personal_password(user, password, enforce_rate_limit=False)
+    ):
+        record_auth_failure("login", username)
         raise AuthenticationFailedError("Usuario o contraseña incorrectos.")
+
+    reset_auth_rate_limit("login", username)
 
     # Bloqueo estricto para asesor_ventas (403)
     check_panel_access(user, conn=conn)
@@ -136,6 +148,9 @@ def login():
     session["user_id"] = user["id"]
     session["username"] = user["username"]
     session["role"] = user["role"]
+    session_ver = get_user_session_version(user)
+    if session_ver is not None:
+        session["session_version"] = session_ver
     session.permanent = True
 
     record_audit(
@@ -186,6 +201,9 @@ def change_password():
     invalidate_caches()
 
     fresh_user = get_user_by_id(conn, int(user["id"])) or user
+    fresh_sv = get_user_session_version(fresh_user)
+    if fresh_sv is not None:
+        session["session_version"] = fresh_sv
     resp = {
         **result,
         "user": _build_user_payload(conn, fresh_user),
@@ -261,8 +279,6 @@ def list_auth_delegates():
 @auth_required("configuracion")
 def save_auth_delegate():
     """Crea o desactiva un suplente de aprobación con vigencia de fechas (protegido)."""
-    from flask import g
-
     conn = get_db()
     user = g.current_user
     data = request.get_json(silent=True) or {}
@@ -276,19 +292,57 @@ def save_auth_delegate():
 
     delegate_record_id = data.get("id")
     if delegate_record_id and data.get("action") == "deactivate":
+        try:
+            rec_id = int(delegate_record_id)
+        except (TypeError, ValueError) as exc:
+            raise ValidationSecurityError("Identificador de suplencia inválido.") from exc
         existing = conn.execute(
-            "SELECT * FROM approval_delegates WHERE id = ?", (int(delegate_record_id),)
+            "SELECT * FROM approval_delegates WHERE id = ?", (rec_id,)
         ).fetchone()
         if not existing:
             raise ValidationSecurityError("Suplencia no encontrada.")
+
+        existing_delegator = get_user_by_id(conn, int(existing["delegator_user_id"]))
+        actor_is_owner = is_system_owner(user)
+        actor_is_delegator = int(user["id"]) == int(existing["delegator_user_id"])
+        actor_is_creator = (
+            bool(existing["created_by"])
+            and str(existing["created_by"]).strip().lower()
+            == str(user["username"]).strip().lower()
+        )
+        delegator_is_owner = is_system_owner(existing_delegator) if existing_delegator else False
+        existing_scope = existing["scope_role"]
+
+        if existing_scope == "direccion":
+            can_deactivate = (
+                actor_is_owner
+                or actor_is_delegator
+                or (
+                    user["role"] == "direccion"
+                    and actor_is_creator
+                    and not delegator_is_owner
+                )
+            )
+        else:
+            can_deactivate = (
+                actor_is_owner
+                or actor_is_delegator
+                or (user["role"] == "direccion" and not delegator_is_owner)
+                or (actor_is_creator and not delegator_is_owner)
+            )
+        if not can_deactivate:
+            raise PermissionDeniedError(
+                "No tienes permiso para desactivar esta suplencia."
+            )
+
         conn.execute(
-            "UPDATE approval_delegates SET active = 0 WHERE id = ?", (int(delegate_record_id),)
+            "UPDATE approval_delegates SET active = 0 WHERE id = ?", (rec_id,)
         )
         record_audit(
             conn,
             user=user,
             entity_type="approval_delegate",
-            entity_id=int(delegate_record_id),
+            entity_id=rec_id,
             field_name="active",
             old_value="1",
             new_value="0",
@@ -297,27 +351,35 @@ def save_auth_delegate():
         )
         conn.commit()
         invalidate_caches()
-        return jsonify({"ok": True, "id": int(delegate_record_id), "active": False})
+        return jsonify({"ok": True, "id": rec_id, "active": False})
 
-    delegator_user_id = data.get("delegator_user_id") or user["id"]
-    delegate_user_id = data.get("delegate_user_id")
+    raw_delegator_id = data.get("delegator_user_id") or user["id"]
+    raw_delegate_id = data.get("delegate_user_id")
     start_date = (data.get("start_date") or data.get("valid_from") or "").strip()
     end_date = (data.get("end_date") or data.get("valid_to") or "").strip()
     scope_role = (data.get("scope_role") or "").strip()
 
-    if not delegator_user_id or not delegate_user_id or not start_date or not end_date:
+    if not raw_delegator_id or not raw_delegate_id or not start_date or not end_date:
         raise ValidationSecurityError(
             "Faltan datos obligatorios: titular, suplente, fecha de inicio y fecha de fin."
         )
-    if int(delegator_user_id) == int(delegate_user_id):
+    try:
+        delegator_user_id = int(raw_delegator_id)
+        delegate_user_id = int(raw_delegate_id)
+    except (TypeError, ValueError) as exc:
+        raise ValidationSecurityError("Identificadores de titular o suplente inválidos.") from exc
+
+    if delegator_user_id == delegate_user_id:
         raise ValidationSecurityError("El suplente no puede ser el mismo usuario titular.")
     if start_date > end_date:
         raise ValidationSecurityError("La fecha de inicio no puede ser posterior a la fecha de fin.")
 
-    delegator = get_user_by_id(conn, int(delegator_user_id))
-    delegate = get_user_by_id(conn, int(delegate_user_id))
+    delegator = get_user_by_id(conn, delegator_user_id)
+    delegate = get_user_by_id(conn, delegate_user_id)
     if not delegator or not delegate:
         raise ValidationSecurityError("Titular o suplente no encontrado.")
+    if int(delegator.get("active", 0)) != 1 or int(delegate.get("active", 0)) != 1:
+        raise ValidationSecurityError("Titular y suplente deben estar activos.")
     if delegate["role"] == "asesor_ventas":
         raise PermissionDeniedError("Un asesor de ventas no puede ser suplente en el Panel Maestro.")
 
@@ -327,8 +389,26 @@ def save_auth_delegate():
         raise ValidationSecurityError(
             "Solo se pueden configurar suplentes de aprobación para Dirección o Gerente comercial."
         )
-    if not (can_manage_accounts(user) or user["role"] == "administrador" or user["id"] == delegator["id"]):
-        raise PermissionDeniedError("Solo el titular, Dirección o el propietario técnico pueden configurar esta suplencia.")
+    if delegator["role"] != scope_role:
+        raise ValidationSecurityError(
+            "El rol de suplencia debe coincidir con el rol real del titular."
+        )
+
+    actor_is_owner = is_system_owner(user)
+    actor_is_titular = int(user["id"]) == int(delegator["id"])
+    delegator_is_owner = is_system_owner(delegator)
+    if scope_role == "direccion":
+        can_create = actor_is_owner or actor_is_titular
+    else:
+        can_create = (
+            actor_is_owner
+            or actor_is_titular
+            or (user["role"] == "direccion" and not delegator_is_owner)
+        )
+    if not can_create:
+        raise PermissionDeniedError(
+            "Solo el titular, Dirección (para sí o subordinados Gerente comercial) o el propietario técnico pueden configurar esta suplencia."
+        )
 
     cur = conn.execute(
         """
@@ -338,8 +418,8 @@ def save_auth_delegate():
         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
         """,
         (
-            int(delegator_user_id),
-            int(delegate_user_id),
+            delegator_user_id,
+            delegate_user_id,
             scope_role,
             start_date,
             end_date,
@@ -367,8 +447,8 @@ def save_auth_delegate():
             "ok": True,
             "delegate": {
                 "id": new_id,
-                "delegator_user_id": int(delegator_user_id),
-                "delegate_user_id": int(delegate_user_id),
+                "delegator_user_id": delegator_user_id,
+                "delegate_user_id": delegate_user_id,
                 "scope_role": scope_role,
                 "start_date": start_date,
                 "end_date": end_date,

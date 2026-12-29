@@ -44,11 +44,13 @@
         ? p.sales_6m.slice(-3).reduce((acc, m) => acc + (Number(m.units) || 0), 0)
         : (p.avg_monthly_sales !== undefined ? Math.round((Number(p.avg_monthly_sales) || 0) * 3) : null);
 
-      const prodImg = p.photo_product_url
-        ? `<img src="${window.UI.esc(p.photo_product_url)}" alt="${window.UI.esc(p.name)}" width="210" height="130" loading="lazy" decoding="async">`
+      const safeProdUrl = window.UI.safeImgUrl(p.photo_product_url);
+      const safeFinUrl = window.UI.safeImgUrl(p.photo_finish_url);
+      const prodImg = safeProdUrl
+        ? `<img src="${window.UI.esc(safeProdUrl)}" alt="${window.UI.esc(p.name)}" width="210" height="130" loading="lazy" decoding="async" data-fallback="Sin foto">`
         : '<div class="thumb-missing">Sin foto</div>';
-      const finImg = p.photo_finish_url
-        ? `<img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="150" height="130" loading="lazy" decoding="async">`
+      const finImg = safeFinUrl
+        ? `<img src="${window.UI.esc(safeFinUrl)}" alt="Tela o acabado" width="150" height="130" loading="lazy" decoding="async" data-fallback="Sin tela">`
         : '<div class="thumb-missing">Sin tela</div>';
 
       // Leer geometría del ancla antes de escribir el DOM
@@ -73,7 +75,7 @@
           </div>
           <div class="kv-item">
             <div class="kv-label">Por llegar</div>
-            <div class="kv-value num">${window.UI.num(p.incoming_qty, 0)} ${p.next_arrival_date ? `<span class="muted" style="">(${window.UI.esc(p.next_arrival_date)})</span>` : ''}</div>
+            <div class="kv-value num">${window.UI.num(p.incoming_qty, 0)} ${p.next_arrival_date ? `<span class="muted">(${window.UI.esc(p.next_arrival_date)})</span>` : ''}</div>
           </div>
           <div class="kv-item">
             <div class="kv-label">Venta 3 meses</div>
@@ -253,12 +255,18 @@
       const listPriceChanged = Boolean(p.list_price_changed || (histPricesMeta && histPricesMeta.changed));
       const sellThrough = data.sell_through || p.sell_through || null;
       const sem = p.semaphore || {};
+      const ccat = p.creata_category || '';
+      const propCat = p.proposed_category || '';
+      const propStatus = p.proposed_category_status || '';
+      const hasPendingCat = propCat && propCat !== ccat && ['pendiente_comercial', 'pendiente_direccion'].includes(propStatus);
 
       drawer.innerHTML = `
         <div class="drawer-header">
           <div style="min-width:0;">
             <div class="row-gap">
               <strong>${window.UI.esc(p.name || 'Producto')}</strong>
+              ${ccat ? `<span class="pill pill-accent">${window.UI.esc(ccat)}${p.category_pinned ? ' (Fija)' : ''}</span>` : ''}
+              ${hasPendingCat ? `<span class="pill pill-amber">Propuesta: ${window.UI.esc(propCat)}</span>` : ''}
               ${p.is_top ? '<span class="pill pill-top">Top</span>' : ''}
               ${exhReturnFlags.length ? `<span class="pill pill-amber">Estuvo en exhibición (${window.UI.num(exhReturnFlags[0].floor_days || 0, 0)} días en piso)</span>` : ''}
               ${window.UI.semBadge(sem.color, sem.label, sem.icon)}
@@ -274,20 +282,24 @@
 
         <div class="drawer-body">
           <!-- Foto del producto (muestra foto de tela/acabado solo si existe imagen propia) -->
-          <div class="drawer-photos ${p.photo_finish_url ? '' : 'drawer-photos-single'}">
+          ${(() => {
+            const safeDrawerProd = window.UI.safeImgUrl(p.photo_product_url);
+            const safeDrawerFin = window.UI.safeImgUrl(p.photo_finish_url);
+            return `<div class="drawer-photos ${safeDrawerFin ? '' : 'drawer-photos-single'}">
             <div class="drawer-photo-card">
-              ${p.photo_product_url ? `<img src="${window.UI.esc(p.photo_product_url)}" alt="${window.UI.esc(p.name)}" width="340" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto del producto</div>'}
+              ${safeDrawerProd ? `<img src="${window.UI.esc(safeDrawerProd)}" alt="${window.UI.esc(p.name)}" width="340" height="180" loading="lazy" decoding="async">` : '<div style="height:180px;display:flex;align-items:center;justify-content:center;" class="muted">Sin foto del producto</div>'}
               <div class="drawer-photo-caption">Foto del producto</div>
             </div>
             ${
-              p.photo_finish_url
+              safeDrawerFin
                 ? `<div class="drawer-photo-card">
-                    <img src="${window.UI.esc(p.photo_finish_url)}" alt="Tela o acabado" width="220" height="180" loading="lazy" decoding="async">
+                    <img src="${window.UI.esc(safeDrawerFin)}" alt="Tela o acabado" width="220" height="180" loading="lazy" decoding="async">
                     <div class="drawer-photo-caption">Foto de la tela o acabado</div>
                   </div>`
                 : ''
             }
-          </div>
+          </div>`;
+          })()}
 
           <!-- Telas del producto (reubicadas desde el panel principal hacia la ficha) -->
           ${
@@ -301,11 +313,12 @@
                     relatedFabrics.length
                       ? `<div class="fabric-grid">
                           ${relatedFabrics
-                            .map(
-                              (f) => `<div class="fabric-card">
+                            .map((f) => {
+                              const safeFabUrl = window.UI.safeImgUrl(f.photo_url);
+                              return `<div class="fabric-card">
                                 ${
-                                  f.photo_url
-                                    ? `<img class="fabric-thumb" src="${window.UI.esc(f.photo_url)}" alt="${window.UI.esc(f.name)}" width="56" height="56" loading="lazy" decoding="async">`
+                                  safeFabUrl
+                                    ? `<img class="fabric-thumb" src="${window.UI.esc(safeFabUrl)}" alt="${window.UI.esc(f.name)}" width="56" height="56" loading="lazy" decoding="async" data-fallback="Sin foto" data-fallback-class="fabric-thumb fabric-thumb-empty">`
                                     : '<div class="fabric-thumb fabric-thumb-empty">Sin foto</div>'
                                 }
                                 <div class="fabric-card-info">
@@ -319,8 +332,8 @@
                                     }
                                   </div>
                                 </div>
-                              </div>`
-                            )
+                              </div>`;
+                            })
                             .join('')}
                         </div>`
                       : '<div class="muted">Sin tela vinculada</div>'
@@ -335,6 +348,7 @@
               <h4 style="margin:0;">Datos del producto</h4>
               <div class="row-gap">
                 ${canEditSet ? '<button type="button" class="btn btn-xs" id="btn-drawer-set">Editar set modular</button>' : ''}
+                <button type="button" class="btn btn-xs" id="btn-drawer-cat-history">Historial categoría</button>
                 <button type="button" class="btn btn-xs" id="btn-drawer-how">Cómo se calculó</button>
               </div>
             </div>
@@ -399,7 +413,7 @@
                     </div>
                   </div>
                   <p style="margin:0 0 8px;">${window.UI.esc(analysis.full_text || analysis.short_text || '')}</p>
-                  ${analysis.recommended_action ? `<div style=""><strong>Acción sugerida:</strong> ${window.UI.esc(analysis.recommended_action)}</div>` : ''}
+                  ${analysis.recommended_action ? `<div><strong>Acción sugerida:</strong> ${window.UI.esc(analysis.recommended_action)}</div>` : ''}
                   ${
                     canFeedback
                       ? `<div class="row-gap" style="margin-top:10px;">
@@ -673,6 +687,11 @@
         setBtn.addEventListener('click', () => this.openSetModal(p, setNumber));
       }
 
+      const catHistBtn = drawer.querySelector('#btn-drawer-cat-history');
+      if (catHistBtn) {
+        catHistBtn.addEventListener('click', () => this.openCategoryHistoryModal(p));
+      }
+
       const howBtn = drawer.querySelector('#btn-drawer-how');
       if (howBtn) {
         howBtn.addEventListener('click', () => {
@@ -743,6 +762,72 @@
           if (iv) iv.openRequestDateModal(oid, po, () => this.openDrawer(p.id, this.drawerIdList));
         });
       });
+    },
+
+    async openCategoryHistoryModal(p) {
+      const esc = window.UI.esc;
+      try {
+        const res = await window.API.getCategoryHistory(p.id);
+        const hist = Array.isArray(res && res.history) ? res.history : [];
+        const curCat = (res && res.creata_category) || p.creata_category || '—';
+        const curLbl = (res && res.creata_category_label) || curCat;
+        const propCat = res && res.proposed_category;
+        const propSt = (res && res.proposed_category_status) || '';
+        const pinned = Boolean(res && res.category_pinned);
+
+        window.App.openModal({
+          title: `Historial categoría · ${res.name || p.name || p.sku || ''}`,
+          wide: true,
+          bodyHtml: `
+            <div class="kv-grid">
+              <div class="kv-item">
+                <div class="kv-label">Categoría vigente</div>
+                <div class="kv-value">${esc(curCat)} — ${esc(curLbl)}</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-label">Fijada manualmente</div>
+                <div class="kv-value">${pinned ? `Sí (revisión: ${esc(res.category_review_date || '—')})` : 'No'}</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-label">Propuesta actual</div>
+                <div class="kv-value">${propCat ? `${esc(propCat)}${propSt ? ` (${esc(propSt)})` : ''}` : 'Sin propuesta'}</div>
+              </div>
+              <div class="kv-item">
+                <div class="kv-label">Último cambio</div>
+                <div class="kv-value">${esc(res.category_last_changed_at || '—')}</div>
+              </div>
+            </div>
+            ${res.proposed_category_reason ? `<div class="muted">Motivo propuesta: ${esc(res.proposed_category_reason)}</div>` : ''}
+            ${
+              hist.length
+                ? `<div class="data-table-wrap"><table class="data-table">
+                    <thead><tr><th>Fecha</th><th>Anterior</th><th>Nueva</th><th>Propuesto</th><th>Confirmó</th><th>Aprobó</th><th>Origen</th><th>Motivo</th></tr></thead>
+                    <tbody>${hist
+                      .map(
+                        (h) => `<tr>
+                          <td style="white-space:nowrap;">${esc(h.changed_at || h.created_at || '')}</td>
+                          <td><span class="pill">${esc(h.old_category || '—')}</span></td>
+                          <td><span class="pill pill-accent">${esc(h.new_category || '—')}</span></td>
+                          <td>${esc(h.proposed_by || '—')}</td>
+                          <td>${esc(h.confirmed_by || '—')}</td>
+                          <td>${esc(h.approved_by || '—')}</td>
+                          <td>${esc(h.change_source || '—')}</td>
+                          <td>${esc(h.reason || '')}</td>
+                        </tr>`
+                      )
+                      .join('')}</tbody>
+                  </table></div>`
+                : '<div class="empty-state"><div class="empty-state-title">Sin cambios de categoría registrados</div></div>'
+            }
+          `,
+          footerHtml: '<button type="button" class="btn" id="cat-hist-close">Cerrar</button>',
+          onBind: (d) => {
+            d.querySelector('#cat-hist-close').addEventListener('click', () => window.App.closeModal());
+          },
+        });
+      } catch (err) {
+        window.App.toast(err.message || 'No se pudo cargar el historial de categoría.', 'error');
+      }
     },
 
     openSetModal(p, setNumber) {

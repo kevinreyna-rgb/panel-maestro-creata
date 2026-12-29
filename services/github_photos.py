@@ -32,7 +32,7 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
 from dotenv import dotenv_values
@@ -52,6 +52,12 @@ DRIVE_SCAN_TTL_SECONDS = int(os.environ.get("PANEL_MAESTRO_DRIVE_PHOTOS_TTL_SEC"
 DRIVE_READONLY_SCOPE = ["https://www.googleapis.com/auth/drive.readonly"]
 DEFAULT_DRIVE_FOLDER_ID = "1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg"
 DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
+ALLOWED_GOOGLE_HOST_SUFFIXES: Tuple[str, ...] = (
+    "googleapis.com",
+    "googleusercontent.com",
+    "google.com",
+)
 FINISH_STEM_RE = re.compile(
     r"(?:^|[\s_\-])(finish|swatch)(?:$|[\s_\-\d])|(?:[\-_]\s*(?:tela|acabado)\b)|(?:\s+-\s*(?:tela|acabado)\b)|(?:\b(?:tela|acabado)\s*$)",
     re.IGNORECASE,
@@ -82,6 +88,60 @@ PHOTO_PATH_RE = re.compile(
 
 PRODUCT_KIND_PRIORITY: Tuple[str, ...] = ("hero", "ambiente", "view1", "view2", "view3", "view4")
 FINISH_KIND_PRIORITY: Tuple[str, ...] = ("finish",)
+
+
+def is_trusted_google_drive_url(url: str) -> bool:
+    """Valida que `url` sea HTTPS hacia `*.googleapis.com`, `*.googleusercontent.com` o `*.google.com`."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suf or host.endswith(f".{suf}") for suf in ALLOWED_GOOGLE_HOST_SUFFIXES)
+
+
+def _read_response_bounded(resp: Any, max_bytes: int = MAX_DOWNLOAD_BYTES) -> Optional[bytes]:
+    """Lee hasta `max_bytes` de una respuesta HTTP sin cargar payloads excesivos en memoria."""
+    headers = getattr(resp, "headers", None) or {}
+    cl_raw = headers.get("Content-Length") or headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw) > max_bytes:
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    iter_fn = getattr(resp, "iter_content", None)
+    if callable(iter_fn):
+        buf = bytearray()
+        for chunk in iter_fn(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return None
+        if buf:
+            return bytes(buf)
+
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray)):
+        if len(raw_content) > max_bytes:
+            return None
+        return bytes(raw_content)
+    return b""
+
+
+def build_local_api_url(rel_path: str) -> str:
+    encoded = "/".join(quote(part, safe="") for part in str(rel_path or "").replace("\\", "/").split("/"))
+    return f"/api/photos/local/{encoded}"
+
+
+def build_drive_api_url(file_id: str) -> str:
+    return f"/api/photos/drive/{quote(str(file_id or ''), safe='')}"
 
 
 def _safe_dir_exists(path: Optional[Path]) -> bool:
@@ -830,24 +890,37 @@ class GitHubPhotoIndex:
         if page_token:
             params["pageToken"] = page_token
         url = "https://www.googleapis.com/drive/v3/files"
+        if not is_trusted_google_drive_url(url):
+            return {}
         resp = self._http_session.get(
             url,
             headers={"Authorization": f"Bearer {token}"},
             params=params,
             timeout=timeout,
+            stream=True,
         )
-        if resp.status_code == 401:
-            token = self._get_drive_bearer_token(force_refresh=True)
-            if not token:
+        try:
+            if resp.status_code == 401:
+                resp.close()
+                token = self._get_drive_bearer_token(force_refresh=True)
+                if not token:
+                    return {}
+                resp = self._http_session.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params=params,
+                    timeout=timeout,
+                    stream=True,
+                )
+            resp.raise_for_status()
+            body = _read_response_bounded(resp, max_bytes=MAX_DOWNLOAD_BYTES)
+            if not body:
                 return {}
-            resp = self._http_session.get(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                params=params,
-                timeout=timeout,
-            )
-        resp.raise_for_status()
-        return resp.json() if resp.content else {}
+            return json.loads(body.decode("utf-8"))
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def sync_drive_index(self, *, force: bool = False) -> Dict[str, Any]:
         """Indexa recursivamente en RAM `COTIZACION_DRIVE_FOLDER_ID` con scope `drive.readonly`."""
@@ -1058,6 +1131,65 @@ class GitHubPhotoIndex:
             self._drive_lookup_cache[ckey] = pair
             return pair
 
+    def _fetch_drive_url_bounded(
+        self,
+        url: str,
+        *,
+        token: Optional[str],
+        params: Optional[Dict[str, str]] = None,
+        timeout: Tuple[float, float] = (6, 12),
+        max_bytes: int = MAX_DOWNLOAD_BYTES,
+    ) -> Tuple[int, Optional[bytes], str]:
+        """Descarga en RAM validando host Google (`*.googleapis.com`, `*.googleusercontent.com`, `*.google.com`)
+        antes de adjuntar `Authorization: Bearer` (incluyendo redirecciones) y acotando a `max_bytes`.
+        """
+        current_url = str(url or "").strip()
+        current_params = params
+        for _ in range(4):
+            if not is_trusted_google_drive_url(current_url):
+                return 0, None, ""
+            headers: Dict[str, str] = {}
+            if token and is_trusted_google_drive_url(current_url):
+                headers["Authorization"] = f"Bearer {token}"
+            req_kwargs: Dict[str, Any] = {
+                "headers": headers,
+                "timeout": timeout,
+                "stream": True,
+                "allow_redirects": False,
+            }
+            if current_params is not None:
+                req_kwargs["params"] = current_params
+            try:
+                resp = self._http_session.get(current_url, **req_kwargs)
+            except TypeError:
+                req_kwargs.pop("stream", None)
+                req_kwargs.pop("allow_redirects", None)
+                resp = self._http_session.get(current_url, **req_kwargs)
+
+            try:
+                status = int(getattr(resp, "status_code", 0) or 0)
+                rheaders = getattr(resp, "headers", None) or {}
+                if status in (301, 302, 303, 307, 308):
+                    loc = rheaders.get("Location") or rheaders.get("location")
+                    if not loc:
+                        return status, None, ""
+                    next_url = urljoin(current_url, str(loc).strip())
+                    if not is_trusted_google_drive_url(next_url):
+                        return 0, None, ""
+                    current_url = next_url
+                    current_params = None
+                    continue
+                ctype = str(rheaders.get("Content-Type") or rheaders.get("content-type") or "").split(";")[0].strip().lower()
+                if status != 200:
+                    return status, None, ctype
+                data = _read_response_bounded(resp, max_bytes=max_bytes)
+                return status, data, ctype
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return 0, None, ""
+
     def get_drive_thumbnail_bytes(
         self,
         file_id: str,
@@ -1066,7 +1198,8 @@ class GitHubPhotoIndex:
     ) -> Optional[Tuple[bytes, str]]:
         """Obtiene y cachea en RAM una miniatura WebP/JPEG desde Google Drive (`drive.readonly`).
 
-        Valida estrictamente `file_id`, nunca escribe archivos temporales en disco.
+        Valida estrictamente `file_id`, verifica host Google antes de adjuntar `Authorization: Bearer`,
+        limita la descarga a `MAX_DOWNLOAD_BYTES` y nunca escribe archivos temporales en disco.
         """
         fid = (file_id or "").strip()
         if not DRIVE_FILE_ID_RE.match(fid):
@@ -1082,23 +1215,23 @@ class GitHubPhotoIndex:
 
         result: Optional[Tuple[bytes, str]] = None
 
-        # Ruta rápida: usar thumbnailLink de Drive (si existe y está dentro del rango estándar)
-        if entry and entry.thumbnail_url and max_size == THUMBNAIL_MAX_SIZE:
+        # Ruta rápida: usar thumbnailLink de Drive (solo si apunta a un host Google de confianza)
+        if entry and entry.thumbnail_url and max_size == THUMBNAIL_MAX_SIZE and is_trusted_google_drive_url(entry.thumbnail_url):
             for attempt in range(2):
                 token = self._get_drive_bearer_token(force_refresh=(attempt == 1))
                 if not token:
                     break
                 try:
-                    resp = self._http_session.get(
+                    status, thumb_bytes, ctype = self._fetch_drive_url_bounded(
                         entry.thumbnail_url,
-                        headers={"Authorization": f"Bearer {token}"},
+                        token=token,
                         timeout=(6, 12),
+                        max_bytes=MAX_DOWNLOAD_BYTES,
                     )
-                    ctype = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                    if resp.status_code == 200 and resp.content and ctype.startswith("image/"):
-                        result = (resp.content, ctype)
+                    if status == 200 and thumb_bytes and ctype.startswith("image/"):
+                        result = (thumb_bytes, ctype)
                         break
-                    if resp.status_code != 401:
+                    if status != 401:
                         break
                 except requests.RequestException:
                     continue
@@ -1113,16 +1246,17 @@ class GitHubPhotoIndex:
                 if not token:
                     break
                 try:
-                    resp = self._http_session.get(
+                    status, body_bytes, _ = self._fetch_drive_url_bounded(
                         url,
+                        token=token,
                         params=params,
-                        headers={"Authorization": f"Bearer {token}"},
                         timeout=(8, 25),
+                        max_bytes=MAX_DOWNLOAD_BYTES,
                     )
-                    if resp.status_code == 200 and resp.content:
-                        raw_bytes = resp.content
+                    if status == 200 and body_bytes:
+                        raw_bytes = body_bytes
                         break
-                    if resp.status_code not in (401, 500, 502, 503, 504):
+                    if status not in (401, 500, 502, 503, 504):
                         break
                 except requests.RequestException:
                     continue
@@ -1151,6 +1285,8 @@ class GitHubPhotoIndex:
             mcp_finish_keys = len(set(self._mcp_finish_url_by_sku.keys()) | set(self._mcp_finish_drive_by_sku.keys()))
             total_finish_keys = drive_finish_count + gh_tree_finish_keys + mcp_finish_keys
             drive_info = {
+                "enabled": True,
+                "disabled": False,
                 "configured": drive_cfg,
                 "folder_id": drive_folder_id,
                 "primary": True,
@@ -1171,6 +1307,8 @@ class GitHubPhotoIndex:
             }
             primary_source = "google_drive" if drive_cfg else ("local_cotizacion" if local_avail else "github")
             status: Dict[str, Any] = {
+                "enabled": True,
+                "disabled": False,
                 "primary_source": primary_source,
                 "drive_folder_id": drive_folder_id,
                 "repo": f"{self.owner}/{self.repo}",
@@ -1476,7 +1614,12 @@ class GitHubPhotoIndex:
                 return cached
 
         try:
-            raw = resolved.read_bytes()
+            if resolved.stat().st_size > MAX_DOWNLOAD_BYTES:
+                return None
+            with resolved.open("rb") as fh:
+                raw = fh.read(MAX_DOWNLOAD_BYTES + 1)
+            if len(raw) > MAX_DOWNLOAD_BYTES:
+                return None
         except OSError:
             return None
 
@@ -1497,3 +1640,53 @@ _DEFAULT_PHOTO_INDEX = GitHubPhotoIndex()
 
 def get_photo_index() -> GitHubPhotoIndex:
     return _DEFAULT_PHOTO_INDEX
+
+
+def get_drive_service(*args: Any, **kwargs: Any) -> Any:
+    return _DEFAULT_PHOTO_INDEX.get_drive_service(*args, **kwargs)
+
+
+def get_photos_for_product(
+    sku: str = "",
+    *,
+    photo_key: Optional[str] = None,
+    supplier_sku: Optional[str] = None,
+    product_name: str = "",
+    auto_sync: bool = True,
+) -> Dict[str, Any]:
+    return _DEFAULT_PHOTO_INDEX.get_photos_for_product(
+        sku,
+        photo_key=photo_key,
+        supplier_sku=supplier_sku,
+        product_name=product_name,
+        auto_sync=auto_sync,
+    )
+
+
+def get_status(*, not_modified: Optional[bool] = None) -> Dict[str, Any]:
+    return _DEFAULT_PHOTO_INDEX.get_status(not_modified=not_modified)
+
+
+def sync_now(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _DEFAULT_PHOTO_INDEX.sync_now(*args, **kwargs)
+
+
+def load_mcp_photo_references(mcp_catalog: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+    return _DEFAULT_PHOTO_INDEX.load_mcp_photo_references(mcp_catalog)
+
+
+def get_drive_thumbnail_bytes(
+    file_id: str,
+    *,
+    max_size: Tuple[int, int] = THUMBNAIL_MAX_SIZE,
+) -> Optional[Tuple[bytes, str]]:
+    return _DEFAULT_PHOTO_INDEX.get_drive_thumbnail_bytes(file_id, max_size=max_size)
+
+
+def get_local_thumbnail_bytes(
+    rel_path: str,
+    *,
+    max_size: Tuple[int, int] = THUMBNAIL_MAX_SIZE,
+) -> Optional[Tuple[bytes, str]]:
+    return _DEFAULT_PHOTO_INDEX.get_local_thumbnail_bytes(rel_path, max_size=max_size)
+

@@ -26,12 +26,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 import requests
 from dotenv import dotenv_values
 
 SOAP_URL = "https://sistema.smuebleria.com/smuebleriaservice.svc"
-SOAP_READONLY_ACTION = "http://tempuri.org/ISMuebleriaService/ObtenerProductosInventariosSucursalesTodos"
 ALLOWED_SMUEBLERIA_READONLY_OPS = frozenset(
     {
         "ObtenerProductosInventariosSucursalesTodos",
@@ -306,9 +306,9 @@ class SMuebleriaReadOnlyClient:
         if not (url and user and pwd):
             raise RuntimeError("Faltan credenciales de SMueblería (solo lectura).")
 
-        self._session = requests.Session()
-        self._session.headers.update({"User-Agent": "CREATA-Panel-Maestro-RO/1.0"})
-        resp_get = self._session.get(url, timeout=(15, 60))
+        login_sess = requests.Session()
+        login_sess.headers.update({"User-Agent": "CREATA-Panel-Maestro-RO/1.0"})
+        resp_get = login_sess.get(url, timeout=(15, 60))
         resp_get.raise_for_status()
 
         fields: Dict[str, str] = {}
@@ -345,7 +345,7 @@ class SMuebleriaReadOnlyClient:
         fields["BotonValidar.x"] = "15"
         fields["BotonValidar.y"] = "15"
 
-        resp_post = self._session.post(url, data=fields, timeout=(15, 60), allow_redirects=True)
+        resp_post = login_sess.post(url, data=fields, timeout=(15, 60), allow_redirects=True)
         resp_post.raise_for_status()
 
         match = re.search(r'name=["\']InitParams["\']\s+value=["\']([^"\']+)["\']', resp_post.text, re.I)
@@ -358,6 +358,7 @@ class SMuebleriaReadOnlyClient:
         if not token:
             raise RuntimeError("Sesión SMueblería sin token válido.")
 
+        self._session = login_sess
         self._token = token
         self._user_id = uid
         self._token_ts = time.monotonic()
@@ -369,6 +370,20 @@ class SMuebleriaReadOnlyClient:
             if force_refresh or not self._token or expired:
                 return self._login()
             return self._token, self._user_id
+
+    def _refresh_token_if_stale(self, failed_token: str) -> Tuple[str, str]:
+        """Refresca el token bajo lock evitando estampida de logins concurrentes en ThreadPoolExecutor."""
+        with self._lock:
+            expired = (time.monotonic() - self._token_ts) >= TOKEN_TTL_SECONDS
+            if not self._token or expired or self._token == failed_token:
+                return self._login()
+            return self._token, self._user_id
+
+    def _snapshot_cookies_and_headers(self) -> Tuple[Dict[str, str], Dict[str, str]]:
+        with self._lock:
+            cookies = dict(self._session.cookies.get_dict())
+            headers = dict(self._session.headers)
+        return cookies, headers
 
     @staticmethod
     def _build_readonly_envelope(op_name: str, body_inner_xml: str) -> bytes:
@@ -395,17 +410,18 @@ class SMuebleriaReadOnlyClient:
     def _call_readonly_op(self, op_name: str, body_inner_xml: str, *, timeout: Tuple[int, int] = (10, 60)) -> requests.Response:
         """Ejecuta exclusivamente operaciones SOAP de la lista blanca de SOLO LECTURA."""
         payload = self._build_readonly_envelope(op_name, body_inner_xml)
-        return self._session.post(
-            SOAP_URL,
-            data=payload,
-            headers={"Content-Type": "application/soap+xml; charset=utf-8"},
-            timeout=timeout,
-        )
+        with self._lock:
+            return self._session.post(
+                SOAP_URL,
+                data=payload,
+                headers={"Content-Type": "application/soap+xml; charset=utf-8"},
+                timeout=timeout,
+            )
 
     def _call_readonly_soap(self, token: str, uid: str) -> requests.Response:
         body = (
-            f"<ClaveServicio>{token}</ClaveServicio>"
-            f"<IdUsuario>{uid}</IdUsuario>"
+            f"<ClaveServicio>{xml_escape(str(token))}</ClaveServicio>"
+            f"<IdUsuario>{xml_escape(str(uid))}</IdUsuario>"
             "<Filtro></Filtro>"
         )
         return self._call_readonly_op("ObtenerProductosInventariosSucursalesTodos", body, timeout=(10, 45))
@@ -414,7 +430,7 @@ class SMuebleriaReadOnlyClient:
         token, uid = self._get_token()
         resp = self._call_readonly_op(op_name, body_builder(token, uid), timeout=timeout)
         if resp.status_code != 200 or b":Fault>" in resp.content or b"<Fault>" in resp.content:
-            token, uid = self._get_token(force_refresh=True)
+            token, uid = self._refresh_token_if_stale(token)
             resp = self._call_readonly_op(op_name, body_builder(token, uid), timeout=timeout)
         resp.raise_for_status()
         return resp
@@ -427,8 +443,8 @@ class SMuebleriaReadOnlyClient:
         resp = self._execute_readonly_with_retry(
             "ObtenerReporteListaPrecios",
             lambda token, uid: (
-                f"<ClaveServicio>{token}</ClaveServicio>"
-                f"<IdUsuario>{uid}</IdUsuario>"
+                f"<ClaveServicio>{xml_escape(str(token))}</ClaveServicio>"
+                f"<IdUsuario>{xml_escape(str(uid))}</IdUsuario>"
                 "<Proveedor></Proveedor><TipoMueble></TipoMueble>"
                 "<Modelo></Modelo><Producto></Producto><Sucursal></Sucursal>"
             ),
@@ -496,17 +512,29 @@ class SMuebleriaReadOnlyClient:
             chunks.append((cur, nxt))
             cur = nxt + timedelta(days=1)
 
-        token, uid = self._get_token()
+        self._get_token()
         non_sale_order_types = {"PRESTAMOS", "ELIMINACION POR AJUSTE"}
+        worker_tls = threading.local()
+
+        def _get_worker_session() -> requests.Session:
+            ws = getattr(worker_tls, "session", None)
+            if ws is None:
+                ws = requests.Session()
+                worker_tls.session = ws
+            cookies, base_headers = self._snapshot_cookies_and_headers()
+            ws.headers.update(base_headers)
+            if cookies:
+                ws.cookies.update(cookies)
+            return ws
 
         def _fetch_one_chunk(c_start: date, c_end: date) -> Tuple[List[Dict[str, Any]], int, int, int, int, int]:
-            s_iso = f"{c_start.strftime('%Y-%m-%d')}T00:00:00"
-            e_iso = f"{c_end.strftime('%Y-%m-%d')}T23:59:59"
+            s_iso = xml_escape(f"{c_start.strftime('%Y-%m-%d')}T00:00:00")
+            e_iso = xml_escape(f"{c_end.strftime('%Y-%m-%d')}T23:59:59")
 
             def _do_post(tok: str, u_id: str) -> requests.Response:
                 body = (
-                    f"<ClaveServicio>{tok}</ClaveServicio>"
-                    f"<IdUsuario>{u_id}</IdUsuario>"
+                    f"<ClaveServicio>{xml_escape(str(tok))}</ClaveServicio>"
+                    f"<IdUsuario>{xml_escape(str(u_id))}</IdUsuario>"
                     "<Proveedor></Proveedor><TipoMueble></TipoMueble><Modelo></Modelo>"
                     "<Producto></Producto><Empleado></Empleado><Cliente></Cliente>"
                     "<EstatusVenta></EstatusVenta>"
@@ -514,7 +542,8 @@ class SMuebleriaReadOnlyClient:
                     "<IdVenta></IdVenta><Facturado></Facturado><TipoVenta></TipoVenta><Sucursal></Sucursal>"
                 )
                 payload = self._build_readonly_envelope("ObtenerReporteProductosVentas", body)
-                return requests.post(
+                ws = _get_worker_session()
+                return ws.post(
                     SOAP_URL,
                     data=payload,
                     headers={
@@ -524,9 +553,10 @@ class SMuebleriaReadOnlyClient:
                     timeout=(10, 90),
                 )
 
-            resp = _do_post(token, uid)
+            cur_tok, cur_uid = self._get_token()
+            resp = _do_post(cur_tok, cur_uid)
             if resp.status_code != 200 or b":Fault>" in resp.content or b"<Fault>" in resp.content:
-                refreshed_tok, refreshed_uid = self._get_token(force_refresh=True)
+                refreshed_tok, refreshed_uid = self._refresh_token_if_stale(cur_tok)
                 resp = _do_post(refreshed_tok, refreshed_uid)
             resp.raise_for_status()
 

@@ -49,7 +49,11 @@
           if (!cachedAn) throw err;
           return null;
         }),
-        window.API.getPeaks('peaks').catch(() => null),
+        window.API.getPeaks('peaks').catch((err) => {
+          if (window.API.isAbortError(err)) return null;
+          window.App.toast(err.message || 'No se pudieron cargar los picos de venta.', 'error');
+          return null;
+        }),
       ]);
       if (navToken && !window.App.isCurrentNav(navToken)) return;
       if (analyticsRes) this.state.data = analyticsRes;

@@ -771,6 +771,7 @@ input:focus, select:focus, textarea:focus {
   border-bottom: 1px solid var(--border);
   margin-bottom: 14px;
   overflow-x: auto;
+  flex-shrink: 0;
 }
 
 .tab-btn {
@@ -1743,7 +1744,11 @@ input:focus, select:focus, textarea:focus {
 }
 
 .modal-dialog.modal-wide {
-  max-width: 820px;
+  max-width: min(1080px, calc(100vw - 32px));
+}
+
+a.btn {
+  text-decoration: none;
 }
 
 .modal-header {
@@ -2113,7 +2118,9 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .topbar-help-btn {
@@ -2596,3 +2603,22 @@ h2, h3, h4 { font-size: var(--fs-subtitle); font-weight: 600; line-height: 1.35;
     padding: 10px 12px;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar,
+  .main-area,
+  .action-card,
+  .progress-fill,
+  .cell-editable .edit-hint {
+    transition: none;
+  }
+
+  .action-card:hover {
+    transform: none;
+  }
+
+  .skeleton-block {
+    animation: none;
+  }
+}
+

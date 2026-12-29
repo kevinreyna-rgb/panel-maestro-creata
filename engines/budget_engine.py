@@ -21,7 +21,6 @@ Implementa:
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
@@ -32,6 +31,7 @@ from engines import (
     ParamResolver,
     compute_product_costs,
     get_as_of_date,
+    is_store_warehouse_reliable,
     parse_date,
     shift_year_month,
     ym_str,
@@ -116,8 +116,12 @@ def compute_category_budgets(
 
     stores = sd.get("stores") if "stores" in sd else rows_to_dicts(conn.execute("SELECT * FROM stores WHERE active = 1").fetchall())
     stores_by_code = {s["code"]: s for s in stores}
+    store_wh_reliable: Dict[int, bool] = {
+        int(s["id"]): is_store_warehouse_reliable(params, s.get("code")) for s in stores
+    }
     locations = sd.get("locations") if "locations" in sd else rows_to_dicts(conn.execute("SELECT * FROM locations WHERE active = 1").fetchall())
     loc_type_by_id = {l["id"]: l["location_type"] for l in locations}
+    loc_store_by_id = {l["id"]: l.get("store_id") for l in locations}
     suppliers = sd.get("suppliers") if "suppliers" in sd else {s["id"]: s for s in rows_to_dicts(conn.execute("SELECT * FROM suppliers").fetchall())}
     products = sd.get("products") if "products" in sd else rows_to_dicts(conn.execute("SELECT * FROM products WHERE archived = 0").fetchall())
     products_by_id = sd.get("products_by_id") if "products_by_id" in sd else {p["id"]: p for p in products}
@@ -136,7 +140,7 @@ def compute_category_budgets(
         sup = suppliers.get(p["supplier_id"], {"origin": "nacional", "name": ""})
         landed_by_prod[p["id"]] = compute_product_costs(p, sup, params)["landed_cost"]
 
-    # Paso A (CEDIS + Rezagados disponible) y Paso B (Bodega tiendas disponible; Piso NO cuenta)
+    # Paso A (CEDIS + Rezagados disponible) y Paso B (Bodega tiendas confiable disponible; Piso y bodega no confiable = exhibición, NO cuentan)
     step_a_by_cat: Dict[str, float] = defaultdict(float)
     step_b_by_cat: Dict[str, float] = defaultdict(float)
     for inv in inv_rows:
@@ -152,7 +156,9 @@ def compute_category_budgets(
         if ltype in ("cedis", "rezagados"):
             step_a_by_cat[cat] += val_cost
         elif ltype == "store_warehouse":
-            step_b_by_cat[cat] += val_cost
+            sid_loc = loc_store_by_id.get(inv["location_id"])
+            if sid_loc is not None and store_wh_reliable.get(int(sid_loc), False):
+                step_b_by_cat[cat] += val_cost
 
     # Paso C (Por llegar para inventario, respetando D2)
     exclude_90_enabled = bool(params("exclude_po_overdue_enabled"))
@@ -207,9 +213,9 @@ def compute_category_budgets(
 
         offsets = params("budget_period_offset_months", category=cat) or [3, 4]
         # PM p. 29: meses 3 y 4 después del mes del pedido (pedido dic = mes 1 -> feb = +2, mar = +3)
-        bud_month_deltas = [max(1, int(o) - 1) for o in offsets]
-        first_bud_delta = min(bud_month_deltas)
-        wait_month_deltas = list(range(1, first_bud_delta)) if first_bud_delta > 1 else [1]
+        bud_month_deltas = sorted({max(0, int(o) - 1) for o in offsets}) or [2, 3]
+        first_bud_delta = bud_month_deltas[0]
+        wait_month_deltas = list(range(1, first_bud_delta))
 
         wait_yms = [ym_str(*shift_year_month(as_of.year, as_of.month, d)) for d in wait_month_deltas]
         bud_yms = [ym_str(*shift_year_month(as_of.year, as_of.month, d)) for d in bud_month_deltas]
@@ -316,8 +322,6 @@ def apply_budget_cap(
 
     Modifica `replenishment_by_prod` y actualiza `current_order_cost` / `used_pct` en `budgets_by_cat`.
     """
-    amber_pct = float(params("semaphore_budget_amber_pct"))
-
     # Pre-agrupar todos los productos por categoría (O(N) en vez de O(N * C))
     all_pids_by_cat: Dict[str, List[int]] = defaultdict(list)
     lines_by_cat: Dict[str, List[int]] = defaultdict(list)
@@ -422,15 +426,17 @@ def apply_budget_cap(
 
         committed = float(bcat["committed"])
         gross_cap = float(bcat["gross_cap"])
+        avail_val = float(bcat["available"])
         used_cost = round(committed + manual_order_cost, 2)
-        used_pct = round((used_cost / gross_cap * 100.0), 1) if gross_cap > 0 else (100.0 if used_cost > 0 or bcat["available"] < 0 else 0.0)
-        rem_after = round(float(bcat["available"]) - manual_order_cost, 2)
+        used_pct = round((used_cost / gross_cap * 100.0), 1) if gross_cap > 0 else (100.0 if used_cost > 0 or avail_val < 0 else 0.0)
+        rem_after = round(avail_val - manual_order_cost, 2)
+        cat_amber_pct = float(params("semaphore_budget_amber_pct", category=cat))
 
-        if rem_after < 0 or used_pct > 100.0:
+        if avail_val < 0 or rem_after < 0 or used_pct > 100.0:
             sem_color = "rojo"
             sem_label = "Excedido"
             sem_action = "Ver lista de liberación"
-        elif used_pct >= amber_pct:
+        elif used_pct >= cat_amber_pct:
             sem_color = "ámbar"
             sem_label = f"{used_pct:.0f}% usado"
             sem_action = None
@@ -676,7 +682,7 @@ def compute_payment_calendar(
             if cred_pct > 0:
                 if trigger == "dia_28_mes" or "día 28" in event_lbl or "dia 28" in event_lbl:
                     op_ref = arrival_dt if arrival_dt >= order_dt else order_dt
-                    base_c = date(op_ref.year, op_ref.month, min(28, 28))
+                    base_c = date(op_ref.year, op_ref.month, 28)
                 elif trigger in ("orden", "factura") or "factura" in event_lbl:
                     base_c = order_dt
                 elif trigger in ("embarque", "produccion_terminada") or "fletera" in event_lbl or "producción" in event_lbl:

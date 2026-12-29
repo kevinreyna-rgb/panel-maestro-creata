@@ -177,7 +177,7 @@ class TestEnginesAndRules(unittest.TestCase):
         clock = self.base_result["discounts"]["rezagado_clock"]
         self.assertGreater(len(clock), 0, "Debe haber al menos un producto en Reloj de rezagados")
         for item in clock:
-            self.assertIn(int(item.get("clock_discount_pct") or 0), {40, 45, 50, 55, 60})
+            self.assertIn(int(item.get("clock_discount_pct") or 0), {30, 35, 40, 45, 50, 55, 60})
 
     def test_budget_simulator_and_parameter_preview_do_not_mutate_db(self) -> None:
         """PM Sec. 7.3 y 7.7: Simulador y vista previa de parámetros corren en memoria sin alterar BD."""

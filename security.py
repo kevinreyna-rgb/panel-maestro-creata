@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
@@ -90,6 +91,146 @@ class ValidationSecurityError(SecurityError):
 
     def __init__(self, message: str = "Motivo obligatorio de una línea."):
         super().__init__(message, status_code=400, code="validation_error")
+
+
+class RateLimitExceededError(SecurityError):
+    status_code = 429
+
+    def __init__(
+        self,
+        message: str = "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.",
+    ):
+        super().__init__(message, status_code=429, code="rate_limit_exceeded")
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting en memoria thread-safe (por IP + usuario)
+# ---------------------------------------------------------------------------
+
+AUTH_RATE_LIMIT_MAX_FAILURES = 10
+AUTH_RATE_LIMIT_WINDOW_SECONDS = 300.0
+_AUTH_RATE_LIMIT_MAX_KEYS = 4096
+
+
+class _InMemoryAuthRateLimiter:
+    """Limita intentos fallidos por `(scope, ip, usuario)` usando ventana deslizante thread-safe."""
+
+    def __init__(
+        self,
+        max_failures: int = AUTH_RATE_LIMIT_MAX_FAILURES,
+        window_seconds: float = AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    ) -> None:
+        self._max_failures = max_failures
+        self._window = window_seconds
+        self._lock = threading.Lock()
+        self._failures: Dict[Tuple[str, str, str], List[float]] = {}
+
+    def _make_key(self, scope: str, ip: str, identifier: str) -> Tuple[str, str, str]:
+        return (
+            (scope or "auth").strip().lower(),
+            (ip or "unknown").strip(),
+            (identifier or "").strip().lower(),
+        )
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._window
+        stale = []
+        for k, timestamps in self._failures.items():
+            kept = [t for t in timestamps if t > cutoff]
+            if kept:
+                self._failures[k] = kept
+            else:
+                stale.append(k)
+        for k in stale:
+            self._failures.pop(k, None)
+
+    def check(self, scope: str, ip: str, identifier: str) -> None:
+        key = self._make_key(scope, ip, identifier)
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - self._window
+            kept = [t for t in self._failures.get(key, ()) if t > cutoff]
+            if kept:
+                self._failures[key] = kept
+            else:
+                self._failures.pop(key, None)
+            if len(kept) >= self._max_failures:
+                raise RateLimitExceededError(
+                    "Demasiados intentos fallidos. Espera 5 minutos antes de volver a intentar."
+                )
+
+    def record_failure(self, scope: str, ip: str, identifier: str) -> int:
+        key = self._make_key(scope, ip, identifier)
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) >= _AUTH_RATE_LIMIT_MAX_KEYS:
+                self._prune_locked(now)
+            cutoff = now - self._window
+            kept = [t for t in self._failures.get(key, ()) if t > cutoff]
+            kept.append(now)
+            self._failures[key] = kept
+            return len(kept)
+
+    def reset(self, scope: str, ip: str, identifier: str) -> None:
+        key = self._make_key(scope, ip, identifier)
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
+_AUTH_RATE_LIMITER = _InMemoryAuthRateLimiter()
+
+
+def _get_client_ip_for_rate_limit(explicit_ip: Optional[str] = None) -> str:
+    if explicit_ip:
+        return str(explicit_ip).strip()
+    try:
+        from flask import has_request_context, request
+
+        if has_request_context():
+            return (request.remote_addr or "unknown").strip()
+    except Exception:
+        pass
+    return "local"
+
+
+def check_auth_rate_limit(scope: str, identifier: str, *, ip: Optional[str] = None) -> None:
+    """Lanza `RateLimitExceededError` (429) si `(scope, ip, identifier)` alcanzó el límite de fallos."""
+    _AUTH_RATE_LIMITER.check(scope, _get_client_ip_for_rate_limit(ip), identifier)
+
+
+def record_auth_failure(scope: str, identifier: str, *, ip: Optional[str] = None) -> int:
+    """Registra un intento fallido de autenticación o contraseña protegida."""
+    return _AUTH_RATE_LIMITER.record_failure(scope, _get_client_ip_for_rate_limit(ip), identifier)
+
+
+def reset_auth_rate_limit(scope: str, identifier: str, *, ip: Optional[str] = None) -> None:
+    """Limpia el contador de fallos tras una verificación exitosa."""
+    _AUTH_RATE_LIMITER.reset(scope, _get_client_ip_for_rate_limit(ip), identifier)
+
+
+def clear_auth_rate_limits() -> None:
+    """Limpia todos los contadores en memoria (útil en pruebas)."""
+    _AUTH_RATE_LIMITER.clear_all()
+
+
+def _resolve_optional_conn(conn: Optional[sqlite3.Connection]) -> Optional[sqlite3.Connection]:
+    """Obtiene la conexión SQLite del request Flask activo si el caller no pasó `conn`."""
+    if conn is not None:
+        return conn
+    try:
+        from flask import g, has_request_context
+
+        if has_request_context():
+            g_conn = getattr(g, "_panel_db_conn", None)
+            if g_conn is not None:
+                return g_conn
+    except Exception:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -818,6 +959,11 @@ def _resolve_effective_user_permissions(
 
     hide_fin = True if role == "gerente_tienda" else bool(caps.get("hide_financials", False))
     own_store = True if role == "gerente_tienda" else bool(caps.get("own_store_only", False))
+    if role != "gerente_tienda":
+        if isinstance(custom.get("hide_financials"), bool):
+            hide_fin = custom["hide_financials"]
+        if isinstance(custom.get("own_store_only"), bool):
+            own_store = custom["own_store_only"]
 
     return {
         "spaces": spaces,
@@ -831,20 +977,90 @@ def _resolve_effective_user_permissions(
 
 
 # ---------------------------------------------------------------------------
-# Contraseñas (PBKDF2 vía werkzeug.security)
+# Contraseñas (PBKDF2 vía werkzeug.security) y helpers de `session_version` (Fase 2)
 # ---------------------------------------------------------------------------
+
+def get_user_session_version(user: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Devuelve `users.session_version` si la columna existe; None (no-op) mientras no esté migrada."""
+    if not user or "session_version" not in user or user.get("session_version") is None:
+        return None
+    try:
+        return int(user["session_version"])
+    except (TypeError, ValueError):
+        return None
+
+
+def is_session_version_valid(user: Optional[Dict[str, Any]], session_version: Any) -> bool:
+    """Valida la versión de sesión contra `users.session_version` (no-op True si la columna no existe aún)."""
+    current_ver = get_user_session_version(user)
+    if current_ver is None:
+        return True
+    if session_version is None:
+        return False
+    try:
+        return int(session_version) == current_ver
+    except (TypeError, ValueError):
+        return False
+
+
+def _users_has_session_version_column(conn: sqlite3.Connection) -> bool:
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        return "session_version" in cols
+    except sqlite3.Error:
+        return False
+
+
+def bump_user_session_version(conn: sqlite3.Connection, user_id: int) -> Optional[int]:
+    """Incrementa `users.session_version` si la columna existe (no-op seguro si aún no existe en BD)."""
+    if not _users_has_session_version_column(conn):
+        return None
+    conn.execute(
+        "UPDATE users SET session_version = COALESCE(session_version, 1) + 1 WHERE id = ?",
+        (int(user_id),),
+    )
+    row = conn.execute(
+        "SELECT session_version FROM users WHERE id = ?",
+        (int(user_id),),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def bump_role_session_version(conn: sqlite3.Connection, role: str) -> int:
+    """Incrementa `users.session_version` para todos los usuarios de un rol si la columna existe."""
+    if not _users_has_session_version_column(conn):
+        return 0
+    cur = conn.execute(
+        "UPDATE users SET session_version = COALESCE(session_version, 1) + 1 WHERE role = ?",
+        (role,),
+    )
+    return int(cur.rowcount or 0)
+
 
 def hash_password(plain_password: str) -> str:
     return generate_password_hash(plain_password, method="pbkdf2:sha256", salt_length=16)
 
 
-def verify_personal_password(user: Dict[str, Any], plain_password: Optional[str]) -> bool:
-    if not user or not plain_password:
+def verify_personal_password(
+    user: Dict[str, Any],
+    plain_password: Optional[str],
+    *,
+    enforce_rate_limit: bool = True,
+) -> bool:
+    if not user:
         return False
+    identifier = str(user.get("username") or user.get("id") or "").strip().lower()
+    if enforce_rate_limit and identifier:
+        check_auth_rate_limit("protected_password", identifier)
+
     stored_hash = user.get("password_hash") or ""
-    if not stored_hash:
-        return False
-    return check_password_hash(stored_hash, str(plain_password))
+    ok = bool(plain_password) and bool(stored_hash) and check_password_hash(stored_hash, str(plain_password))
+    if enforce_rate_limit and identifier:
+        if ok:
+            reset_auth_rate_limit("protected_password", identifier)
+        else:
+            record_auth_failure("protected_password", identifier)
+    return ok
 
 
 def change_user_password(
@@ -876,6 +1092,7 @@ def change_user_password(
         "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
         (new_hash, int(user["id"])),
     )
+    bump_user_session_version(conn, int(user["id"]))
     record_audit(
         conn,
         user=user,
@@ -1005,34 +1222,6 @@ def get_active_delegations(
     return [dict(r) for r in rows]
 
 
-def resolve_effective_authority(
-    conn: sqlite3.Connection,
-    user: Dict[str, Any],
-    allowed_roles: Set[str],
-    delegable_from: Optional[str] = None,
-    as_of_date: Optional[str] = None,
-    *,
-    active_delegations: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[bool, Optional[str]]:
-    """Determina si el usuario tiene permiso directo o por suplencia vigente.
-
-    Retorna `(autorizado, on_behalf_of_username)`.
-    """
-    check_panel_access(user)
-    if user["role"] in allowed_roles:
-        return True, None
-    if delegable_from and delegable_from in allowed_roles:
-        delegations = (
-            active_delegations
-            if active_delegations is not None
-            else get_active_delegations(conn, user["id"], as_of_date=as_of_date)
-        )
-        for d in delegations:
-            if d["scope_role"] == delegable_from:
-                return True, d["delegator_username"]
-    return False, None
-
-
 # ---------------------------------------------------------------------------
 # Verificaciones estrictas de acceso
 # ---------------------------------------------------------------------------
@@ -1060,10 +1249,16 @@ def check_space_access(user: Dict[str, Any], space: str, conn: Optional[sqlite3.
         )
 
 
-def check_store_scope(user: Dict[str, Any], target_store_id: int) -> None:
-    """Si el usuario es `gerente_tienda`, exige que la operación sea sobre su propia tienda."""
-    check_panel_access(user)
-    if user["role"] == "gerente_tienda":
+def check_store_scope(
+    user: Dict[str, Any],
+    target_store_id: int,
+    conn: Optional[sqlite3.Connection] = None,
+) -> None:
+    """Si el usuario es `gerente_tienda` o su rol tiene `own_store_only`, exige operar sobre su propia tienda."""
+    resolved_conn = _resolve_optional_conn(conn)
+    check_panel_access(user, conn=resolved_conn)
+    eff = _resolve_effective_user_permissions(user, conn=resolved_conn)
+    if user.get("role") == "gerente_tienda" or eff.get("own_store_only"):
         if not user.get("store_id") or int(user["store_id"]) != int(target_store_id):
             raise PermissionDeniedError(
                 "Solo puedes consultar y operar sobre tu propia tienda."
@@ -1107,13 +1302,14 @@ def get_field_access_for_user(
 ) -> Dict[str, Any]:
     """Indica si una celda es bloqueada, editable normal, protegida o solo lectura para este usuario."""
     check_panel_access(user, conn=conn)
+    eff = _resolve_effective_user_permissions(user, conn=conn)
+    is_visible = not (eff.get("hide_financials") and _is_forbidden_financial_key(field_name))
     if field_name in LOCKED_FIELDS:
-        return {"editable": False, "level": "bloqueada", "requires_password": False}
+        return {"editable": False, "level": "bloqueada", "requires_password": False, "visible": is_visible}
     spec = FIELD_PERMISSIONS.get(field_name)
     if not spec:
-        return {"editable": False, "level": "solo_lectura", "requires_password": False}
+        return {"editable": False, "level": "solo_lectura", "requires_password": False, "visible": is_visible}
 
-    eff = _resolve_effective_user_permissions(user, conn=conn)
     if field_name in eff["fields"]:
         ok, on_behalf = True, None
     else:
@@ -1125,14 +1321,15 @@ def get_field_access_for_user(
             spec.get("delegable_from"),
             active_delegations=active_delegations,
         )
-    if not ok:
-        return {"editable": False, "level": "solo_lectura", "requires_password": False}
+    if not ok or not is_visible:
+        return {"editable": False, "level": "solo_lectura", "requires_password": False, "visible": is_visible}
     level = spec["level"]
     return {
         "editable": True,
         "level": level,
         "requires_password": level == "protegida",
         "on_behalf_of": on_behalf,
+        "visible": True,
     }
 
 
@@ -1301,7 +1498,7 @@ def authorize_action(
         )
 
     if target_store_id is not None:
-        check_store_scope(user, target_store_id)
+        check_store_scope(user, target_store_id, conn=conn)
 
     cleaned_reason = (reason or "").strip()
     if spec["protected"]:
@@ -1637,6 +1834,9 @@ _FAST_TEXT_TRIGGER_RE = re.compile(
 )
 
 
+_STORE_ONLY_FORBIDDEN_KEYS: FrozenSet[str] = frozenset({"best_store_name"})
+
+
 @functools.lru_cache(maxsize=2048)
 def _is_forbidden_key(key: str) -> bool:
     k_low = key.lower()
@@ -1646,6 +1846,14 @@ def _is_forbidden_key(key: str) -> bool:
         if tok in k_low:
             return True
     return False
+
+
+@functools.lru_cache(maxsize=2048)
+def _is_forbidden_financial_key(key: str) -> bool:
+    k_low = key.lower()
+    if k_low in _STORE_ONLY_FORBIDDEN_KEYS:
+        return False
+    return _is_forbidden_key(k_low)
 
 
 @functools.lru_cache(maxsize=32)
@@ -1665,21 +1873,30 @@ def _get_store_text_patterns(own_store_name: str) -> Tuple[Tuple[re.Pattern, re.
     return tuple(patterns)
 
 
-def _sanitize_text_for_store_manager(text: str, own_store_name: Optional[str]) -> str:
-    """Elimina cláusulas de margen/costo/presupuesto y menciones a otras tiendas."""
+def _sanitize_text_for_user(
+    text: str,
+    own_store_name: Optional[str],
+    *,
+    hide_financials: bool = True,
+    own_store_only: bool = True,
+) -> str:
+    """Elimina cláusulas de margen/costo/presupuesto y/o menciones a otras tiendas según capacidades."""
     if not text or not _FAST_TEXT_TRIGGER_RE.search(text):
         return text
 
-    out = _PAREN_FIN_CLAUSE_RE.sub("", text)
-    out = _FIN_MARGIN_OUTSIDE_RE.sub("", out)
-    out = _SOBRE_COSTO_RE.sub("", out)
-    out = _COSTO_PREFIX_RE.sub("", out)
-    out = _COSTO_SUFFIX_RE.sub("", out)
-    out = _COSTO_WORD_RE.sub("dato maestro", out)
+    out = text
+    if hide_financials:
+        out = _PAREN_FIN_CLAUSE_RE.sub("", out)
+        out = _FIN_MARGIN_OUTSIDE_RE.sub("", out)
+        out = _SOBRE_COSTO_RE.sub("", out)
+        out = _COSTO_PREFIX_RE.sub("", out)
+        out = _COSTO_SUFFIX_RE.sub("", out)
+        out = _COSTO_WORD_RE.sub("dato maestro", out)
 
-    for sales_re, name_re in _get_store_text_patterns(own_store_name or ""):
-        out = sales_re.sub("; con rotación activa en otra sucursal", out)
-        out = name_re.sub("otra sucursal", out)
+    if own_store_only:
+        for sales_re, name_re in _get_store_text_patterns(own_store_name or ""):
+            out = sales_re.sub("; con rotación activa en otra sucursal", out)
+            out = name_re.sub("otra sucursal", out)
 
     out = _SPACE_PUNCT_RE.sub(r"\1", out)
     out = _MULTI_SPACE_RE.sub(" ", out).strip()
@@ -1688,12 +1905,12 @@ def _sanitize_text_for_store_manager(text: str, own_store_name: Optional[str]) -
 
 def _store_matches_fast(
     key_or_item: Any,
-    store_id: int,
+    store_id: Optional[int],
     store_code_low: Optional[str],
     store_name_low: Optional[str],
     allowed_tokens: FrozenSet[str],
 ) -> bool:
-    """True si la clave o dict pertenece a la tienda del gerente o a CEDIS."""
+    """True si la clave o dict pertenece a la tienda del usuario o a CEDIS."""
     if isinstance(key_or_item, dict):
         loc_type = key_or_item.get("location_type")
         if loc_type == "cedis":
@@ -1703,7 +1920,7 @@ def _store_matches_fast(
             return True
         sid = key_or_item.get("store_id")
         if sid is not None:
-            return int(sid) == store_id
+            return store_id is not None and int(sid) == store_id
         for k in ("store_code", "code", "store_name", "name", "location_name"):
             v = key_or_item.get(k)
             if v:
@@ -1728,31 +1945,28 @@ def _store_matches_fast(
     return False
 
 
-def _store_matches(key_or_item: Any, store_id: int, store_code: Optional[str], store_name: Optional[str]) -> bool:
-    """Wrapper compatible hacia atrás sobre `_store_matches_fast`."""
-    tokens = {str(store_id).lower(), "cedis"}
-    sc_low = store_code.lower() if store_code else None
-    sn_low = store_name.lower() if store_name else None
-    if sc_low:
-        tokens.add(sc_low)
-    if sn_low:
-        tokens.add(sn_low)
-    return _store_matches_fast(key_or_item, int(store_id), sc_low, sn_low, frozenset(tokens))
-
-
 def sanitize_payload_for_user(
     payload: Any,
     user: Optional[Dict[str, Any]],
     *,
     allow_keys: Optional[Iterable[str]] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Any:
-    """Elimina en servidor costos, márgenes, presupuesto y otras tiendas para `gerente_tienda`.
+    """Elimina en servidor costos/márgenes/presupuesto y/o otras tiendas según `gerente_tienda`
+    o las capacidades `hide_financials` y `own_store_only` configuradas en `role_permissions`.
 
     Cuando el 8.º espacio (`analisis_inventario`) pasa `allow_keys`, dichas claves exclusivas
     conservan la comparativa de venta entre tiendas (solo unidades y explicación de movimiento)
     manteniendo 100% bloqueadas las claves financieras (costos, márgenes, presupuesto).
     """
-    if not user or user.get("role") != "gerente_tienda":
+    if not user:
+        return payload
+
+    resolved_conn = _resolve_optional_conn(conn)
+    eff = _resolve_effective_user_permissions(user, conn=resolved_conn)
+    hide_fin = (user.get("role") == "gerente_tienda") or bool(eff.get("hide_financials"))
+    own_store = (user.get("role") == "gerente_tienda") or bool(eff.get("own_store_only"))
+    if not hide_fin and not own_store:
         return payload
 
     allow_keys_set: FrozenSet[str] = frozenset(str(k).lower() for k in (allow_keys or ()))
@@ -1774,21 +1988,29 @@ def sanitize_payload_for_user(
         tokens_set.add(sn_low)
     allowed_tokens = frozenset(tokens_set)
 
-    is_forbidden = _is_forbidden_key
-    sanitize_text = _sanitize_text_for_store_manager
+    is_fin_forbidden = _is_forbidden_financial_key
+    store_only_forbidden = _STORE_ONLY_FORBIDDEN_KEYS
+    sanitize_text = _sanitize_text_for_user
     store_matches = _store_matches_fast
     per_store_dicts = PER_STORE_DICT_KEYS
     per_store_lists = PER_STORE_LIST_KEYS
     text_keys = TEXT_SANITIZE_KEYS
 
+    def _should_drop_key(ks: str) -> bool:
+        if hide_fin and is_fin_forbidden(ks):
+            return True
+        if own_store and ks.lower() in store_only_forbidden:
+            return True
+        return False
+
     def _clean(obj: Any, parent_key: Optional[str] = None) -> Any:
         t = type(obj)
         if t is dict:
-            if parent_key in per_store_dicts and store_id is not None:
+            if own_store and parent_key in per_store_dicts:
                 filtered_dict: Dict[str, Any] = {}
                 for k, v in obj.items():
                     ks = k if type(k) is str else str(k)
-                    if is_forbidden(ks):
+                    if _should_drop_key(ks):
                         continue
                     if store_matches(ks, store_id, sc_low, sn_low, allowed_tokens):
                         filtered_dict[k] = _clean(v, None)
@@ -1797,15 +2019,26 @@ def sanitize_payload_for_user(
             out: Dict[str, Any] = {}
             for k, v in obj.items():
                 ks = k if type(k) is str else str(k)
-                if is_forbidden(ks):
+                if _should_drop_key(ks):
                     continue
                 k_low = ks.lower()
                 tv = type(v)
                 if tv is str:
                     if k_low in allow_keys_set:
-                        out[k] = _PAREN_FIN_CLAUSE_RE.sub("", _FIN_MARGIN_OUTSIDE_RE.sub("", v)).strip()
+                        out[k] = (
+                            _PAREN_FIN_CLAUSE_RE.sub("", _FIN_MARGIN_OUTSIDE_RE.sub("", v)).strip()
+                            if hide_fin
+                            else v
+                        )
+                    elif k_low in text_keys:
+                        out[k] = sanitize_text(
+                            v,
+                            store_name,
+                            hide_financials=hide_fin,
+                            own_store_only=own_store,
+                        )
                     else:
-                        out[k] = sanitize_text(v, store_name) if k_low in text_keys else v
+                        out[k] = v
                 elif tv is dict or tv is list:
                     if k_low in allow_keys_set:
                         out[k] = _clean(v, None)
@@ -1818,16 +2051,16 @@ def sanitize_payload_for_user(
         if t is list:
             if not obj:
                 return []
-            if parent_key == "columns":
+            if hide_fin and parent_key == "columns":
                 res = []
                 for item in obj:
                     if type(item) is dict:
-                        if is_forbidden(str(item.get("key") or "")) or is_forbidden(str(item.get("label") or "")):
+                        if is_fin_forbidden(str(item.get("key") or "")) or is_fin_forbidden(str(item.get("label") or "")):
                             continue
                     res.append(_clean(item, None))
                 return res
 
-            if parent_key == "adjustments":
+            if hide_fin and parent_key == "adjustments":
                 res = []
                 for item in obj:
                     if type(item) is dict:
@@ -1838,21 +2071,21 @@ def sanitize_payload_for_user(
                     res.append(_clean(item, None))
                 return res
 
-            if parent_key == "cities" and store_city_low:
+            if own_store and parent_key == "cities" and store_city_low:
                 return [
                     item
                     for item in obj
                     if type(item) is not str or item.strip().lower() in (store_city_low, "todas")
                 ]
 
-            if parent_key in ("missing_fields", "uncertified_fields"):
+            if hide_fin and parent_key in ("missing_fields", "uncertified_fields"):
                 return [
                     item
                     for item in obj
-                    if type(item) is not str or not is_forbidden(item)
+                    if type(item) is not str or not is_fin_forbidden(item)
                 ]
 
-            if parent_key in per_store_lists and store_id is not None:
+            if own_store and parent_key in per_store_lists:
                 res = []
                 for item in obj:
                     ti = type(item)
@@ -1867,7 +2100,7 @@ def sanitize_payload_for_user(
                             continue
                         item_sid = item.get("store_id")
                         if item_sid is not None:
-                            if int(item_sid) != store_id:
+                            if store_id is None or int(item_sid) != store_id:
                                 continue
                         elif not store_matches(item, store_id, sc_low, sn_low, allowed_tokens):
                             continue

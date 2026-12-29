@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -13,10 +14,9 @@ from flask import Blueprint, Response, g, request
 
 from connectors.odoo_adapter import get_odoo_adapter
 from db import now_iso, set_param_value, today_iso
-from engines import compute_margin_pct, get_as_of_date, load_param_resolver, shift_year_month
+from engines import get_as_of_date, load_param_resolver, shift_year_month
 from engines.budget_engine import simulate_budget
-from engines.discount_engine import validate_discount_assignment
-from engines.pipeline import recompute_all
+from engines.discount_engine import DiscountOverrideRequired, validate_discount_assignment
 from engines.purchase_session_engine import (
     build_proposal_preview_grouped,
     find_mergeable_draft_pos,
@@ -39,7 +39,6 @@ from security import (
     ValidationSecurityError,
     authorize_action,
     authorize_field_edit,
-    check_store_scope,
     is_system_owner,
     record_audit,
 )
@@ -1011,18 +1010,60 @@ def schedule_promotion():
     apply_now = start_date <= today
 
     # Validar todos los productos antes de crear el lote (rango, escalera y Regla 17.6 Maestra)
+    allow_off_ladder = bool(data.get("allow_off_ladder") or data.get("override_ladder"))
+    off_ladder_authorized = False
     validated_sched: List[Dict[str, Any]] = []
     for it in items:
-        pid = int(it["product_id"])
-        new_disc = float(it.get("discount_pct", it.get("new_discount_pct", 20)))
+        if not isinstance(it, dict):
+            raise ValidationSecurityError("Cada elemento de 'items' debe ser un objeto válido.")
+        try:
+            raw_pid = it["product_id"]
+            if isinstance(raw_pid, bool):
+                raise ValueError("product_id inválido.")
+            pid = int(raw_pid)
+            raw_disc = it.get("discount_pct", it.get("new_discount_pct", 20))
+            if isinstance(raw_disc, bool):
+                raise ValueError("Descuento inválido.")
+            new_disc = float(raw_disc)
+            if not math.isfinite(new_disc):
+                raise ValueError("Descuento inválido.")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValidationSecurityError(
+                "Cada producto debe incluir 'product_id' entero y un descuento numérico válido."
+            ) from exc
         prod = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
         if not prod:
             continue
         try:
-            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=False)
+            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=True)
+        except DiscountOverrideRequired as exc:
+            if not allow_off_ladder:
+                raise ValidationSecurityError(str(exc)) from exc
+            if not off_ladder_authorized:
+                authorize_action(
+                    conn,
+                    user,
+                    "discount_off_ladder",
+                    password=data.get("password"),
+                    reason=data.get("reason"),
+                )
+                off_ladder_authorized = True
+            try:
+                vres = validate_discount_assignment(
+                    dict(prod),
+                    new_disc,
+                    params,
+                    enforce_ladder=True,
+                    override_authorized=True,
+                )
+            except ValueError as exc2:
+                raise ValidationSecurityError(str(exc2)) from exc2
         except ValueError as exc:
             raise ValidationSecurityError(str(exc)) from exc
         validated_sched.append({"prod": prod, "pid": pid, "new_disc": new_disc, "margin_after": vres["margin_after_pct"]})
+
+    if not validated_sched:
+        raise ValidationSecurityError("No se encontraron productos válidos para programar el lote.")
 
     cur = conn.execute(
         """
@@ -1132,19 +1173,61 @@ def apply_dynamic_promotion():
     now = now_iso()
     today = today_iso()
 
-    # Validar tope 35% y piso de margen 35% en Maestra antes de crear el lote dinámico
+    # Validar tope 35%, escalera y piso de margen 35% en Maestra antes de crear el lote dinámico
+    allow_off_ladder = bool(data.get("allow_off_ladder") or data.get("override_ladder"))
+    off_ladder_authorized = False
     validated_dyn: List[Dict[str, Any]] = []
     for it in items:
-        pid = int(it["product_id"])
-        new_disc = float(it.get("new_discount_pct", it.get("discount_pct", 20)))
+        if not isinstance(it, dict):
+            raise ValidationSecurityError("Cada elemento de 'items' debe ser un objeto válido.")
+        try:
+            raw_pid = it["product_id"]
+            if isinstance(raw_pid, bool):
+                raise ValueError("product_id inválido.")
+            pid = int(raw_pid)
+            raw_disc = it.get("new_discount_pct", it.get("discount_pct", 20))
+            if isinstance(raw_disc, bool):
+                raise ValueError("Descuento inválido.")
+            new_disc = float(raw_disc)
+            if not math.isfinite(new_disc):
+                raise ValueError("Descuento inválido.")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValidationSecurityError(
+                "Cada producto debe incluir 'product_id' entero y un descuento numérico válido."
+            ) from exc
         prod = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
         if not prod:
             continue
         try:
-            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=False)
+            vres = validate_discount_assignment(dict(prod), new_disc, params, enforce_ladder=True)
+        except DiscountOverrideRequired as exc:
+            if not allow_off_ladder:
+                raise ValidationSecurityError(str(exc)) from exc
+            if not off_ladder_authorized:
+                authorize_action(
+                    conn,
+                    user,
+                    "discount_off_ladder",
+                    password=data.get("password"),
+                    reason=data.get("reason"),
+                )
+                off_ladder_authorized = True
+            try:
+                vres = validate_discount_assignment(
+                    dict(prod),
+                    new_disc,
+                    params,
+                    enforce_ladder=True,
+                    override_authorized=True,
+                )
+            except ValueError as exc2:
+                raise ValidationSecurityError(str(exc2)) from exc2
         except ValueError as exc:
             raise ValidationSecurityError(str(exc)) from exc
         validated_dyn.append({"prod": prod, "pid": pid, "new_disc": new_disc, "margin_after": vres["margin_after_pct"]})
+
+    if not validated_dyn:
+        raise ValidationSecurityError("No se encontraron productos válidos para aplicar ajustes dinámicos.")
 
     cur = conn.execute(
         """
@@ -1850,18 +1933,39 @@ def move_store_floor():
     user = g.current_user
     data = request.get_json(silent=True) or {}
 
-    product_id = data.get("product_id")
-    store_id = data.get("store_id") or user.get("store_id")
+    raw_product_id = data.get("product_id")
+    raw_store_id = data.get("store_id") or user.get("store_id")
     action = (data.get("action") or "").strip().lower()
-    qty = int(data.get("qty") or 1)
+    raw_qty = data.get("qty")
     reason = (data.get("reason") or f"Movimiento {action}").strip()
 
-    if not product_id or not store_id:
+    if not raw_product_id or not raw_store_id:
         raise ValidationSecurityError("Falta producto o tienda para mover exhibición.")
-    store_id = int(store_id)
-    product_id = int(product_id)
+    try:
+        if isinstance(raw_store_id, bool) or isinstance(raw_product_id, bool):
+            raise ValueError("Identificador inválido.")
+        store_id = int(raw_store_id)
+        product_id = int(raw_product_id)
+    except (TypeError, ValueError) as exc:
+        raise ValidationSecurityError("Producto o tienda inválidos.") from exc
+
+    if raw_qty is None or str(raw_qty).strip() == "":
+        qty = 1
+    else:
+        if isinstance(raw_qty, bool):
+            raise ValidationSecurityError("La cantidad (qty) debe ser un entero mayor a 0.")
+        try:
+            qty = int(raw_qty)
+        except (TypeError, ValueError) as exc:
+            raise ValidationSecurityError("La cantidad (qty) debe ser un entero mayor a 0.") from exc
+    if qty <= 0:
+        raise ValidationSecurityError("La cantidad (qty) debe ser mayor a 0.")
 
     auth_info = authorize_action(conn, user, "store_move_floor", target_store_id=store_id, reason=reason)
+
+    prod_row = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+    if not prod_row:
+        raise ValidationSecurityError("Producto no encontrado.")
 
     floor_loc = conn.execute(
         "SELECT id FROM locations WHERE store_id = ? AND location_type = 'store_floor' AND active = 1",
@@ -1971,16 +2075,41 @@ def notify_stockout():
     conn = get_db()
     user = g.current_user
     data = request.get_json(silent=True) or {}
-    product_id = data.get("product_id")
-    store_id = data.get("store_id") or user.get("store_id")
+    raw_product_id = data.get("product_id")
+    raw_store_id = data.get("store_id") or user.get("store_id")
     note = (data.get("note") or data.get("customer_note") or "").strip()
-    qty_req = int(data.get("qty_requested") or 1)
-    if not product_id or not store_id:
+    raw_qty = data.get("qty_requested")
+    if not raw_product_id or not raw_store_id:
         raise ValidationSecurityError("Indica producto y tienda.")
 
-    store_id = int(store_id)
-    product_id = int(product_id)
+    try:
+        if isinstance(raw_store_id, bool) or isinstance(raw_product_id, bool):
+            raise ValueError("Identificador inválido.")
+        store_id = int(raw_store_id)
+        product_id = int(raw_product_id)
+    except (TypeError, ValueError) as exc:
+        raise ValidationSecurityError("Producto o tienda inválidos.") from exc
+
+    if raw_qty is None or str(raw_qty).strip() == "":
+        qty_req = 1
+    else:
+        if isinstance(raw_qty, bool):
+            raise ValidationSecurityError("La cantidad solicitada debe ser un entero mayor a 0.")
+        try:
+            qty_req = int(raw_qty)
+        except (TypeError, ValueError) as exc:
+            raise ValidationSecurityError("La cantidad solicitada debe ser un entero mayor a 0.") from exc
+    if qty_req <= 0:
+        raise ValidationSecurityError("La cantidad solicitada debe ser mayor a 0.")
+
     authorize_action(conn, user, "stockout_notice", target_store_id=store_id, reason=note)
+
+    prod_row = conn.execute("SELECT id FROM products WHERE id = ?", (product_id,)).fetchone()
+    if not prod_row:
+        raise ValidationSecurityError("Producto no encontrado.")
+    store_row = conn.execute("SELECT id FROM stores WHERE id = ?", (store_id,)).fetchone()
+    if not store_row:
+        raise ValidationSecurityError("Tienda no encontrada.")
 
     cur = conn.execute(
         """
@@ -2114,14 +2243,33 @@ def approve_exchange(exchange_id: int):
     if not req_row:
         return json_ok({"error": "Solicitud de intercambio no encontrada.", "code": "not_found"}, user, status=404)
 
+    if req_row["status"] != "enviada":
+        raise ValidationSecurityError(
+            f"La solicitud de intercambio #{exchange_id} ya fue procesada (estatus actual: {req_row['status']})."
+        )
+
     decision = (data.get("decision") or "aprobar").strip().lower()
     if decision not in ("aprobar", "rechazar"):
         raise ValidationSecurityError("Decisión inválida: usa aprobar o rechazar.")
 
     now = now_iso()
+    new_status = "aprobada" if decision == "aprobar" else "rechazada"
+    cur_claim = conn.execute(
+        """
+        UPDATE exchange_requests
+        SET status = ?, approved_by = ?, on_behalf_of = ?, updated_at = ?
+        WHERE id = ? AND status = 'enviada'
+        """,
+        (new_status, user["username"], auth_info["on_behalf_of"], now, exchange_id),
+    )
+    if cur_claim.rowcount != 1:
+        conn.rollback()
+        raise ValidationSecurityError(
+            f"La solicitud de intercambio #{exchange_id} ya fue procesada por otra operación."
+        )
+
     sandbox_doc = None
     if decision == "aprobar":
-        new_status = "aprobada"
         lines = [dict(r) for r in conn.execute("SELECT * FROM exchange_request_lines WHERE request_id = ?", (exchange_id,)).fetchall()]
         conn.execute("UPDATE exchange_request_lines SET line_status = 'aprobada' WHERE request_id = ?", (exchange_id,))
         sandbox_doc = get_odoo_adapter().create_internal_transfer(
@@ -2144,17 +2292,8 @@ def approve_exchange(exchange_id: int):
             request_id=exchange_id,
         )
     else:
-        new_status = "rechazada"
         conn.execute("UPDATE exchange_request_lines SET line_status = 'rechazada' WHERE request_id = ?", (exchange_id,))
 
-    conn.execute(
-        """
-        UPDATE exchange_requests
-        SET status = ?, approved_by = ?, on_behalf_of = ?, updated_at = ?
-        WHERE id = ?
-        """,
-        (new_status, user["username"], auth_info["on_behalf_of"], now, exchange_id),
-    )
     record_audit(
         conn,
         user=user,

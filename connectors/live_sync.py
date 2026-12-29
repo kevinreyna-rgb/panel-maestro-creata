@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from collections import defaultdict
@@ -50,49 +51,11 @@ from db import (
 from security import record_audit
 from services.github_photos import get_photo_index
 
-KNOWN_IMPORTED_SUPPLIERS = {
-    "HANGKAI",
-    "SKANOR",
-    "SKANOR INDUSTRIAS",
-    "KUDU",
-    "KUDU DECORACION",
-    "FUSION",
-    "ARTEX",
-    "YOYO",
-}
+_SYNC_ALL_LOCK = threading.Lock()
 
 DEMO_USERNAMES_SET = frozenset(
     {"direccion", "compras", "comercial", "tienda_pc", "tienda_col", "almacen", "admin", "asesor"}
 )
-
-
-def _clean_supplier_name(raw: str) -> str:
-    name = " ".join((raw or "").strip().split())
-    if not name:
-        return "Sin proveedor"
-    up = unicodedata.normalize("NFD", name)
-    up = "".join(c for c in up if unicodedata.category(c) != "Mn").upper()
-    if up in ("SKANOR", "SKANOR INDUSTRIAS"):
-        return "Skanor Industrias"
-    if up in ("CASA AURA", "CASAAURA"):
-        return "Casa Aura"
-    if up in ("MILLET", "MILLET MUEBLES"):
-        return "Millet Muebles"
-    if up in ("BLOQUEART", "BLOQUE ART"):
-        return "Bloqueart"
-    if up in ("HANGKAI", "HANGKAI FURNITURE"):
-        return "Hangkai Furniture"
-    if up.startswith("ZZ(DESCONTINUADO)"):
-        cleaned = name[len("zz(DESCONTINUADO)"):].strip(" -")
-        return cleaned if cleaned else "Descontinuado"
-    return name
-
-
-def _slug_code(name: str) -> str:
-    up = unicodedata.normalize("NFD", name or "SIN_PROV")
-    up = "".join(c for c in up if unicodedata.category(c) != "Mn").upper()
-    code = re.sub(r"[^A-Z0-9]+", "_", up).strip("_")
-    return (code or "SIN_PROV")[:32]
 
 
 def _infer_top_subcategory(category: str, catalog_subcat: str) -> str:
@@ -566,63 +529,6 @@ def purge_synthetic_demo_data(
             purged["demo_users_deleted"] = c_du.rowcount
 
     return {k: v for k, v in purged.items() if v > 0}
-
-
-def _ensure_supplier(conn: sqlite3.Connection, raw_name: str, now: str, cache: Dict[str, int]) -> int:
-    clean_name = _clean_supplier_name(raw_name)
-    key = clean_name.lower()
-    if key in cache:
-        return cache[key]
-
-    existing = conn.execute(
-        """
-        SELECT id FROM suppliers
-        WHERE LOWER(name) = LOWER(?)
-           OR LOWER(COALESCE(sales_system_name, '')) = LOWER(?)
-        ORDER BY active DESC, id ASC
-        LIMIT 1
-        """,
-        (clean_name, clean_name),
-    ).fetchone()
-    if existing:
-        cache[key] = int(existing["id"])
-        return cache[key]
-
-    base_code = _slug_code(clean_name)
-    code = base_code
-    suffix = 1
-    while conn.execute("SELECT 1 FROM suppliers WHERE code = ?", (code,)).fetchone():
-        suffix += 1
-        code = f"{base_code[:27]}_{suffix}"
-
-    up = unicodedata.normalize("NFD", clean_name)
-    up = "".join(c for c in up if unicodedata.category(c) != "Mn").upper()
-    is_imp = any(tok in up for tok in KNOWN_IMPORTED_SUPPLIERS)
-    origin = "importado" if is_imp else "nacional"
-    currency = "USD" if is_imp else "MXN"
-
-    # Sin inventar días ni % de flete ni tiempo de entrega medido (quedan NULL / sin certificar)
-    cur = conn.execute(
-        """
-        INSERT INTO suppliers (
-            code, name, origin, currency, freight_days, freight_pct,
-            payment_advance_pct, payment_delivery_pct, payment_credit_pct,
-            credit_days, payment_trigger_event, measured_lead_time_days,
-            container_cbm_capacity, certified_fields_json, active, created_at
-        ) VALUES (?, ?, ?, ?, NULL, NULL, 50.0, 50.0, 0.0, 0, 'recepcion', NULL, 68.0, ?, 1, ?)
-        """,
-        (
-            code,
-            clean_name,
-            origin,
-            currency,
-            json.dumps({"freight_pct": False, "freight_days": False, "payment_terms": False}),
-            now,
-        ),
-    )
-    sid = int(cur.lastrowid)
-    cache[key] = sid
-    return sid
 
 
 def _ensure_top_subcategory(
@@ -1254,15 +1160,117 @@ def sync_all_sources(
     """Ejecuta extracción real 100% SOLO LECTURA de SMueblería (catálogo, precios, inventario,
     histórico de ventas 24m), LPPT (OC abiertas, lista de precios, CSV) y bancos de fotos.
 
+    Realiza primero las descargas HTTP sin retener transacción de escritura SQLite y protege
+    la ejecución con `_SYNC_ALL_LOCK` contra corridas concurrentes.
     NO inventa ningún dato faltante y purga cualquier dato ficticio de `seed_data.py`.
     Conserva `users`, `parameters`, `store_capacities`, `saved_views` y `audit_log` inalterable.
     """
+    with _SYNC_ALL_LOCK:
+        return _sync_all_sources_locked(
+            db_path=db_path,
+            triggered_by=triggered_by,
+            include_local_photos=include_local_photos,
+            include_github_photos=include_github_photos,
+            include_drive_photos=include_drive_photos,
+            include_mcp_catalog=include_mcp_catalog,
+            include_sales_history=include_sales_history,
+            sales_months=sales_months,
+        )
+
+
+def _sync_all_sources_locked(
+    *,
+    db_path: Optional[str | Path] = None,
+    triggered_by: str = "sistema",
+    include_local_photos: bool = True,
+    include_github_photos: bool = True,
+    include_drive_photos: bool = True,
+    include_mcp_catalog: bool = True,
+    include_sales_history: bool = True,
+    sales_months: int = 24,
+) -> Dict[str, Any]:
     t0 = time.monotonic()
     started_at = now_iso()
     today = today_iso()
     today_dt = datetime.strptime(today, "%Y-%m-%d").date()
 
     path = init_db(db_path)
+
+    # Lectura puntual sin transacción de escritura antes de las descargas HTTP
+    conn_ro = get_connection(path, reuse=False)
+    try:
+        has_paso2_sales_pre = (
+            conn_ro.execute("SELECT 1 FROM sales_history WHERE source = 'paso2_ventas' LIMIT 1").fetchone() is not None
+        )
+    finally:
+        conn_ro.close()
+
+    errors: List[Dict[str, str]] = []
+
+    # ------------------------------------------------------------------
+    # FASE A — Descargas HTTP en RAM (sin conexión/transacción SQLite abierta)
+    # ------------------------------------------------------------------
+
+    # 1. SMueblería (100% SOLO LECTURA: inventario + lista de precios + ventas 24m)
+    sm_data: Optional[Dict[str, Any]] = None
+    sm_prices: Dict[str, Dict[str, Any]] = {}
+    sm_sales_res: Optional[Dict[str, Any]] = None
+    sm_client = get_smuebleria_client()
+
+    try:
+        sm_data = sm_client.fetch_catalog_and_inventory()
+    except Exception as exc:
+        errors.append({"source": "smuebleria_inventory", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    try:
+        sm_prices = sm_client.fetch_price_list()
+    except Exception as exc:
+        errors.append({"source": "smuebleria_pricelist", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    if include_sales_history and not has_paso2_sales_pre:
+        try:
+            sm_sales_res = sm_client.fetch_sales_history(months=sales_months, as_of=today_dt)
+        except Exception as exc:
+            errors.append({"source": "smuebleria_sales", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    # 2. LPPT PROVEDORES (Google Sheets readonly + sheet_data.csv readonly)
+    lppt_data: Optional[Dict[str, Any]] = None
+    try:
+        lppt_client = get_lppt_client()
+        lppt_data = lppt_client.fetch_all()
+    except Exception as exc:
+        errors.append({"source": "lppt", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    # 2b. MCP-REPOCITORIO (100% SOLO LECTURA en RAM, 0 copias: campos faltantes + fotos/acabados de respaldo)
+    mcp_data: Optional[Dict[str, Any]] = None
+    if include_mcp_catalog:
+        try:
+            mcp_client = get_mcp_repositorio_client()
+            mcp_data = mcp_client.fetch_mcp_catalog(force=False)
+        except Exception as exc:
+            errors.append({"source": "mcp_repositorio", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    # 3. Fotos 100% SOLO LECTURA en RAM (1: Google Drive Cotizacipón, 2: MCP-REPOCITORIO, 3: fallback local)
+    photo_idx = get_photo_index()
+    photo_status: Dict[str, Any] = photo_idx.get_status()
+    try:
+        if include_drive_photos and photo_idx.is_drive_configured():
+            photo_status = photo_idx.sync_drive_index(force=True)
+        elif include_local_photos and photo_status.get("local_fallback_available"):
+            photo_status = photo_idx.sync_local_index(force=True)
+        if include_github_photos or include_mcp_catalog:
+            photo_idx.sync_github_and_mcp_index(force=False, mcp_catalog=mcp_data)
+            photo_status = photo_idx.get_status()
+    except Exception as exc:
+        errors.append({"source": "photos", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
+
+    # 4. Odoo 19 (mantenido desconectado / sandbox por instrucción estricta)
+    odoo_client = get_odoo_readonly_client()
+    odoo_snapshot = odoo_client.get_status()
+
+    # ------------------------------------------------------------------
+    # FASE B — Transacción local corta en SQLite (ya con todos los payloads en RAM)
+    # ------------------------------------------------------------------
     conn = get_connection(path)
     try:
         loc_ids = bootstrap_structural_data(conn)
@@ -1273,82 +1281,9 @@ def sync_all_sources(
         params_map = load_parameters_map(conn)
         iva_rate = float(get_param(params_map, "iva_rate", default=0.16) or 0.16)
         iva_divisor = 1.0 + iva_rate  # 1.16 por defecto (PM Sec. 16 p. 24)
-
-        errors: List[Dict[str, str]] = []
-
-        # ------------------------------------------------------------------
-        # 1. SMueblería (100% SOLO LECTURA: inventario + lista de precios + ventas 24m)
-        # ------------------------------------------------------------------
-        sm_data: Optional[Dict[str, Any]] = None
-        sm_prices: Dict[str, Dict[str, Any]] = {}
-        sm_sales_res: Optional[Dict[str, Any]] = None
-        sm_client = get_smuebleria_client()
-
-        try:
-            sm_data = sm_client.fetch_catalog_and_inventory()
-        except Exception as exc:
-            errors.append({"source": "smuebleria_inventory", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
-        try:
-            sm_prices = sm_client.fetch_price_list()
-        except Exception as exc:
-            errors.append({"source": "smuebleria_pricelist", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
         has_paso2_sales = (
             conn.execute("SELECT 1 FROM sales_history WHERE source = 'paso2_ventas' LIMIT 1").fetchone() is not None
         )
-
-        if include_sales_history and not has_paso2_sales:
-            try:
-                sm_sales_res = sm_client.fetch_sales_history(months=sales_months, as_of=today_dt)
-            except Exception as exc:
-                errors.append({"source": "smuebleria_sales", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
-        # ------------------------------------------------------------------
-        # 2. LPPT PROVEDORES (Google Sheets readonly + sheet_data.csv readonly)
-        # ------------------------------------------------------------------
-        lppt_data: Optional[Dict[str, Any]] = None
-        try:
-            lppt_client = get_lppt_client()
-            lppt_data = lppt_client.fetch_all()
-        except Exception as exc:
-            errors.append({"source": "lppt", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
-        # ------------------------------------------------------------------
-        # 2b. MCP-REPOCITORIO (100% SOLO LECTURA en RAM, 0 copias: solo campos
-        #     faltantes del PM Sec. 6/16 + fotos/acabados de respaldo)
-        # ------------------------------------------------------------------
-        mcp_data: Optional[Dict[str, Any]] = None
-        if include_mcp_catalog:
-            try:
-                mcp_client = get_mcp_repositorio_client()
-                mcp_data = mcp_client.fetch_mcp_catalog(force=False)
-            except Exception as exc:
-                errors.append({"source": "mcp_repositorio", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
-        # ------------------------------------------------------------------
-        # 3. Fotos (1: Google Drive Cotizacipón `1OZIssxbDxu001aO_iLeyvWHaHnWlqDmg`,
-        #    2: MCP-REPOCITORIO `fotos/` + swatches/acabados en RAM,
-        #    3: fallback local únicamente si no hay credenciales Google)
-        # ------------------------------------------------------------------
-        photo_idx = get_photo_index()
-        photo_status: Dict[str, Any] = photo_idx.get_status()
-        try:
-            if include_drive_photos and photo_idx.is_drive_configured():
-                photo_status = photo_idx.sync_drive_index(force=True)
-            elif include_local_photos and photo_status.get("local_fallback_available"):
-                photo_status = photo_idx.sync_local_index(force=True)
-            if include_github_photos or include_mcp_catalog:
-                photo_idx.sync_github_and_mcp_index(force=False, mcp_catalog=mcp_data)
-                photo_status = photo_idx.get_status()
-        except Exception as exc:
-            errors.append({"source": "photos", "error": f"{type(exc).__name__}: {str(exc)[:180]}"})
-
-        # ------------------------------------------------------------------
-        # 4. Odoo 19 (mantenido desconectado / sandbox por instrucción estricta)
-        # ------------------------------------------------------------------
-        odoo_client = get_odoo_readonly_client()
-        odoo_snapshot = odoo_client.get_status()
 
         if sm_data is None and lppt_data is None:
             finished_at = now_iso()
@@ -2505,7 +2440,11 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
             recent_runs = conn.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT 12").fetchall()
             if recent_runs:
                 row = recent_runs[0]
-                last_summary = json.loads(row["summary_json"] or "{}")
+                try:
+                    parsed_last = json.loads(row["summary_json"] or "{}")
+                    last_summary = parsed_last if isinstance(parsed_last, dict) else {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    last_summary = {}
                 last_run = {
                     "id": row["id"],
                     "started_at": row["started_at"],
@@ -2515,8 +2454,14 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
                     "summary": last_summary,
                 }
                 for rr in recent_runs:
-                    rs = json.loads(rr["summary_json"] or "{}")
+                    try:
+                        parsed_rs = json.loads(rr["summary_json"] or "{}")
+                        rs = parsed_rs if isinstance(parsed_rs, dict) else {}
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        rs = {}
                     r_srcs = rs.get("sources") or {}
+                    if not isinstance(r_srcs, dict):
+                        r_srcs = {}
                     for skey, sval in r_srcs.items():
                         if not isinstance(sval, dict):
                             continue
@@ -2527,10 +2472,13 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
                                 if merged_sources[skey].get(fk) in (None, 0, "", False) and fv not in (None, 0, "", False):
                                     merged_sources[skey][fk] = fv
                     r_stats = rs.get("stats") or {}
+                    if not isinstance(r_stats, dict):
+                        r_stats = {}
                     cur_stats = last_summary.setdefault("stats", {})
-                    for k_stat in ("lppt_po_lines", "lppt_po_overdue_90d_lines", "lppt_po_headers"):
-                        if cur_stats.get(k_stat) in (None, 0) and r_stats.get(k_stat):
-                            cur_stats[k_stat] = r_stats[k_stat]
+                    if isinstance(cur_stats, dict):
+                        for k_stat in ("lppt_po_lines", "lppt_po_overdue_90d_lines", "lppt_po_headers"):
+                            if cur_stats.get(k_stat) in (None, 0) and r_stats.get(k_stat):
+                                cur_stats[k_stat] = r_stats[k_stat]
             active_products_count = int(
                 conn.execute("SELECT COUNT(*) FROM products WHERE archived = 0").fetchone()[0]
             )
@@ -2594,6 +2542,8 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
             "drive_photos": {
                 "name": "Google Drive Cotizacipón (fuente principal RAM)",
                 "mode": "solo_lectura",
+                "enabled": True,
+                "disabled": False,
                 "primary": True,
                 "folder_id": drive_info.get("folder_id")
                 or (last_sources.get("photos") or {}).get("drive_folder_id")
@@ -2614,6 +2564,8 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
             "cotizacion_photos": {
                 "name": "Carpeta local Cotizacipón (fallback RAM sin credenciales Google)",
                 "mode": "solo_lectura",
+                "enabled": True,
+                "disabled": False,
                 "available": photos["local_fallback_available"],
                 "indexed_files": photos["local_indexed_files"],
                 "indexed_skus": photos["local_indexed_skus"],
@@ -2624,6 +2576,8 @@ def get_connections_status(conn: Optional[sqlite3.Connection] = None) -> Dict[st
             "github_photos": {
                 "name": "GitHub MCP-REPOCITORIO (fotos y acabados de respaldo en RAM, 0 copias)",
                 "mode": "solo_lectura_ram",
+                "enabled": True,
+                "disabled": False,
                 "repo": photos["repo"],
                 "indexed_files": photos.get("github_indexed_files", 0),
                 "indexed_keys": photos.get("github_indexed_keys", 0),

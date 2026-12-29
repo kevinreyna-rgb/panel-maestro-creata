@@ -1,26 +1,23 @@
-"""Motor local de Análisis de inventario (Complemento 15 dic / Complemento 2 — Secciones 1 a 14, sin conexión a Odoo).
+"""Motor local de Análisis de inventario unificado con DOC 5 (Complemento del 28 de diciembre de 2026:
+redistribución, display protegido, kit de camas y descuentos automáticos, sin conexión externa).
 
-Implementa de forma 100% determinista, local y parametrizable:
-- Paso 1: Base por producto con valuación por renglón (`inventory_lots`) y respaldo a `products.cost`,
-  parámetro por tienda `Bodega de tienda confiable` (No por defecto), exclusión de piezas apartadas,
-  separación de Outlet Colosio y clasificación "Fuera del análisis".
-- Paso 2: Descuento sugerido en orden exacto (1..8), múltiplos de 5 (10%..60%, 0%), tope 60%,
-  lista "No descontar", marca "Revisar precio" (<1.2x costo) y corte de rotación sin piso de margen.
-- Paso 3 + Sección 14: Lentos en tienda (>=100d, tiendas nuevas <100d = 0 lentos, Prueba <60d excluido,
-  sets/modulares con días mínimos del set) con orden de decisión de 6 prioridades:
-  (1) Outlet, (2) Completa set en otra tienda (desarma set completo y regresa resto a CEDIS),
-  (3) Mover a otra tienda (>=3 ventas 12m), (4) Regresa a CEDIS (categoría CEDIS y >=6 ventas red, sin remate),
-  (5) Remate en tienda (>=150d), (6) Vigilar (100-149d).
-- Paso 4: Almacén sin exhibir (CEDIS > 0 y 0 en tiendas/outlet, excluyendo cooldown 60d de regresos).
-- Paso 5: Tienda ideal (3 criterios de desempate en 24m + 70% de tienda de referencia si <12m abierta).
-- Paso 6 + Sec. 14: Emparejamiento entra y sale respetando orden de lugar liberado (Top obligatorio ->
-  Ganador que vende ahí -> Almacén sin exhibir), categoría amplia + tipo de mueble, 1-a-1 y regla global
-  "no enviar a una tienda un modelo que está saliendo de esa misma tienda (aunque sea en otra tela)".
-- Paso 7: Ganadores por tienda (top 60 modelos en 6 categorías de mueble) con lecturas exactas.
-- Paso 8: Órdenes sin coherencia (cobertura > 12m con por llegar > 0, excluyendo apuestas vigentes
-  pero sumando sus piezas a cobertura).
-- Resumen periódico estructurado de 8 puntos (quincenal días 1 y 16; mensual día 26), seguimiento local
-  contra el corte anterior e indicadores de regresos a CEDIS (Sec. 5, 10, 14).
+Manda DOC 5 sobre Complemento 15 dic Sec. 4, 6 y 8 y sobre Complemento 22 dic Sec. 5.8:
+- Métricas ajustadas por disponibilidad real (`months_available = clamp(days / 30.44, 1, 12)`,
+  `adjusted_monthly_sales = clean_units_12m / months_available`, `is_new = days < 60`), eliminando `/ 12` fijo.
+- Display protegido (`protected_display`) y tablero de kit de camas (`bed_kit_board`): excluye piezas
+  protegidas de cobertura, descuentos y lentos en tienda; lámparas colgantes en tienda = display fijo
+  (en CEDIS sí se evalúan); reposición CEDIS -> excedente otra tienda -> compra.
+- Cascada de 14 pasos de descuentos sugeridos (`doc5_discounts`): múltiplos de 5, tope 60%, sin piso
+  de margen (`below_cost=True`), `EXMAE` tope 35% solo en cobertura (pasos 11-13), `TOP` 0% con alerta
+  si cobertura > 8m, `NEW` (<60d) en evaluación 0%, ciclos progresivos por familia (`60d` accesorios
+  20%->30%, `90d` decoración 30%->50%, `120d` muebles 30%->50%, +5pp/14d tras 50d de espera y sugerencia
+  de outlet tras 14d en 50%), reemplazando los plazos fijos de 100d y escalones 40/45/50%.
+- Plan de redistribución (`doc5_redistribution`): lentos por familia, almacén sin exhibir (tienda ideal 24m
+  con Casa Creata al 70% de Puerto Cancún), emparejamiento entra/sale (recién llegados -> mayor valor,
+  nunca entra modelo saliente) y órdenes sin coherencia (`years_covered = open_po_qty / (adjusted_monthly_sales * 12)`),
+  conservando desarme/completado de sets, apuestas vigentes, cooldowns 90d/60d e inspección en 2 momentos.
+- Validación trimestral de plazos (`quarterly_threshold_validation`): 100% solo lectura sobre entradas > 240d.
+- Cero carga de PII de clientes.
 """
 
 from __future__ import annotations
@@ -37,7 +34,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from db import now_iso, rows_to_dicts
 from engines import (
-    ParamResolver,
     compute_margin_pct,
     get_as_of_date,
     is_store_warehouse_reliable,
@@ -45,7 +41,22 @@ from engines import (
     parse_date,
     round_discount_to_multiple_of_5,
 )
+from engines.category_engine import resolve_product_category
+from engines.doc5_redistribution_engine import (
+    DOC5_OUT_OF_ANALYSIS_CREATA_CATS,
+    broad_category_doc5,
+    classify_doc5_product_family,
+    compute_adjusted_sales_metrics,
+    compute_doc5_discount_suggestions,
+    compute_doc5_redistribution_plan,
+    compute_doc5_slow_cycle_discount,
+    compute_protected_display_and_kit,
+    compute_quarterly_threshold_validation,
+    get_doc5_family_thresholds,
+    load_doc5_context,
+)
 from engines.exhibition_engine import compute_allowed_stores
+from services.github_photos import get_photo_index
 
 EXCLUDED_LOCATION_TYPES = frozenset({
     "reparaciones",
@@ -58,19 +69,6 @@ EXCLUDED_LOCATION_TYPES = frozenset({
 
 CEDIS_DELIVERY_CATEGORIES = frozenset({"salas", "comedores", "recamaras"})
 
-BROAD_CATEGORY_CANON: Dict[str, str] = {
-    "salas": "Salas",
-    "comedores": "Comedores",
-    "recamaras": "Recámaras",
-    "mesas de sala": "Mesas de sala",
-    "auxiliares": "Auxiliares",
-    "exterior": "Exterior",
-    "tapetes": "Tapetes",
-    "lamparas": "Lámparas",
-    "cuadros": "Cuadros",
-    "espejos": "Espejos",
-}
-
 WINNERS_BROAD_CATEGORIES = frozenset({
     "Salas",
     "Comedores",
@@ -82,11 +80,14 @@ WINNERS_BROAD_CATEGORIES = frozenset({
 
 OUT_OF_ANALYSIS_CATEGORIES = frozenset({
     "telas",
+    "tela",
     "mueble especial proyecto",
     "productos bodega",
     "persianas y cortinas",
     "revestimientos de pared",
     "pisos",
+    "servicios",
+    "servicio",
 })
 
 OUT_OF_ANALYSIS_KEYWORDS = (
@@ -102,7 +103,7 @@ OUT_OF_ANALYSIS_KEYWORDS = (
     "metro lineal",
 )
 
-DISCONTINUED_STATUSES = frozenset({"Baja", "Descontinuado"})
+DISCONTINUED_STATUSES = frozenset({"Baja", "Descontinuado", "Rezagado", "Outlet", "Sustituto"})
 EXCLUDED_PEAK_CLASSES = frozenset({"Proyecto", "Atípico", "Sin clasificar"})
 
 INSPECTION_CHECKLIST_KEYS: Tuple[Tuple[str, str], ...] = (
@@ -129,38 +130,10 @@ def _norm(text: Any) -> str:
     return _norm_str(str(text))
 
 
-@functools.lru_cache(maxsize=2048)
-def _broad_category_cached(cat_str: str) -> str:
-    n = _norm_str(cat_str)
-    if n in BROAD_CATEGORY_CANON:
-        return BROAD_CATEGORY_CANON[n]
-    if "sala" in n and "mesa" not in n:
-        return "Salas"
-    if "comedor" in n:
-        return "Comedores"
-    if "recamara" in n or "cabecera" in n or "colchon" in n:
-        return "Recámaras"
-    if "mesa" in n and "sala" in n:
-        return "Mesas de sala"
-    if "auxiliar" in n:
-        return "Auxiliares"
-    if "exterior" in n:
-        return "Exterior"
-    if "tapete" in n:
-        return "Tapetes"
-    if "lampara" in n or "iluminacion" in n:
-        return "Lámparas"
-    if "cuadro" in n:
-        return "Cuadros"
-    if "espejo" in n:
-        return "Espejos"
-    return "Decoración"
-
-
 def _broad_category(category: Any) -> str:
     if not category:
-        return "Decoración"
-    return _broad_category_cached(str(category))
+        return "Accesorios decorativos"
+    return broad_category_doc5(str(category))
 
 
 def _furniture_type(product: Dict[str, Any]) -> str:
@@ -195,12 +168,14 @@ def _extract_fabric_token(product: Dict[str, Any]) -> str:
     return " ".join(tokens[:3]) if tokens else "estandar"
 
 
-def _is_out_of_analysis(product: Dict[str, Any], has_decimal_qty: bool) -> Tuple[bool, str]:
+def _is_out_of_analysis(product: Dict[str, Any], has_decimal_qty: bool, creata_cat: str) -> Tuple[bool, str]:
     explicit = product.get("exhibited_and_sold_in_store")
     if explicit is not None:
         if int(explicit) == 0:
             return True, "Marcado como no exhibible/vendible en tienda"
         return False, ""
+    if creata_cat in DOC5_OUT_OF_ANALYSIS_CREATA_CATS:
+        return True, f"Categoría {creata_cat} fuera del análisis operativo"
     if has_decimal_qty:
         return True, "Vendido por metro o con piezas decimales"
     cat_n = _norm(product.get("category"))
@@ -233,6 +208,20 @@ def _fmt_mxn(val: float) -> str:
     return f"${val:,.0f}"
 
 
+def _json_safe_keys(obj: Any) -> Any:
+    """Convierte claves de diccionarios (tuplas o enteros) a `str` para serialización JSON determinista."""
+    if isinstance(obj, dict):
+        return {
+            (f"{k[0]}:{k[1]}" if isinstance(k, tuple) and len(k) == 2 else str(k)): _json_safe_keys(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_json_safe_keys(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_json_safe_keys(x) for x in obj]
+    return obj
+
+
 def compute_inventory_analysis(
     conn: sqlite3.Connection,
     *,
@@ -244,34 +233,61 @@ def compute_inventory_analysis(
     supplier_filter: Optional[int] = None,
     llm_callable: Optional[Callable[[Dict[str, Any]], str]] = None,
 ) -> Dict[str, Any]:
-    """Ejecuta el algoritmo completo (Pasos 1–8 + Sección 14) 100% local en memoria, solo lectura y determinista."""
+    """Ejecuta el análisis completo de inventario unificado con DOC 5 (100% local, solo lectura y determinista)."""
     as_of = as_of or get_as_of_date(conn)
     params = load_param_resolver(conn, overrides=param_overrides)
 
-    slow_vigilar_days = int(params("inv_analysis_slow_vigilar_days", default=100) or 100)
-    slow_remate_days = int(params("inv_analysis_slow_remate_days", default=150) or 150)
-    slow_200_days = int(params("inv_analysis_slow_200_days", default=200) or 200)
+    # Parámetros DOC 5 + configuración operativa de análisis
+    new_product_days = int(params("doc5_new_product_days", default=60) or 60)
+    slow_days_acc = int(params("doc5_slow_days_accessories", default=60) or 60)
+    slow_days_acc_s2 = int(params("doc5_slow_days_accessories_step2", default=90) or 90)
+    slow_days_decor = int(params("doc5_slow_days_decor", default=90) or 90)
+    slow_days_furn = int(params("doc5_slow_days_furniture", default=120) or 120)
+    cycle_wait_days = int(params("doc5_cycle_wait_days", default=50) or 50)
+    cycle_step_pp = float(params("doc5_cycle_step_pp", default=5.0) or 5.0)
+    cycle_step_days = int(params("doc5_cycle_step_days", default=14) or 14)
+    cycle_max_pct = float(params("doc5_cycle_max_pct", default=50.0) or 50.0)
+    outlet_wait_days = int(params("doc5_outlet_wait_days_at_max", default=14) or 14)
+    liquidation_pct = float(params("doc5_liquidation_pct", default=55.0) or 55.0)
+    max_disc_cap = float(params("doc5_global_cap_pct", default=60.0) or 60.0)
+    exmae_cov_cap = float(params("doc5_exmae_cov_cap_pct", default=35.0) or 35.0)
+    cov_30 = float(params("doc5_cov_tier1_months", default=4.0) or 4.0)
+    cov_35 = float(params("doc5_cov_tier2_months", default=8.0) or 8.0)
+    cov_40 = float(params("doc5_cov_tier3_months", default=12.0) or 12.0)
+    cov_p1 = float(params("doc5_cov_tier1_pct", default=30.0) or 30.0)
+    cov_p2 = float(params("doc5_cov_tier2_pct", default=35.0) or 35.0)
+    cov_p3 = float(params("doc5_cov_tier3_pct", default=40.0) or 40.0)
+    top_excess_cov = float(params("doc5_top_excess_cov_months", default=8.0) or 8.0)
+    move_min_sales_12m = int(params("doc5_move_min_other_store_units_12m", default=3) or 3)
+    return_cedis_min_annual = int(params("doc5_return_cedis_min_annual_units", default=6) or 6)
+    incoherent_po_cov_months = float(params("doc5_incoherent_po_months", default=12.0) or 12.0)
+    casa_ref_share = float(params("doc5_casa_creata_ref_share", default=0.70) or 0.70)
+    model_sample_enabled = int(params("doc5_model_sample_enabled", default=0) or 0) == 1
+    min_exh_piece_enabled = int(params("doc5_min_exhibition_piece_enabled", default=0) or 0) == 1
+
     new_store_days = int(params("inv_analysis_new_store_days", default=100) or 100)
     new_store_ref_months = int(params("inv_analysis_new_store_ref_months", default=12) or 12)
-    new_store_ref_ratio = float(params("inv_analysis_new_store_ref_pct", default=70.0) or 70.0) / 100.0
-    move_min_sales_12m = int(params("inv_analysis_move_min_sales_12m", default=3) or 3)
-    return_cedis_min_sales_12m = int(params("inv_analysis_return_cedis_min_sales_12m", default=6) or 6)
-    recent_arrival_days = int(params("inv_analysis_recent_arrival_days", default=60) or 60)
     rotates_no_display_cov = float(params("inv_analysis_rotates_no_display_cov_months", default=4.0) or 4.0)
     winners_top_n = int(params("inv_analysis_winners_top_n", default=60) or 60)
     winner_missing_min_sales = int(params("inv_analysis_winner_missing_min_sales", default=6) or 6)
     winner_slow_min_model_sales = int(params("inv_analysis_winner_slow_min_model_sales", default=20) or 20)
     winner_slow_max_share_pct = float(params("inv_analysis_winner_slow_max_share_pct", default=10.0) or 10.0)
-    incoherent_po_cov_months = float(params("inv_analysis_incoherent_po_cov_months", default=12.0) or 12.0)
     no_disc_min_sales = int(params("inv_analysis_no_discount_min_sales_12m", default=6) or 6)
     no_disc_max_cov = float(params("inv_analysis_no_discount_max_cov_months", default=2.0) or 2.0)
-    cov_30 = float(params("inv_analysis_cov_disc_30_months", default=4.0) or 4.0)
-    cov_35 = float(params("inv_analysis_cov_disc_35_months", default=8.0) or 8.0)
-    cov_40 = float(params("inv_analysis_cov_disc_40_months", default=12.0) or 12.0)
     min_price_cost_ratio = float(params("inv_analysis_min_price_cost_ratio", default=1.2) or 1.2)
-    max_disc_cap = float(params("inv_analysis_max_discount_pct", default=60.0) or 60.0)
     disc_step = int(params("inv_analysis_discount_multiple", default=5) or 5)
-    trial_window_days = int(params("trial_duration_days", default=60) or 60)
+
+    # Ejecutar motor DOC 5 compartiendo una sola carga de contexto (0 datos de clientes)
+    doc5_ctx = load_doc5_context(conn, params=params, as_of=as_of)
+    prot_bundle = compute_protected_display_and_kit(conn, context=doc5_ctx)
+    disc_bundle = compute_doc5_discount_suggestions(conn, context=doc5_ctx, protected_display=prot_bundle)
+    red_bundle = compute_doc5_redistribution_plan(
+        conn, context=doc5_ctx, protected_display=prot_bundle, discounts=disc_bundle
+    )
+    qval_bundle = compute_quarterly_threshold_validation(conn, context=doc5_ctx)
+
+    prot_by_ps: Dict[Tuple[int, int], float] = prot_bundle["protected_qty_by_prod_store"]
+    prot_by_p: Dict[int, float] = prot_bundle["protected_qty_by_prod"]
 
     stores = rows_to_dicts(conn.execute("SELECT * FROM stores WHERE active = 1 ORDER BY id").fetchall())
     stores_by_id = {int(s["id"]): s for s in stores}
@@ -291,6 +307,7 @@ def compute_inventory_analysis(
     for ex in exceptions:
         exc_by_prod[int(ex["product_id"])].append(ex)
 
+    photos_disabled = bool(get_photo_index().get_status().get("disabled", True))
     top_product_ids: Set[int] = set()
     photo_by_prod: Dict[int, Tuple[Optional[str], Optional[str]]] = {}
     try:
@@ -305,12 +322,12 @@ def compute_inventory_analysis(
             pid_c = int(pc["product_id"])
             if int(pc["is_top"] or 0) == 1:
                 top_product_ids.add(pid_c)
-            if pc["ppu"] or pc["pfu"]:
+            if not photos_disabled and (pc["ppu"] or pc["pfu"]):
                 photo_by_prod[pid_c] = (pc["ppu"], pc["pfu"])
     except sqlite3.OperationalError:
         pass
     for p in products:
-        if p.get("is_top_manual"):
+        if p.get("is_top_manual") or resolve_product_category(p) == "TOP":
             top_product_ids.add(int(p["id"]))
 
     first_sale_by_store: Dict[int, str] = {}
@@ -322,19 +339,23 @@ def compute_inventory_analysis(
 
     store_age_days: Dict[int, int] = {}
     store_ref_id: Dict[int, Optional[int]] = {}
-    pc_default_id = next((int(s["id"]) for s in stores if str(s.get("code") or "").upper() == "PC"), store_ids_ordered[0] if store_ids_ordered else None)
+    pc_default_id = next(
+        (int(s["id"]) for s in stores if str(s.get("code") or "").upper() == "PC"),
+        store_ids_ordered[0] if store_ids_ordered else None,
+    )
     for s in stores:
         sid = int(s["id"])
         opened_dt = parse_date(s.get("opened_date")) or parse_date(first_sale_by_store.get(sid))
         store_age_days[sid] = max(0, (as_of - opened_dt).days) if opened_dt else 731
         ref_id = s.get("reference_store_id")
-        if ref_id is None and store_age_days[sid] < new_store_ref_months * 30 and pc_default_id and pc_default_id != sid:
+        is_cc = str(s.get("code") or "").upper() == "CC"
+        if ref_id is None and (store_age_days[sid] < new_store_ref_months * 30 or is_cc) and pc_default_id and pc_default_id != sid:
             ref_id = pc_default_id
         store_ref_id[sid] = int(ref_id) if ref_id is not None else None
 
     inv_rows = rows_to_dicts(conn.execute("SELECT * FROM inventory_balances").fetchall())
 
-    # Capas / renglones de costo por ubicación (Complemento 2 pág. 8; respaldo a products.cost)
+    # Capas / renglones de costo por ubicación (`inventory_lots`) con respaldo a `products.cost`
     lot_cost_by_prod_loc: Dict[Tuple[int, int], Tuple[float, float]] = {}
     has_any_lots = False
     try:
@@ -436,7 +457,7 @@ def compute_inventory_analysis(
     else:
         valuation_mode = "costo_clave"
 
-    # Órdenes abiertas sin cliente asignado (vencidas o no — Paso 1) + apuestas vigentes
+    # Órdenes abiertas sin cliente asignado + apuestas vigentes
     po_bets_active: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     po_bets_by_po: Dict[int, Dict[str, Any]] = {}
     try:
@@ -499,7 +520,7 @@ def compute_inventory_analysis(
             "is_bet": int(pol["po_id"]) in po_bets_by_po,
         })
 
-    # Ventas limpias en 4 tiendas + Outlet Colosio
+    # Ventas limpias en tiendas + Outlet Colosio (CERO columnas PII de clientes)
     d_24m = (as_of - timedelta(days=730)).isoformat()
     d_12m = (as_of - timedelta(days=365)).isoformat()
     d_90d = (as_of - timedelta(days=90)).isoformat()
@@ -513,6 +534,7 @@ def compute_inventory_analysis(
     sales_24m_total: Dict[int, float] = defaultdict(float)
     sales_12m_by_store: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
     sales_24m_by_store: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    first_sale_any: Dict[int, str] = {}
     last_sale_any: Dict[int, str] = {}
     last_sale_by_store: Dict[int, Dict[int, str]] = defaultdict(dict)
     disc_90d_samples: Dict[int, List[float]] = defaultdict(list)
@@ -523,7 +545,6 @@ def compute_inventory_analysis(
                discount_valid, order_status, is_return, peak_id
         FROM sales_history
         WHERE channel = 'Tienda'
-          AND is_return = 0
           AND LOWER(COALESCE(order_status, '')) != 'informativo'
           AND sale_date <= ?
         """,
@@ -535,8 +556,9 @@ def compute_inventory_analysis(
         pk_id = sr["peak_id"]
         if pk_id is not None and peak_class_by_id.get(int(pk_id)) in EXCLUDED_PEAK_CLASSES:
             continue
-        units = float(sr["units"] or 0.0)
-        if units <= 0:
+        raw_u = float(sr["units"] or 0.0)
+        units = -abs(raw_u) if (sr["is_return"] and raw_u > 0) else raw_u
+        if units == 0:
             continue
         sid_raw = sr["store_id"]
         is_outlet_sale = (sid_raw is None) and ("outlet" in _norm(sr["branch_name"]))
@@ -546,12 +568,15 @@ def compute_inventory_analysis(
             continue
 
         sdate = str(sr["sale_date"])[:10]
-        if pid not in last_sale_any or sdate > last_sale_any[pid]:
-            last_sale_any[pid] = sdate
-        if sid_raw is not None:
-            sid = int(sid_raw)
-            if sid not in last_sale_by_store[pid] or sdate > last_sale_by_store[pid][sid]:
-                last_sale_by_store[pid][sid] = sdate
+        if units > 0:
+            if pid not in first_sale_any or sdate < first_sale_any[pid]:
+                first_sale_any[pid] = sdate
+            if pid not in last_sale_any or sdate > last_sale_any[pid]:
+                last_sale_any[pid] = sdate
+            if sid_raw is not None:
+                sid = int(sid_raw)
+                if sid not in last_sale_by_store[pid] or sdate > last_sale_by_store[pid][sid]:
+                    last_sale_by_store[pid][sid] = sdate
 
         if sdate >= d_24m:
             sales_24m_total[pid] += units
@@ -561,62 +586,20 @@ def compute_inventory_analysis(
             sales_12m_total[pid] += units
             if sid_raw is not None:
                 sales_12m_by_store[pid][int(sid_raw)] += units
-        if sdate >= d_90d and ((sr["discount_valid"] is None) or int(sr["discount_valid"]) == 1):
+        if units > 0 and sdate >= d_90d and ((sr["discount_valid"] is None) or int(sr["discount_valid"]) == 1):
             dp = float(sr["discount_pct"] or 0.0)
             if 0.0 <= dp <= 90.0:
                 disc_90d_samples[pid].append(dp)
 
-    first_entry_any: Dict[int, str] = {}
+    first_entry_any: Dict[int, str] = dict(doc5_ctx["first_receipt_any"])
     last_entry_by_store: Dict[Tuple[int, int], str] = {}
-    try:
-        for ev in conn.execute(
-            "SELECT product_id, store_id, event_type, event_date FROM floor_display_events WHERE event_date <= ?",
-            (as_of.isoformat(),),
-        ).fetchall():
-            pid = int(ev["product_id"])
-            edate = str(ev["event_date"])[:10]
-            etype = ev["event_type"]
-            if etype in ("entrada_piso", "recepcion_inicial"):
-                if pid not in first_entry_any or edate < first_entry_any[pid]:
-                    first_entry_any[pid] = edate
-            if etype == "entrada_piso" and ev["store_id"] is not None:
-                key = (pid, int(ev["store_id"]))
-                if key not in last_entry_by_store or edate > last_entry_by_store[key]:
-                    last_entry_by_store[key] = edate
-    except sqlite3.OperationalError:
-        pass
-
-    try:
-        for tr in conn.execute("SELECT product_id, store_id, first_exhibition_date, current_streak_start_date FROM floor_tenure").fetchall():
-            pid = int(tr["product_id"])
-            sid = int(tr["store_id"])
-            fdt = tr["first_exhibition_date"]
-            sdt = tr["current_streak_start_date"] or fdt
-            if fdt and (pid not in first_entry_any or str(fdt) < first_entry_any[pid]):
-                first_entry_any[pid] = str(fdt)[:10]
-            if sdt:
-                key = (pid, sid)
-                if key not in last_entry_by_store or str(sdt) > last_entry_by_store[key]:
-                    last_entry_by_store[key] = str(sdt)[:10]
-    except sqlite3.OperationalError:
-        pass
+    for pid_e, st_map_e in doc5_ctx["entry_by_store"].items():
+        for sid_e, dt_e in st_map_e.items():
+            last_entry_by_store[(int(pid_e), int(sid_e))] = dt_e
 
     # Cooldowns activos de Sección 14 (90d misma tienda; 60d Almacén sin exhibir)
-    cooldown_same_store: Set[Tuple[int, int]] = set()
-    cooldown_almacen_60d: Set[int] = set()
-    try:
-        for cd in conn.execute(
-            "SELECT product_id, store_id, cooldown_kind FROM movement_cooldowns WHERE until_date >= ?",
-            (as_of.isoformat(),),
-        ).fetchall():
-            pid_c = int(cd["product_id"])
-            kind = cd["cooldown_kind"]
-            if kind == "resuggest_store_90d" and cd["store_id"] is not None:
-                cooldown_same_store.add((pid_c, int(cd["store_id"])))
-            elif kind == "almacen_sin_exhibir_60d":
-                cooldown_almacen_60d.add(pid_c)
-    except sqlite3.OperationalError:
-        pass
+    cooldown_same_store: Set[Tuple[int, int]] = set(doc5_ctx["cooldown_same_store"])
+    cooldown_almacen_60d: Set[int] = set(doc5_ctx["cooldown_almacen_60d"])
 
     # Sets oficiales + aproximados (modelo + tela en Salas — Sec. 14)
     set_members: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
@@ -658,7 +641,7 @@ def compute_inventory_analysis(
             for mpid, _ in mems:
                 prod_to_sets[mpid].append(skey)
 
-    # PASO 1 y PASO 2: Base por producto y Descuento sugerido
+    # PASO 1 y PASO 2 (DOC 5 Sec. 2 y Sec. 6 — cascada de 14 pasos sin piso de margen ni /12 fijo)
     base_by_prod: Dict[int, Dict[str, Any]] = {}
     out_of_analysis_rows: List[Dict[str, Any]] = []
     where_loc_totals: Dict[str, Dict[str, Any]] = {
@@ -680,11 +663,12 @@ def compute_inventory_analysis(
         model_u = str(p.get("model_name") or "").strip().upper()
         cat_b = _broad_category(p.get("category"))
         for sid, u24 in sales_24m_by_store.get(pid, {}).items():
-            cat_sales_24m_by_store[cat_b][sid] += u24
-            if model_u:
-                model_sales_24m_by_store[model_u][sid] += u24
+            if u24 > 0:
+                cat_sales_24m_by_store[cat_b][sid] += u24
+                if model_u:
+                    model_sales_24m_by_store[model_u][sid] += u24
         for sid, u12 in sales_12m_by_store.get(pid, {}).items():
-            if model_u:
+            if u12 > 0 and model_u:
                 model_sales_12m_by_store[model_u][sid] += u12
 
     no_discount_rows: List[Dict[str, Any]] = []
@@ -708,7 +692,8 @@ def compute_inventory_analysis(
         st_cost_map = dict(store_cost_by_prod.get(pid, {}))
         total_cost_val = cedis_c + sum(st_cost_map.values()) + outlet_c + rez_c
 
-        out_flag, out_reason = _is_out_of_analysis(p, pid in decimal_qty_prods)
+        creata_cat = resolve_product_category(p)
+        out_flag, out_reason = _is_out_of_analysis(p, pid in decimal_qty_prods, creata_cat)
         sup = suppliers.get(int(p["supplier_id"])) if p.get("supplier_id") else {}
         sup_name = (sup or {}).get("name", "")
         photos = photo_by_prod.get(pid, (None, None))
@@ -719,6 +704,7 @@ def compute_inventory_analysis(
                 "sku": p["sku"],
                 "name": p["name"],
                 "category": p["category"],
+                "creata_category": creata_cat,
                 "supplier_id": p.get("supplier_id"),
                 "supplier_name": sup_name,
                 "photo_product_url": photos[0],
@@ -740,24 +726,61 @@ def compute_inventory_analysis(
         where_loc_totals["REZAGADOS"]["pieces"] += int(round(rez_q))
         where_loc_totals["REZAGADOS"]["cost_value"] += rez_c
 
-        first_dt = (
-            parse_date(first_entry_any.get(pid))
-            or parse_date(p.get("first_received_date"))
-            or parse_date(p.get("first_exhibition_date"))
+        first_rec_str = (
+            first_entry_any.get(pid)
+            or p.get("first_received_date")
+            or p.get("first_exhibition_date")
         )
-        age_days = max(0, (as_of - first_dt).days) if first_dt else 731
-        last_sale_dt = parse_date(last_sale_any.get(pid))
-        days_since_sale_any = max(0, (as_of - last_sale_dt).days) if last_sale_dt else age_days
-        days_no_sale_net = min(days_since_sale_any, age_days)
-
-        cat_norm = _norm(p.get("category"))
-        is_cedis_cat = cat_norm in CEDIS_DELIVERY_CATEGORIES
-        sellable_qty = max(0.0, total_stock_q - sum(st_exh_map.values())) if is_cedis_cat else total_stock_q
+        entry_map_pid = {
+            sid_k: last_entry_by_store[(pid, sid_k)]
+            for sid_k in st_exh_map
+            if (pid, sid_k) in last_entry_by_store
+        }
+        prot_st_map = {sid_k: float(prot_by_ps.get((pid, sid_k), 0.0)) for sid_k in st_exh_map}
+        prot_total = float(prot_by_p.get(pid, 0.0))
 
         incoming_q = incoming_qty_by_prod.get(pid, 0.0)
-        s12 = sales_12m_total.get(pid, 0.0)
-        s24 = sales_24m_total.get(pid, 0.0)
-        coverage_months: Optional[float] = ((sellable_qty + incoming_q) / (s12 / 12.0)) if s12 > 0 else None
+        s12 = max(0.0, sales_12m_total.get(pid, 0.0))
+        s24 = max(0.0, sales_24m_total.get(pid, 0.0))
+        cedis_equiv_q = cedis_q + sum(st_wh_rel_map.values())
+
+        metrics = compute_adjusted_sales_metrics(
+            clean_units_12m=s12,
+            first_receipt_date=str(first_rec_str)[:10] if first_rec_str else None,
+            first_sale_date=first_sale_any.get(pid),
+            as_of=as_of,
+            params=params,
+            last_sale_network_date=last_sale_any.get(pid),
+            last_sale_by_store=last_sale_by_store.get(pid),
+            entry_date_by_store=entry_map_pid,
+            store_qty_by_store=st_exh_map,
+            cedis_qty=cedis_equiv_q,
+            incoming_qty=incoming_q,
+            protected_display_qty=prot_total,
+            protected_display_by_store=prot_st_map,
+            category=str(p.get("category") or ""),
+        )
+
+        age_days = metrics["days_available"]
+        days_no_sale_net = metrics["days_no_sale_network"]
+        coverage_months = metrics["coverage_months"]
+        coverage_raw = metrics["coverage_raw"]
+        sellable_qty = metrics["sellable_stock_qty"]
+        is_cedis_cat = metrics["is_cedis_only_category"]
+        is_new = metrics["is_new"]
+        family = classify_doc5_product_family(p.get("category"), p.get("catalog_subcategory"))
+        th_fam = get_doc5_family_thresholds(family, params)
+
+        unprot_store_q = sum(max(0.0, q - prot_st_map.get(sid_k, 0.0)) for sid_k, q in st_exh_map.items())
+        evaluatable_qty = cedis_equiv_q + unprot_store_q + outlet_q + rez_q
+        max_store_days = max(
+            (
+                metrics["days_no_sale_store"].get(sid_k, 0)
+                for sid_k, q in st_exh_map.items()
+                if max(0.0, q - prot_st_map.get(sid_k, 0.0)) > 0
+            ),
+            default=0,
+        )
 
         samples_90 = disc_90d_samples.get(pid) or []
         if samples_90:
@@ -765,73 +788,113 @@ def compute_inventory_analysis(
         else:
             curr_disc_5 = round_discount_to_multiple_of_5(float(p.get("current_discount_pct") or 0.0), step=disc_step, max_cap=max_disc_cap)
 
-        is_discontinued = (p.get("status") or "") in DISCONTINUED_STATUSES
+        is_discontinued = (creata_cat == "DESCON") or ((p.get("status") or "") in DISCONTINUED_STATUSES)
+        is_top_prod = (creata_cat == "TOP") or (pid in top_product_ids)
         list_price = float(p.get("list_price") or 0.0)
         unit_cost = (total_cost_val / total_stock_q) if total_stock_q > 0 else float(p.get("cost") or 0.0)
         price_review_flag = (list_price <= 0.0) or (unit_cost > 0.0 and list_price < min_price_cost_ratio * unit_cost)
 
-        # PASO 2: Descuento sugerido en orden exacto 1..8
+        # CASCADA DE 14 PASOS DOC 5 SEC. 6 (sin piso de margen, EXMAE tope 35% solo en cobertura)
         no_discount_flag = False
-        if is_discontinued and s12 <= 0:
-            sug_disc = 55.0
-            disc_reason = "Descontinuado y sin venta en 12 meses"
-        elif age_days < recent_arrival_days and s12 <= 0:
-            sug_disc = 0.0
-            disc_reason = f"Recién llegado ({age_days} días) y sin venta: primero se exhibe"
-        elif s12 <= 0:
-            if s24 <= 0 and age_days >= 365:
-                sug_disc = 55.0
-                disc_reason = f"Sin venta en 24 meses (edad {age_days} días)"
-            elif days_no_sale_net >= slow_200_days:
-                sug_disc = 50.0
-                disc_reason = f"Sin venta en 12 meses ({days_no_sale_net} días sin venta en red)"
-            elif days_no_sale_net >= slow_remate_days:
-                sug_disc = 45.0
-                disc_reason = f"Sin venta en 12 meses ({days_no_sale_net} días sin venta en red)"
-            elif days_no_sale_net >= slow_vigilar_days:
-                sug_disc = 40.0
-                disc_reason = f"Sin venta en 12 meses ({days_no_sale_net} días sin venta en red)"
+        exmae_capped = False
+        suggest_outlet = False
+        top_excess_alert = False
+        sug_disc = 0.0
+        rule_step = 14
+
+        if evaluatable_qty <= 0 and prot_total > 0:
+            rule_step = 2
+            disc_reason = "100% protegido como display (kit de camas o display fijo)"
+        elif is_new or (p.get("status") == "Prueba" and age_days < new_product_days):
+            rule_step = 3
+            disc_reason = f"Nuevo en evaluación ({age_days} días < {new_product_days}d): sin descuento"
+        elif is_top_prod:
+            rule_step = 4
+            if coverage_months is not None and coverage_months > top_excess_cov:
+                top_excess_alert = True
+                disc_reason = f"TOP sin descuento — ALERTA exceso de cobertura ({coverage_months:.1f}m > {top_excess_cov:.0f}m)"
             else:
-                sug_disc = 30.0
-                disc_reason = f"Sin venta en 12 meses ({days_no_sale_net} días sin venta en red)"
+                disc_reason = "Producto TOP: excluido de descuento automático"
+        elif is_discontinued and s12 <= 0:
+            rule_step = 5
+            sug_disc = liquidation_pct
+            suggest_outlet = True
+            disc_reason = f"Descontinuado sin venta en 12 meses: liquidación {int(liquidation_pct)}%"
+        elif s24 <= 0 and age_days >= 365:
+            rule_step = 6
+            sug_disc = liquidation_pct
+            suggest_outlet = True
+            disc_reason = f"Sin venta en 24 meses ({age_days} días): liquidación {int(liquidation_pct)}%"
+        elif s12 <= 0 and days_no_sale_net >= th_fam["slow_days"]:
+            rule_step = 7
+            cyc = compute_doc5_slow_cycle_discount(days_no_sale_net, family, params, current_discount_pct=curr_disc_5)
+            sug_disc = cyc["discount_pct"]
+            suggest_outlet = bool(cyc["suggest_outlet"])
+            disc_reason = f"Sin venta en 12m ({days_no_sale_net}d, familia {family}): ciclo automático {int(sug_disc)}%" + (
+                " — sugerir outlet" if suggest_outlet else ""
+            )
         elif is_discontinued:
-            sug_disc = 40.0
-            disc_reason = f"Descontinuado con venta en 12 meses ({int(round(s12))} pzas)"
+            rule_step = 8
+            rez_dt = parse_date(p.get("rezagado_start_date"))
+            days_in_desc = max(0, (as_of - rez_dt).days) if rez_dt else days_no_sale_net
+            eff_days = max(th_fam["cycle_entry_days"] + days_in_desc, days_no_sale_net)
+            cyc = compute_doc5_slow_cycle_discount(eff_days, family, params, current_discount_pct=curr_disc_5)
+            sug_disc = max(30.0, cyc["discount_pct"])
+            suggest_outlet = bool(cyc["suggest_outlet"])
+            disc_reason = f"DESCON con venta ({int(round(s12))} pzas/12m): ciclo {int(sug_disc)}%" + (
+                " — sugerir outlet" if suggest_outlet else ""
+            )
+        elif max_store_days >= th_fam["slow_days"] and (coverage_months is None or coverage_months > cov_30):
+            rule_step = 9
+            cyc = compute_doc5_slow_cycle_discount(max_store_days, family, params, current_discount_pct=curr_disc_5)
+            sug_disc = cyc["discount_pct"]
+            suggest_outlet = bool(cyc["suggest_outlet"])
+            disc_reason = f"Lento en tienda ({max_store_days}d sin venta, familia {family}): ciclo {int(sug_disc)}%" + (
+                " — sugerir outlet" if suggest_outlet else ""
+            )
+        elif s12 <= 0:
+            rule_step = 10
+            disc_reason = f"Sin venta ({days_no_sale_net}d < plazo {th_fam['slow_days']}d de {family}): exhibir antes de descontar"
         elif coverage_months is not None and coverage_months > cov_40:
-            sug_disc = 40.0
+            rule_step = 11
+            sug_disc = cov_p3
             disc_reason = f"Cobertura {coverage_months:.1f} meses (> {cov_40:.0f} meses)"
+            if creata_cat == "EXMAE" and not is_rotation_cut and sug_disc > exmae_cov_cap:
+                sug_disc = exmae_cov_cap
+                exmae_capped = True
+                disc_reason += f" — tope EXMAE {int(exmae_cov_cap)}%"
         elif coverage_months is not None and coverage_months > cov_35:
-            sug_disc = 35.0
+            rule_step = 12
+            sug_disc = cov_p2
             disc_reason = f"Cobertura {coverage_months:.1f} meses (> {cov_35:.0f} meses)"
+            if creata_cat == "EXMAE" and not is_rotation_cut and sug_disc > exmae_cov_cap:
+                sug_disc = exmae_cov_cap
+                exmae_capped = True
+                disc_reason += f" — tope EXMAE {int(exmae_cov_cap)}%"
         elif coverage_months is not None and coverage_months > cov_30:
-            sug_disc = 30.0
+            rule_step = 13
+            sug_disc = cov_p1
             disc_reason = f"Cobertura {coverage_months:.1f} meses (> {cov_30:.0f} meses)"
+            if creata_cat == "EXMAE" and not is_rotation_cut and sug_disc > exmae_cov_cap:
+                sug_disc = exmae_cov_cap
+                exmae_capped = True
+                disc_reason += f" — tope EXMAE {int(exmae_cov_cap)}%"
         elif s12 >= no_disc_min_sales and coverage_months is not None and coverage_months < no_disc_max_cov:
-            sug_disc = 0.0
+            rule_step = 14
             no_discount_flag = True
-            disc_reason = f"No descontar: vendió {int(round(s12))} pzas en 12m y cobertura {coverage_months:.1f} meses (< {no_disc_max_cov:.0f}m)"
+            disc_reason = (
+                f"No descontar: vendió {int(round(s12))} pzas en 12m ({metrics['adjusted_monthly_sales_1d']}/mes) "
+                f"y cobertura {coverage_months:.1f} meses (< {no_disc_max_cov:.0f}m)"
+            )
         else:
-            sug_disc = 0.0
+            rule_step = 14
             disc_reason = f"Rotación sana (cobertura {coverage_months:.1f} meses)" if coverage_months is not None else "Sin sugerencia"
 
         if sug_disc > 0 and curr_disc_5 > sug_disc:
             sug_disc = curr_disc_5
-            disc_reason += f"; conserva descuento actual mayor ({int(curr_disc_5)}%)"
+            disc_reason += f"; conserva mediana 90d ({int(curr_disc_5)}%)"
 
         sug_disc = round_discount_to_multiple_of_5(min(sug_disc, max_disc_cap), step=disc_step, max_cap=max_disc_cap)
-
-        maestra_capped = False
-        if (p.get("status") == "Maestra") and not is_rotation_cut and sug_disc > 0:
-            m_max = float(params("maestra_max_discount_pct", category=p.get("category"), default=35.0) or 35.0)
-            m_min = float(params("maestra_min_margin_pct", category=p.get("category"), default=35.0) or 35.0)
-            capped = min(sug_disc, round_discount_to_multiple_of_5(m_max, step=disc_step, max_cap=max_disc_cap))
-            if not price_review_flag and list_price > 0 and unit_cost > 0:
-                while capped >= 10.0 and compute_margin_pct(list_price, capped, unit_cost) < m_min:
-                    capped = max(0.0, capped - disc_step)
-            if capped < sug_disc:
-                maestra_capped = True
-                sug_disc = capped
-                disc_reason += f" (tope Maestra {int(m_max)}% / margen mín. {int(m_min)}%)"
 
         if price_review_flag:
             disc_price = None
@@ -848,8 +911,12 @@ def compute_inventory_analysis(
             excl_sids = {int(ex["store_id"]) for ex in exc_by_prod.get(pid, []) if ex.get("exception_type") == "exclude"}
             allowed_store_ids = [sid for sid in store_ids_ordered if sid not in excl_sids]
 
-        trial_start = parse_date(p.get("trial_start_date")) or first_dt
-        in_trial_60d = (p.get("status") == "Prueba") and (trial_start is not None) and ((as_of - trial_start).days < trial_window_days)
+        trial_start = parse_date(p.get("trial_start_date")) or parse_date(metrics["first_availability_date"])
+        in_trial_60d = is_new or (
+            (p.get("status") == "Prueba" or creata_cat == "NEW")
+            and (trial_start is not None)
+            and ((as_of - trial_start).days < new_product_days)
+        )
 
         rec = {
             "product_id": pid,
@@ -857,14 +924,18 @@ def compute_inventory_analysis(
             "name": p["name"],
             "category": p["category"],
             "broad_category": _broad_category(p.get("category")),
+            "family": family,
+            "family_slow_days": th_fam["slow_days"],
             "furniture_type": _furniture_type(p),
             "model_name": (p.get("model_name") or "").strip(),
+            "creata_category": creata_cat,
             "status": p.get("status") or "",
             "supplier_id": p.get("supplier_id"),
             "supplier_name": sup_name,
             "photo_product_url": photos[0],
             "photo_finish_url": photos[1],
-            "is_top": pid in top_product_ids,
+            "is_top": is_top_prod,
+            "is_new": is_new,
             "is_discontinued": is_discontinued,
             "is_cedis_cat": is_cedis_cat,
             "in_trial_60d": in_trial_60d,
@@ -872,6 +943,8 @@ def compute_inventory_analysis(
             "cedis_cost": round(cedis_c, 2),
             "store_qty": st_exh_map,
             "store_cost": st_cost_map,
+            "protected_display_qty": prot_total,
+            "protected_store_qty": prot_st_map,
             "outlet_qty": outlet_q,
             "rezagados_qty": rez_q,
             "total_stock_qty": total_stock_q,
@@ -881,42 +954,53 @@ def compute_inventory_analysis(
             "incoming_cost": round(incoming_cost_by_prod.get(pid, 0.0), 2),
             "sales_12m_total": s12,
             "sales_24m_total": s24,
-            "sales_12m_by_store": {sid: sales_12m_by_store.get(pid, {}).get(sid, 0.0) for sid in store_ids_ordered},
-            "sales_24m_by_store": {sid: sales_24m_by_store.get(pid, {}).get(sid, 0.0) for sid in store_ids_ordered},
+            "months_available": metrics["months_available"],
+            "adjusted_monthly_sales": metrics["adjusted_monthly_sales"],
+            "adjusted_monthly_sales_raw": metrics["adjusted_monthly_sales_raw"],
+            "annualized_sales": metrics["annualized_sales"],
+            "sales_12m_by_store": {sid: max(0.0, sales_12m_by_store.get(pid, {}).get(sid, 0.0)) for sid in store_ids_ordered},
+            "sales_24m_by_store": {sid: max(0.0, sales_24m_by_store.get(pid, {}).get(sid, 0.0)) for sid in store_ids_ordered},
             "age_days": age_days,
             "days_no_sale_net": days_no_sale_net,
-            "coverage_months": round(coverage_months, 1) if coverage_months is not None else None,
-            "coverage_raw": coverage_months,
+            "coverage_months": coverage_months,
+            "coverage_raw": coverage_raw,
             "list_price": round(list_price, 2),
             "unit_cost": round(unit_cost, 2),
             "current_discount_pct": curr_disc_5,
             "suggested_discount_pct": sug_disc,
             "discount_reason": disc_reason,
+            "discount_rule_step": rule_step,
             "discounted_price": disc_price,
             "margin_after_pct": margin_after,
             "below_cost": below_cost,
             "price_review_flag": price_review_flag,
             "price_review_label": "Revisar precio" if price_review_flag else "",
-            "maestra_capped": maestra_capped,
+            "maestra_capped": exmae_capped,
+            "exmae_capped": exmae_capped,
+            "suggest_outlet": suggest_outlet,
+            "top_excess_alert": top_excess_alert,
             "no_discount": no_discount_flag,
             "allowed_store_ids": allowed_store_ids,
         }
         base_by_prod[pid] = rec
 
-        if no_discount_flag:
+        if no_discount_flag or is_top_prod:
             no_discount_rows.append({
                 "product_id": pid,
                 "sku": p["sku"],
                 "name": p["name"],
                 "category": p["category"],
+                "creata_category": creata_cat,
                 "supplier_id": p.get("supplier_id"),
                 "supplier_name": sup_name,
                 "photo_product_url": photos[0],
                 "photo_finish_url": photos[1],
                 "pieces": int(round(total_stock_q)),
                 "sales_12m": int(round(s12)),
-                "coverage_months": rec["coverage_months"],
+                "adjusted_monthly_sales": metrics["adjusted_monthly_sales"],
+                "coverage_months": coverage_months,
                 "current_discount_pct": curr_disc_5,
+                "top_excess_alert": top_excess_alert,
                 "reason": disc_reason,
             })
 
@@ -926,6 +1010,8 @@ def compute_inventory_analysis(
                 "sku": p["sku"],
                 "name": p["name"],
                 "category": p["category"],
+                "creata_category": creata_cat,
+                "family": family,
                 "status": p.get("status") or "",
                 "supplier_id": p.get("supplier_id"),
                 "supplier_name": sup_name,
@@ -933,10 +1019,15 @@ def compute_inventory_analysis(
                 "photo_finish_url": photos[1],
                 "pieces": int(round(total_stock_q)),
                 "cost_value": round(total_cost_val, 2),
-                "coverage_months": rec["coverage_months"],
+                "months_available": metrics["months_available"],
+                "adjusted_monthly_sales": metrics["adjusted_monthly_sales"],
+                "coverage_months": coverage_months,
                 "days_no_sale": days_no_sale_net,
                 "current_discount_pct": curr_disc_5,
                 "suggested_discount_pct": sug_disc,
+                "rule_step": rule_step,
+                "suggest_outlet": suggest_outlet,
+                "exmae_capped": exmae_capped,
                 "reason": disc_reason,
                 "list_price": round(list_price, 2),
                 "discounted_price": disc_price,
@@ -946,7 +1037,7 @@ def compute_inventory_analysis(
                 "price_review_label": "Revisar precio" if price_review_flag else "",
             })
 
-    # PASO 7 (precalculado para prioridad de llenado de lugar liberado Sec. 14): Ganadores por tienda
+    # PASO 7: Ganadores por tienda
     winner_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for pid, rec in base_by_prod.items():
         if rec["broad_category"] not in WINNERS_BROAD_CATEGORIES or not rec["model_name"]:
@@ -988,7 +1079,7 @@ def compute_inventory_analysis(
         mname = (p.get("model_name") or "").strip()
         if bc not in WINNERS_BROAD_CATEGORIES or not mname:
             continue
-        s12_p = sales_12m_total.get(pid, 0.0)
+        s12_p = max(0.0, sales_12m_total.get(pid, 0.0))
         if s12_p <= 0 and incoming_qty_by_prod.get(pid, 0.0) <= 0:
             continue
         gkey = (mname.upper(), bc)
@@ -1016,7 +1107,7 @@ def compute_inventory_analysis(
         wg["total_sales_12m"] += s12_p
         wg["incoming_qty"] += incoming_qty_by_prod.get(pid, 0.0)
         for sid in store_ids_ordered:
-            wg["by_store_sales"][sid] += sales_12m_by_store.get(pid, {}).get(sid, 0.0)
+            wg["by_store_sales"][sid] += max(0.0, sales_12m_by_store.get(pid, {}).get(sid, 0.0))
 
     sorted_winners = sorted(
         winner_groups.values(),
@@ -1089,25 +1180,43 @@ def compute_inventory_analysis(
             "reading": "; ".join(readings) if readings else "Distribución equilibrada",
         })
 
-    # PASO 3 + SECCIÓN 14: Lentos en tienda, Regreso a CEDIS y Sets completos
-    raw_store_days: Dict[Tuple[int, int], Tuple[int, bool, Optional[str]]] = {}
+    # PASO 3 (DOC 5 Sec. 7.1 + Sec. 14 sets): Lentos en tienda por familia (60d/90d/120d), excluyendo display protegido
+    model_pieces_in_store: Dict[Tuple[int, str], float] = defaultdict(float)
+    for pid, rec in base_by_prod.items():
+        mu = rec["model_name"].upper()
+        if mu:
+            for sid, sq in rec["store_qty"].items():
+                if sq > 0:
+                    model_pieces_in_store[(sid, mu)] += sq
+
+    raw_store_days: Dict[Tuple[int, int], Tuple[int, bool, Optional[str], float]] = {}
     for pid, rec in base_by_prod.items():
         if rec["in_trial_60d"]:
             continue
         for sid, sq in rec["store_qty"].items():
             if sq <= 0 or store_age_days.get(sid, 0) < new_store_days:
                 continue
+            prot_q = float(prot_by_ps.get((pid, sid), 0.0))
+            unprot_q = max(0.0, sq - prot_q)
+            if unprot_q <= 0:
+                continue
+            if min_exh_piece_enabled and unprot_q <= 1 and rec["sales_12m_total"] >= return_cedis_min_annual:
+                continue
+            mu = rec["model_name"].upper()
+            if model_sample_enabled and mu and model_pieces_in_store.get((sid, mu), 0.0) <= 1 and rec["sales_12m_total"] >= return_cedis_min_annual:
+                continue
+
             ls_str = last_sale_by_store.get(pid, {}).get(sid)
             ls_dt = parse_date(ls_str)
             le_str = last_entry_by_store.get((pid, sid)) or products_by_id[pid].get("first_exhibition_date")
             le_dt = parse_date(le_str)
             missing_entry = le_dt is None
-            days_entry = max(0, (as_of - le_dt).days) if le_dt else 731
+            days_entry = max(0, (as_of - le_dt).days) if le_dt else max(rec["age_days"], 731 if not first_entry_any.get(pid) else rec["age_days"])
             dns = min(max(0, (as_of - ls_dt).days), days_entry) if ls_dt is not None else days_entry
-            raw_store_days[(pid, sid)] = (dns, missing_entry, ls_str)
+            raw_store_days[(pid, sid)] = (dns, missing_entry, ls_str, unprot_q)
 
-    effective_store_days: Dict[Tuple[int, int], Tuple[int, bool, Optional[str], Optional[str], bool]] = {}
-    for (pid, sid), (dns, miss, ls_str) in raw_store_days.items():
+    effective_store_days: Dict[Tuple[int, int], Tuple[int, bool, Optional[str], Optional[str], bool, float]] = {}
+    for (pid, sid), (dns, miss, ls_str, unprot_q) in raw_store_days.items():
         eff_dns = dns
         best_skey = None
         best_approx = False
@@ -1118,7 +1227,7 @@ def compute_inventory_analysis(
                 eff_dns = min(eff_dns, min(present_days))
                 best_skey = skey
                 best_approx = bool(set_is_approx.get(skey, False))
-        effective_store_days[(pid, sid)] = (eff_dns, miss, ls_str, best_skey, best_approx)
+        effective_store_days[(pid, sid)] = (eff_dns, miss, ls_str, best_skey, best_approx, unprot_q)
 
     incomplete_set_needs: Dict[Tuple[int, str], List[int]] = defaultdict(list)
     for skey, mems in set_members.items():
@@ -1133,20 +1242,26 @@ def compute_inventory_analysis(
                         incomplete_set_needs[(mpid, skey)].append(sid)
 
     slow_stores_by_prod: Dict[int, Set[int]] = defaultdict(set)
-    for (pid, sid), (dns, _, _, _, _) in effective_store_days.items():
-        if dns >= slow_vigilar_days:
+    for (pid, sid), (dns, _, _, _, _, _) in effective_store_days.items():
+        if dns >= base_by_prod[pid]["family_slow_days"]:
             slow_stores_by_prod[pid].add(sid)
 
     dismantled_sets_by_store: Dict[Tuple[str, int], Tuple[int, str]] = {}
     exiting_models_by_store: Dict[int, Set[str]] = defaultdict(set)
     slow_candidates = sorted(
-        [(pid, sid, info) for (pid, sid), info in effective_store_days.items() if info[0] >= slow_vigilar_days],
+        [
+            (pid, sid, info)
+            for (pid, sid), info in effective_store_days.items()
+            if info[0] >= base_by_prod[pid]["family_slow_days"]
+        ],
         key=lambda x: (-x[2][0], x[0], x[1]),
     )
 
     decision_by_pair: Dict[Tuple[int, int], Dict[str, Any]] = {}
-    for pid, sid, (dns, missing_entry, last_sale_str, skey, is_approx_set) in slow_candidates:
+    for pid, sid, (dns, missing_entry, last_sale_str, skey, is_approx_set, unprot_q) in slow_candidates:
         rec = base_by_prod[pid]
+        family = rec["family"]
+        th_fam = get_doc5_family_thresholds(family, params)
         model_u = rec["model_name"].upper()
         origin_st = stores_by_id[sid]
         comp_sales = [
@@ -1190,19 +1305,21 @@ def compute_inventory_analysis(
                     set_target_approx = is_approx_set
 
         target_sid: Optional[int] = None
-        clock_disc = 50.0 if dns >= slow_200_days else (45.0 if dns >= slow_remate_days else 40.0)
+        cyc = compute_doc5_slow_cycle_discount(dns, family, params, current_discount_pct=rec["current_discount_pct"])
+        cycle_disc = cyc["discount_pct"]
 
-        # ORDEN DE DECISIÓN SECCIÓN 14 (6 prioridades)
-        if rec["is_discontinued"] or rec["suggested_discount_pct"] >= 55.0:
+        # REGLAS DOC 5 SEC. 7.1 + COMPLETADO DE SETS SEC. 14
+        if rec["is_discontinued"]:
             decision_step = 1
+            action_code = "SALE_REMATAR"
             movement = "Sale: rematar y enviar a outlet"
             movement_short = "Sale"
-            store_disc = max(rec["suggested_discount_pct"], clock_disc)
-            disc_label = "Descontinuado" if rec["is_discontinued"] else f"Descuento sugerido {int(rec['suggested_discount_pct'])}%"
+            store_disc = max(rec["suggested_discount_pct"], cycle_disc)
             days_txt = dns if not missing_entry else "más de 2 años"
-            explanation = f"{disc_label} con {days_txt} días sin venta en {origin_st['name']}. Sale a outlet."
+            explanation = f"Descontinuado con {days_txt} días sin venta en {origin_st['name']}. Sale a outlet."
         elif set_target_sid is not None:
             decision_step = 2
+            action_code = "SALE_MOVER"
             t_name = stores_by_id[set_target_sid]["name"]
             t_s12 = int(round(rec["sales_12m_by_store"].get(set_target_sid, 0.0)))
             movement = "Completa set en otra tienda"
@@ -1213,8 +1330,17 @@ def compute_inventory_analysis(
             explanation = f"En {origin_st['name']} vendió {own_s12} pzas; completa set incompleto en {t_name} (vendió {t_s12} pzas en 12m){approx_tag}."
             if set_target_skey:
                 dismantled_sets_by_store[(set_target_skey, sid)] = (pid, t_name)
+        elif rec["suggested_discount_pct"] >= liquidation_pct:
+            decision_step = 1
+            action_code = "SALE_REMATAR"
+            movement = "Sale: rematar y enviar a outlet"
+            movement_short = "Sale"
+            store_disc = max(rec["suggested_discount_pct"], cycle_disc)
+            days_txt = dns if not missing_entry else "más de 2 años"
+            explanation = f"Descuento sugerido {int(rec['suggested_discount_pct'])}% con {days_txt} días sin venta en {origin_st['name']}. Sale a outlet."
         elif best_other_sid is not None and best_other_s12 >= move_min_sales_12m:
             decision_step = 3
+            action_code = "SALE_MOVER"
             t_name = stores_by_id[best_other_sid]["name"]
             movement = f"Sale: mover a {t_name}"
             movement_short = "Sale"
@@ -1223,37 +1349,45 @@ def compute_inventory_analysis(
             explanation = f"En tu tienda vendió {own_s12} piezas; en {t_name} vendió {int(round(best_other_s12))}. Se mueve a donde rota."
             if skey:
                 dismantled_sets_by_store[(skey, sid)] = (pid, t_name)
-        elif rec["is_cedis_cat"] and rec["sales_12m_total"] >= return_cedis_min_sales_12m:
+        elif rec["is_cedis_cat"] and rec["annualized_sales"] >= return_cedis_min_annual:
             decision_step = 4
+            action_code = "REGRESA_CEDIS"
             movement = "Regresa a CEDIS"
             movement_short = "Regresa a CEDIS"
-            store_disc = rec["suggested_discount_pct"]  # Sin descuento de remate
+            store_disc = rec["suggested_discount_pct"]
             explanation = (
-                f"Categoría entregada desde CEDIS con {int(round(rec['sales_12m_total']))} piezas vendidas en red en 12m "
+                f"Categoría entregada desde CEDIS con {rec['annualized_sales']:.1f} piezas/año en red "
                 f"y {dns if not missing_entry else 'más de 2 años'} días sin venta en {origin_st['name']}. Regresa a CEDIS sin descuento de remate."
             )
-        elif dns >= slow_remate_days:
+        elif family != "accessories" or dns >= th_fam["step2_days"]:
             decision_step = 5
+            action_code = "REMATE_EN_PISO"
             movement = "Remate en la tienda"
             movement_short = "Remate en la tienda"
-            store_disc = max(rec["suggested_discount_pct"], clock_disc)
+            store_disc = max(rec["suggested_discount_pct"], cycle_disc)
+            outlet_tag = " (superó 14d en 50%: sugerir outlet)" if cyc["suggest_outlet"] else ""
             explanation = (
                 f"Lleva {dns if not missing_entry else 'más de 2 años'} días sin venta en {origin_st['name']} "
-                f"(≥ {slow_remate_days} días) sin otra tienda destino. Remate en tienda al {int(store_disc)}%."
+                f"(≥ {th_fam['step2_days']} días, familia {family}) sin otra tienda destino. Remate en piso al {int(store_disc)}%{outlet_tag}."
             )
         else:
             decision_step = 6
+            action_code = "VIGILAR"
             movement = "Vigilar"
             movement_short = "Vigilar"
-            store_disc = max(rec["suggested_discount_pct"], clock_disc)
+            store_disc = max(rec["suggested_discount_pct"], cycle_disc)
             explanation = (
-                f"Lleva {dns} días sin venta en {origin_st['name']} ({slow_vigilar_days}–{slow_remate_days - 1} días). "
-                f"Descuento {int(store_disc)}% y revisión en el siguiente corte."
+                f"Accesorio con {dns} días sin venta en {origin_st['name']} ({th_fam['slow_days']}–{th_fam['step2_days'] - 1} días). "
+                f"Descuento {int(store_disc)}% y revisión al llegar a {th_fam['step2_days']} días."
             )
 
         store_disc = round_discount_to_multiple_of_5(min(store_disc, max_disc_cap), step=disc_step, max_cap=max_disc_cap)
-        if movement_short != "Vigilar" and model_u:
+        if movement_short not in ("Vigilar", "Remate en la tienda") and model_u:
             exiting_models_by_store[sid].add(model_u)
+
+        tot_sq = rec["store_qty"].get(sid, 0.0)
+        ratio_unprot = (unprot_q / tot_sq) if tot_sq > 0 else 1.0
+        unprot_cost = round(rec["store_cost"].get(sid, 0.0) * ratio_unprot, 2)
 
         decision_by_pair[(pid, sid)] = {
             "product_id": pid,
@@ -1261,6 +1395,8 @@ def compute_inventory_analysis(
             "name": rec["name"],
             "category": rec["category"],
             "broad_category": rec["broad_category"],
+            "family": family,
+            "creata_category": rec["creata_category"],
             "furniture_type": rec["furniture_type"],
             "model_name": rec["model_name"],
             "status": rec["status"],
@@ -1271,20 +1407,23 @@ def compute_inventory_analysis(
             "store_id": sid,
             "store_code": origin_st["code"],
             "store_name": origin_st["name"],
-            "pieces": int(round(rec["store_qty"].get(sid, 0.0))),
-            "cost_value": round(rec["store_cost"].get(sid, 0.0), 2),
+            "pieces": int(round(unprot_q)),
+            "cost_value": unprot_cost,
             "days_no_sale": dns,
             "days_label": "Más de 2 años" if missing_entry and dns >= 731 else f"{dns} días",
             "last_sale_date": last_sale_str,
             "own_sales_12m": own_s12,
             "network_sales_12m": int(round(rec["sales_12m_total"])),
+            "adjusted_monthly_sales": rec["adjusted_monthly_sales"],
             "comparative_store_sales": comp_sales,
             "decision_step": decision_step,
+            "action_code": action_code,
             "movement": movement,
             "movement_short": movement_short,
             "target_store_id": target_sid,
             "target_store_name": stores_by_id[target_sid]["name"] if target_sid else None,
             "suggested_discount_pct": store_disc,
+            "suggest_outlet": bool(cyc["suggest_outlet"]),
             "list_price": rec["list_price"],
             "discounted_price": None if rec["price_review_flag"] else round(rec["list_price"] * (1.0 - store_disc / 100.0), 2),
             "price_review_flag": rec["price_review_flag"],
@@ -1304,6 +1443,7 @@ def compute_inventory_analysis(
                 entry = decision_by_pair[(mpid, origin_sid)]
                 if entry["decision_step"] in (5, 6):
                     entry["decision_step"] = 4
+                    entry["action_code"] = "REGRESA_CEDIS"
                     entry["movement"] = "Regresa a CEDIS"
                     entry["movement_short"] = "Regresa a CEDIS"
                     entry["target_store_id"] = None
@@ -1333,13 +1473,15 @@ def compute_inventory_analysis(
                     f"Sale con el set completo (otra pieza se mueve a {target_st_name}): "
                     f"regresa a CEDIS para venta en toda la red{' (aproximada)' if is_approx else ''}."
                 )
-                d_raw = raw_store_days.get((mpid, origin_sid), (0, False, None))
+                d_raw = raw_store_days.get((mpid, origin_sid), (0, False, None, mrec["store_qty"].get(origin_sid, 0.0)))
                 decision_by_pair[(mpid, origin_sid)] = {
                     "product_id": mpid,
                     "sku": mrec["sku"],
                     "name": mrec["name"],
                     "category": mrec["category"],
                     "broad_category": mrec["broad_category"],
+                    "family": mrec["family"],
+                    "creata_category": mrec["creata_category"],
                     "furniture_type": mrec["furniture_type"],
                     "model_name": mrec["model_name"],
                     "status": mrec["status"],
@@ -1357,13 +1499,16 @@ def compute_inventory_analysis(
                     "last_sale_date": d_raw[2],
                     "own_sales_12m": int(round(mrec["sales_12m_by_store"].get(origin_sid, 0.0))),
                     "network_sales_12m": int(round(mrec["sales_12m_total"])),
+                    "adjusted_monthly_sales": mrec["adjusted_monthly_sales"],
                     "comparative_store_sales": comp_sales,
                     "decision_step": 4,
+                    "action_code": "REGRESA_CEDIS",
                     "movement": "Regresa a CEDIS",
                     "movement_short": "Regresa a CEDIS",
                     "target_store_id": None,
                     "target_store_name": None,
                     "suggested_discount_pct": mrec["suggested_discount_pct"],
+                    "suggest_outlet": False,
                     "list_price": mrec["list_price"],
                     "discounted_price": None if mrec["price_review_flag"] else round(mrec["list_price"] * (1.0 - mrec["suggested_discount_pct"] / 100.0), 2),
                     "price_review_flag": mrec["price_review_flag"],
@@ -1375,14 +1520,16 @@ def compute_inventory_analysis(
                 if mrec["model_name"]:
                     exiting_models_by_store[origin_sid].add(mrec["model_name"].upper())
 
-    # Regla global Sec. 14: en un mismo corte no se envía a una tienda un modelo que está saliendo de esa tienda
+    # Regla global DOC 5 Sec. 7.3 / Sec. 14: nunca enviar a una tienda un modelo que está saliendo de esa tienda
     for entry in decision_by_pair.values():
         tsid = entry.get("target_store_id")
         m_u = (entry.get("model_name") or "").upper()
         if tsid is not None and m_u and m_u in exiting_models_by_store.get(int(tsid), set()):
             rec = base_by_prod[entry["product_id"]]
-            if rec["is_cedis_cat"] and rec["sales_12m_total"] >= return_cedis_min_sales_12m:
+            th_f = get_doc5_family_thresholds(rec["family"], params)
+            if rec["is_cedis_cat"] and rec["annualized_sales"] >= return_cedis_min_annual:
                 entry["decision_step"] = 4
+                entry["action_code"] = "REGRESA_CEDIS"
                 entry["movement"] = "Regresa a CEDIS"
                 entry["movement_short"] = "Regresa a CEDIS"
                 entry["target_store_id"] = None
@@ -1391,8 +1538,9 @@ def compute_inventory_analysis(
                     f"El modelo {entry['model_name']} ya está saliendo de {stores_by_id[tsid]['name']} en este corte; regresa a CEDIS."
                 )
                 entry["reason"] = entry["movement_explanation"]
-            elif entry["days_no_sale"] >= slow_remate_days:
+            elif rec["family"] != "accessories" or entry["days_no_sale"] >= th_f["step2_days"]:
                 entry["decision_step"] = 5
+                entry["action_code"] = "REMATE_EN_PISO"
                 entry["movement"] = "Remate en la tienda"
                 entry["movement_short"] = "Remate en la tienda"
                 entry["target_store_id"] = None
@@ -1407,10 +1555,11 @@ def compute_inventory_analysis(
         key=lambda r: (-r["days_no_sale"], r["decision_step"], r["product_id"], r["store_id"]),
     )
 
-    # PASO 4 y PASO 5: Almacén sin exhibir + Tienda ideal
+    # PASO 4 y PASO 5 (DOC 5 Sec. 7.2): Almacén sin exhibir + Tienda ideal 24m (Casa Creata 70% PC)
     def _effective_store_metric(sid: int, own_val: float, ref_val: float) -> float:
-        if store_age_days.get(sid, 0) < new_store_ref_months * 30:
-            return max(own_val, new_store_ref_ratio * ref_val)
+        is_cc = str(stores_by_id[sid].get("code") or "").upper() == "CC"
+        if is_cc or store_age_days.get(sid, 0) < new_store_ref_months * 30:
+            return max(own_val, casa_ref_share * ref_val)
         return own_val
 
     def _rank_ideal_stores(rec: Dict[str, Any]) -> Tuple[List[int], str]:
@@ -1465,10 +1614,10 @@ def compute_inventory_analysis(
         cov = rec["coverage_raw"]
         if rec["is_discontinued"]:
             grp = "Descontinuado"
+        elif rec["is_new"]:
+            grp = "Recién llegado"
         elif rec["sales_12m_total"] > 0 and cov is not None and cov <= rotates_no_display_cov:
             grp = "Rota sin exhibir"
-        elif rec["age_days"] < recent_arrival_days and rec["sales_12m_total"] <= 0:
-            grp = "Recién llegado"
         elif rec["sales_12m_total"] <= 0:
             grp = "Sin venta en 12 meses"
         else:
@@ -1476,15 +1625,23 @@ def compute_inventory_analysis(
 
         ranked_sids, ideal_why = _rank_ideal_stores(rec)
         ideal_sid = ranked_sids[0] if ranked_sids else None
-        entry_priority = 1 if rec["is_top"] else (
-            2 if (ideal_sid and rec["model_name"] and rec["model_name"].upper() in winner_models_missing_by_store.get(ideal_sid, set())) else 3
-        )
+        # Prioridad DOC 5 Sec. 7.3: recién llegados primero -> TOP / ganador faltante -> mayor valor
+        if rec["is_new"]:
+            entry_priority = 0
+        elif rec["is_top"]:
+            entry_priority = 1
+        elif ideal_sid and rec["model_name"] and rec["model_name"].upper() in winner_models_missing_by_store.get(ideal_sid, set()):
+            entry_priority = 2
+        else:
+            entry_priority = 3
+
         unexhibited_rows.append({
             "product_id": pid,
             "sku": rec["sku"],
             "name": rec["name"],
             "category": rec["category"],
             "broad_category": rec["broad_category"],
+            "creata_category": rec["creata_category"],
             "furniture_type": rec["furniture_type"],
             "model_name": rec["model_name"],
             "status": rec["status"],
@@ -1493,9 +1650,12 @@ def compute_inventory_analysis(
             "photo_product_url": rec["photo_product_url"],
             "photo_finish_url": rec["photo_finish_url"],
             "group": grp,
+            "is_new": rec["is_new"],
             "cedis_pieces": int(round(rec["cedis_qty"])),
             "cost_value": round(rec["cedis_cost"], 2),
             "age_days": rec["age_days"],
+            "months_available": rec["months_available"],
+            "adjusted_monthly_sales": rec["adjusted_monthly_sales"],
             "coverage_months": rec["coverage_months"],
             "sales_12m": int(round(rec["sales_12m_total"])),
             "ideal_store_id": ideal_sid,
@@ -1511,10 +1671,10 @@ def compute_inventory_analysis(
             "pairing_status": "No aplica" if grp in ("Descontinuado", "Rota sin exhibir") else "En espera de lugar",
         })
 
-    # PASO 6 + SECCIÓN 14: Pareja entra y sale
+    # PASO 6 (DOC 5 Sec. 7.3): Pareja entra y sale (misma categoría amplia, recién llegados -> mayor valor)
     available_exits: Dict[Tuple[int, str], List[Dict[str, Any]]] = defaultdict(list)
     for sr in slow_rows:
-        if sr["movement_short"] != "Vigilar":
+        if sr["movement_short"] not in ("Vigilar", "Remate en la tienda"):
             available_exits[(sr["store_id"], sr["broad_category"])].append(sr)
     for k_ex in available_exits:
         available_exits[k_ex].sort(key=lambda r: (-r["days_no_sale"], r["product_id"]))
@@ -1566,19 +1726,31 @@ def compute_inventory_analysis(
     unexhibited_rows.sort(
         key=lambda u: (
             0 if u["pairing_status"] == "Con pareja" else (1 if u["pairing_status"] == "En espera de lugar" else 2),
+            0 if u["is_new"] else 1,
             -u["cost_value"],
             u["product_id"],
         )
     )
 
-    # PASO 8: Órdenes sin coherencia
+    # PASO 8 (DOC 5 Sec. 7.4): Órdenes sin coherencia (`years_covered = inc_q / (adjusted_monthly_sales * 12)`)
     incoherent_po_rows: List[Dict[str, Any]] = []
     for pid, rec in base_by_prod.items():
         if rec["incoming_qty"] <= 0:
             continue
         cov = rec["coverage_raw"]
-        if cov is not None and cov <= incoherent_po_cov_months:
+        adj_m_raw = rec["adjusted_monthly_sales_raw"]
+        annual_rate = adj_m_raw * 12.0
+        po_cov_months = (rec["incoming_qty"] / adj_m_raw) if adj_m_raw > 0 else None
+
+        is_incoherent = (
+            rec["is_discontinued"]
+            or (rec["sales_12m_total"] <= 0 and not rec["is_new"])
+            or (cov is not None and cov > incoherent_po_cov_months)
+            or (po_cov_months is not None and po_cov_months > incoherent_po_cov_months)
+        )
+        if not is_incoherent:
             continue
+
         prod_bets = po_bets_active.get(pid) or []
         has_prod_level_bet = any(b.get("po_id") is None for b in prod_bets)
         po_lines_prod = incoming_lines_by_prod.get(pid, [])
@@ -1589,23 +1761,29 @@ def compute_inventory_analysis(
         inc_q = sum(float(l["qty_pending"]) for l in non_bet_lines) if non_bet_lines else rec["incoming_qty"]
         inc_c = sum(float(l["pending_cost"]) for l in non_bet_lines) if non_bet_lines else rec["incoming_cost"]
         s12 = rec["sales_12m_total"]
-        if s12 <= 0:
+        if annual_rate <= 0:
             years_cov: Optional[float] = None
-            reading = "Sin venta en 12 meses: confirmar si es apuesta o error"
-        else:
-            years_cov = round(inc_q / s12, 1)
-            if years_cov >= 3.0:
-                reading = f"La orden cubre {years_cov:.1f} años de venta: posible error de captura"
-            elif years_cov >= 1.0:
-                reading = f"La orden cubre {years_cov:.1f} años de venta: reducir o escalonar"
+            if rec["is_discontinued"]:
+                reading = f"Orden abierta en producto {rec['creata_category']}: cancelar o renegociar"
             else:
-                reading = f"La orden cubre {years_cov:.1f} años de venta: posponer"
+                reading = "Sin venta en 12 meses: confirmar si es apuesta o error"
+        else:
+            years_cov = round(inc_q / annual_rate, 1)
+            if rec["is_discontinued"]:
+                reading = f"Producto {rec['creata_category']} con orden abierta ({years_cov:.1f} años de venta)"
+            elif years_cov >= 3.0:
+                reading = f"La orden cubre {years_cov:.1f} años de venta ajustada: posible error de captura"
+            elif years_cov >= 1.0:
+                reading = f"La orden cubre {years_cov:.1f} años de venta ajustada: reducir o escalonar"
+            else:
+                reading = f"La orden cubre {years_cov:.1f} años de venta ajustada: posponer"
 
         incoherent_po_rows.append({
             "product_id": pid,
             "sku": rec["sku"],
             "name": rec["name"],
             "category": rec["category"],
+            "creata_category": rec["creata_category"],
             "supplier_id": rec["supplier_id"],
             "supplier_name": rec["supplier_name"],
             "photo_product_url": rec["photo_product_url"],
@@ -1614,6 +1792,8 @@ def compute_inventory_analysis(
             "incoming_qty": int(round(inc_q)),
             "incoming_cost": round(inc_c, 2),
             "sales_12m": int(round(s12)),
+            "months_available": rec["months_available"],
+            "adjusted_monthly_sales": rec["adjusted_monthly_sales"],
             "coverage_months": rec["coverage_months"],
             "years_covered": years_cov,
             "reading": reading,
@@ -1632,6 +1812,7 @@ def compute_inventory_analysis(
             "sku": sr["sku"],
             "name": sr["name"],
             "category": sr["category"],
+            "creata_category": sr["creata_category"],
             "supplier_id": sr["supplier_id"],
             "supplier_name": sr["supplier_name"],
             "photo_product_url": sr["photo_product_url"],
@@ -1640,11 +1821,13 @@ def compute_inventory_analysis(
             "store_name": sr["store_name"],
             "movement": sr["movement_short"],
             "movement_detail": sr["movement"],
+            "action_code": sr["action_code"],
             "decision_step": sr["decision_step"],
             "pieces": sr["pieces"],
             "days_no_sale": sr["days_no_sale"],
             "days_label": sr["days_label"],
             "suggested_discount_pct": sr["suggested_discount_pct"],
+            "suggest_outlet": sr["suggest_outlet"],
             "list_price": sr["list_price"],
             "discounted_price": sr["discounted_price"],
             "price_review_flag": sr["price_review_flag"],
@@ -1665,6 +1848,7 @@ def compute_inventory_analysis(
                 "sku": sr["sku"],
                 "name": sr["name"],
                 "category": sr["category"],
+                "creata_category": sr["creata_category"],
                 "supplier_id": sr["supplier_id"],
                 "supplier_name": sr["supplier_name"],
                 "photo_product_url": sr["photo_product_url"],
@@ -1673,11 +1857,13 @@ def compute_inventory_analysis(
                 "store_name": stores_by_id[tsid]["name"],
                 "movement": "Llega de otra tienda",
                 "movement_detail": f"Llega desde {sr['store_name']}",
+                "action_code": "LLEGA_TIENDA",
                 "decision_step": sr["decision_step"],
                 "pieces": sr["pieces"],
                 "days_no_sale": 0,
                 "days_label": "—",
                 "suggested_discount_pct": base_by_prod[sr["product_id"]]["suggested_discount_pct"],
+                "suggest_outlet": False,
                 "list_price": sr["list_price"],
                 "discounted_price": base_by_prod[sr["product_id"]]["discounted_price"],
                 "price_review_flag": sr["price_review_flag"],
@@ -1717,6 +1903,7 @@ def compute_inventory_analysis(
             "sku": ent["sku"],
             "name": ent["name"],
             "category": ent["category"],
+            "creata_category": ent["creata_category"],
             "supplier_id": ent["supplier_id"],
             "supplier_name": ent["supplier_name"],
             "photo_product_url": ent["photo_product_url"],
@@ -1725,11 +1912,13 @@ def compute_inventory_analysis(
             "store_name": stores_by_id[tsid]["name"],
             "movement": "Entra de CEDIS",
             "movement_detail": f"Sustituye a {ent['paired_exit_name'] or ent['paired_exit_sku']}",
+            "action_code": "ENTRA_CEDIS",
             "decision_step": 0,
             "pieces": 1,
             "days_no_sale": ent["age_days"],
             "days_label": f"{ent['age_days']} días",
             "suggested_discount_pct": rec["suggested_discount_pct"],
+            "suggest_outlet": False,
             "list_price": rec["list_price"],
             "discounted_price": rec["discounted_price"],
             "price_review_flag": rec["price_review_flag"],
@@ -1858,7 +2047,7 @@ def compute_inventory_analysis(
     inv_total_cost = round(sum(w["cost_value"] for w in where_locations_list), 2)
     inv_total_pieces = sum(w["pieces"] for w in where_locations_list)
     slow_total_cost = round(sum(r["cost_value"] for r in slow_rows), 2)
-    slow_150_count = sum(1 for r in slow_rows if r["days_no_sale"] >= slow_remate_days)
+    slow_remate_count = sum(1 for r in slow_rows if r["action_code"] in ("REMATE_EN_PISO", "SALE_REMATAR"))
     unexh_total_cost = round(sum(u["cost_value"] for u in unexhibited_rows), 2)
     unexh_total_pieces = sum(u["cedis_pieces"] for u in unexhibited_rows)
     po_inc_total_cost = round(sum(o["incoming_cost"] for o in incoherent_po_rows), 2)
@@ -1879,7 +2068,7 @@ def compute_inventory_analysis(
             "label": "Valor de lo lento en tiendas",
             "value": slow_total_cost,
             "count": len(slow_rows),
-            "count_150_plus": slow_150_count,
+            "count_150_plus": slow_remate_count,
             "semaphore": _kpi_sem((slow_total_cost / inv_total_cost) if inv_total_cost > 0 else 0.0, 0.10, 0.20),
             **_semaphore_delta(slow_total_cost, (prev_header.get("slow_in_stores_cost") or {}).get("value"), lower_is_better=True),
         },
@@ -1905,10 +2094,12 @@ def compute_inventory_analysis(
     def _matches_filters(item: Dict[str, Any], *, check_store: bool = True) -> bool:
         if category_filter and str(item.get("category") or "") != category_filter:
             return False
-        if supplier_filter is not None and int(item.get("supplier_id") or -1) != int(supplier_filter):
+        if supplier_filter is not None and item.get("supplier_id") is not None and int(item.get("supplier_id")) != int(supplier_filter):
+            return False
+        if supplier_filter is not None and "supplier_id" in item and item.get("supplier_id") is None:
             return False
         if check_store and store_filter is not None:
-            sid_it = item.get("store_id") or item.get("assigned_store_id") or item.get("ideal_store_id")
+            sid_it = item.get("store_id") or item.get("assigned_store_id") or item.get("ideal_store_id") or item.get("to_store_id")
             if sid_it is not None and int(sid_it) != int(store_filter):
                 return False
         return True
@@ -1920,6 +2111,80 @@ def compute_inventory_analysis(
     filtered_discs = [r for r in suggested_discounts_rows if _matches_filters(r, check_store=False)]
     filtered_no_disc = [r for r in no_discount_rows if _matches_filters(r, check_store=False)]
     filtered_out = [r for r in out_of_analysis_rows if _matches_filters(r, check_store=False)]
+
+    # Secciones DOC 5 serializables y filtradas por alcance (`store_filter` / `category_filter` / `supplier_filter`)
+    filtered_display_protected = [
+        r for r in prot_bundle["display_protected"]
+        if (store_filter is None or int(r["store_id"]) == int(store_filter))
+        and (not category_filter or str(r.get("category") or "") == category_filter)
+    ]
+    filtered_bed_kit_board = [
+        r for r in prot_bundle["bed_kit_board"]
+        if store_filter is None or int(r["store_id"]) == int(store_filter)
+    ]
+    filtered_kit_transfers = [
+        t for t in prot_bundle["kit_transfer_suggestions"]
+        if store_filter is None
+        or (t.get("to_store_id") is not None and int(t["to_store_id"]) == int(store_filter))
+        or (t.get("from_store_id") is not None and int(t["from_store_id"]) == int(store_filter))
+    ]
+    protected_display_section = _json_safe_keys({
+        "beds_by_store_size": {
+            str(sid): sz_map
+            for sid, sz_map in prot_bundle["beds_by_store_size"].items()
+            if store_filter is None or int(sid) == int(store_filter)
+        },
+        "protected_qty_by_prod": {str(pid_k): qv for pid_k, qv in prot_by_p.items()},
+        "protected_qty_by_prod_store": {
+            f"{pid_k}:{sid_k}": qv
+            for (pid_k, sid_k), qv in prot_by_ps.items()
+            if store_filter is None or int(sid_k) == int(store_filter)
+        },
+        "bed_kit_board": filtered_bed_kit_board,
+        "kit_transfer_suggestions": filtered_kit_transfers,
+        "display_protected": filtered_display_protected,
+        "replenishment_policy": prot_bundle["replenishment_policy"],
+        "summary": prot_bundle["summary"],
+    })
+
+    doc5_discounts_section = _json_safe_keys({
+        "by_product": {
+            str(pid_k): rec_v
+            for pid_k, rec_v in disc_bundle["by_product"].items()
+            if _matches_filters(rec_v, check_store=False)
+        },
+        "discounts_by_product": [r for r in disc_bundle["discounts_by_product"] if _matches_filters(r, check_store=False)],
+        "new_in_evaluation": [r for r in disc_bundle["new_in_evaluation"] if _matches_filters(r, check_store=False)],
+        "no_discount": [r for r in disc_bundle["no_discount"] if _matches_filters(r, check_store=False)],
+        "top_with_excess": [r for r in disc_bundle["top_with_excess"] if _matches_filters(r, check_store=False)],
+        "out_of_analysis": [r for r in disc_bundle["out_of_analysis"] if (not category_filter or str(r.get("category") or "") == category_filter)],
+        "summary": disc_bundle["summary"],
+    })
+
+    doc5_redistribution_section = _json_safe_keys({
+        "slow_by_store": {
+            str(sid): [r for r in rows_st if (not category_filter or str(r.get("category") or "") == category_filter)]
+            for sid, rows_st in red_bundle["slow_by_store"].items()
+            if store_filter is None or int(sid) == int(store_filter)
+        },
+        "unexhibited_warehouse": [
+            r for r in red_bundle["unexhibited_warehouse"]
+            if (store_filter is None or r.get("ideal_store_id") == int(store_filter))
+            and (not category_filter or str(r.get("category") or "") == category_filter)
+        ],
+        "unexhibited_group_counts": red_bundle["unexhibited_group_counts"],
+        "enter_exit_pairs": [
+            r for r in red_bundle["enter_exit_pairs"]
+            if store_filter is None or int(r["store_id"]) == int(store_filter)
+        ],
+        "incoherent_orders": [
+            r for r in red_bundle["incoherent_orders"]
+            if not category_filter or str(r.get("category") or "") == category_filter
+        ],
+        "feature_flags": red_bundle["feature_flags"],
+        "summary": red_bundle["summary"],
+    })
+    quarterly_validation_section = _json_safe_keys(qval_bundle)
 
     # RESUMEN PERIÓDICO DE 8 PUNTOS (Sec. 5)
     disc_by_level: Dict[int, Dict[str, Any]] = {}
@@ -1941,14 +2206,14 @@ def compute_inventory_analysis(
             "store_id": sid,
             "store_name": stores_by_id[sid]["name"],
             "slow_total": sum(1 for r in slow_rows if r["store_id"] == sid),
-            "slow_150_plus": sum(1 for r in slow_rows if r["store_id"] == sid and r["days_no_sale"] >= slow_remate_days),
+            "slow_150_plus": sum(1 for r in slow_rows if r["store_id"] == sid and r["action_code"] in ("REMATE_EN_PISO", "SALE_REMATAR")),
             "return_cedis": sum(1 for r in returns_cedis_rows if r["store_id"] == sid),
             "enter_from_cedis": sum(1 for r in st_rows if r["movement"] == "Entra de CEDIS"),
             "arrive_from_store": sum(1 for r in st_rows if r["movement"] == "Llega de otra tienda"),
         })
 
     data_limits: List[str] = [
-        "Operación 100% local en la app (la conexión y validación remota en Odoo queda pendiente para una fase posterior)."
+        "Operación 100% local en la app (la conexión y validación remota en el ERP queda pendiente para una fase posterior)."
     ]
     if valuation_mode == "costo_clave":
         data_limits.append("Valuación calculada con costo único por clave (sin renglones de costo por lote cargados en este corte).")
@@ -1973,7 +2238,8 @@ def compute_inventory_analysis(
 
     conclusion_text = (
         f"El inventario activo en análisis suma {_fmt_mxn(inv_total_cost)} ({inv_total_pieces:,} piezas), con "
-        f"{_fmt_mxn(slow_total_cost)} en {len(slow_rows):,} combinaciones lentas en tienda y {_fmt_mxn(unexh_total_cost)} en CEDIS sin exhibir. "
+        f"{_fmt_mxn(slow_total_cost)} en {len(slow_rows):,} combinaciones lentas en tienda, {_fmt_mxn(unexh_total_cost)} en CEDIS sin exhibir "
+        f"y {prot_bundle['summary']['protected_pieces_total']} piezas en display protegido. "
         f"Se proponen {len(moves_between_stores)} traslados entre tiendas, {len(returns_cedis_rows)} regresos a CEDIS ({sum(r['pieces'] for r in returns_cedis_rows)} piezas, {_fmt_mxn(sum(r['cost_value'] for r in returns_cedis_rows))}) y {len(incoherent_po_rows)} órdenes sin coherencia por {_fmt_mxn(po_inc_total_cost)}."
     )
 
@@ -1986,7 +2252,7 @@ def compute_inventory_analysis(
             {"number": 3, "title": "Movimientos por tienda", "stores": store_summary_table, "returns_to_cedis": {"combinations": len(returns_cedis_rows), "pieces": sum(r["pieces"] for r in returns_cedis_rows), "cost_value": round(sum(r["cost_value"] for r in returns_cedis_rows), 2)}},
             {"number": 4, "title": "Lo que no se pidió y hay que ver", "incoherent_orders_count": len(incoherent_po_rows), "incoherent_orders_cost": po_inc_total_cost, "incoherent_orders_pieces": po_inc_total_pieces, "price_review_count": len(price_review_items)},
             {"number": 5, "title": "Descuentos sugeridos por nivel", "levels": disc_levels_list, "total_products": len(suggested_discounts_rows), "total_cost": round(sum(d["cost_value"] for d in suggested_discounts_rows), 2)},
-            {"number": 6, "title": "Advertencias", "below_cost_count": len(below_cost_items), "no_discount_count": len(no_discount_rows), "price_review_count": len(price_review_items)},
+            {"number": 6, "title": "Advertencias", "below_cost_count": len(below_cost_items), "no_discount_count": len(no_discount_rows), "price_review_count": len(price_review_items), "top_with_excess_count": len(disc_bundle["top_with_excess"])},
             {"number": 7, "title": "Seguimiento", "text": followup_line, "followup": followup, "return_indicators": list(insp_stats_by_store.values())},
             {"number": 8, "title": "Límites del dato", "limits": data_limits},
         ],
@@ -1996,12 +2262,12 @@ def compute_inventory_analysis(
         f"1. Conclusión: {conclusion_text}",
         "2. Dónde está el inventario: " + "; ".join(f"{w['label']} {_fmt_mxn(w['cost_value'])} ({w['pieces']} pzas)" for w in where_locations_list) + ".",
         "3. Movimientos por tienda: " + "; ".join(
-            f"{s['store_name']}: {s['slow_total']} lentos ({s['slow_150_plus']} ≥150d), {s['return_cedis']} regresan a CEDIS, {s['enter_from_cedis']} entran de CEDIS, {s['arrive_from_store']} llegan de otra tienda"
+            f"{s['store_name']}: {s['slow_total']} lentos ({s['slow_150_plus']} remate), {s['return_cedis']} regresan a CEDIS, {s['enter_from_cedis']} entran de CEDIS, {s['arrive_from_store']} llegan de otra tienda"
             for s in store_summary_table
         ) + ".",
         f"4. Lo que no se pidió y hay que ver: {len(incoherent_po_rows)} órdenes sin coherencia ({po_inc_total_pieces} pzas por {_fmt_mxn(po_inc_total_cost)}); {len(price_review_items)} productos con 'Revisar precio'.",
         "5. Descuentos sugeridos por nivel: " + (", ".join(f"{lv['discount_pct']}%: {lv['count']} ({_fmt_mxn(lv['cost_value'])})" for lv in disc_levels_list) or "Ninguno") + ".",
-        f"6. Advertencias: {len(below_cost_items)} productos quedan bajo costo; {len(no_discount_rows)} productos en 'No descontar'.",
+        f"6. Advertencias: {len(below_cost_items)} productos quedan bajo costo; {len(no_discount_rows)} productos en 'No descontar'; {len(disc_bundle['top_with_excess'])} TOP con exceso (> {top_excess_cov:.0f}m).",
         f"7. Seguimiento: {followup_line}",
         "8. Límites del dato: " + " ".join(data_limits),
     ]
@@ -2022,12 +2288,35 @@ def compute_inventory_analysis(
 
     editable_params_snapshot = {
         "store_warehouse_reliable_by_store": {s["code"]: store_wh_reliable[int(s["id"])] for s in stores},
-        "inv_analysis_slow_vigilar_days": slow_vigilar_days,
-        "inv_analysis_slow_remate_days": slow_remate_days,
-        "inv_analysis_slow_200_days": slow_200_days,
+        "doc5_new_product_days": new_product_days,
+        "doc5_slow_days_accessories": slow_days_acc,
+        "doc5_slow_days_accessories_step2": slow_days_acc_s2,
+        "doc5_slow_days_decor": slow_days_decor,
+        "doc5_slow_days_furniture": slow_days_furn,
+        "doc5_cycle_wait_days": cycle_wait_days,
+        "doc5_cycle_step_pp": cycle_step_pp,
+        "doc5_cycle_step_days": cycle_step_days,
+        "doc5_cycle_max_pct": cycle_max_pct,
+        "doc5_outlet_wait_days_at_max": outlet_wait_days,
+        "doc5_liquidation_pct": liquidation_pct,
+        "doc5_global_cap_pct": max_disc_cap,
+        "doc5_exmae_cov_cap_pct": exmae_cov_cap,
+        "doc5_cov_tier1_months": cov_30,
+        "doc5_cov_tier2_months": cov_35,
+        "doc5_cov_tier3_months": cov_40,
+        "doc5_cov_tier1_pct": cov_p1,
+        "doc5_cov_tier2_pct": cov_p2,
+        "doc5_cov_tier3_pct": cov_p3,
+        "doc5_top_excess_cov_months": top_excess_cov,
+        "doc5_move_min_other_store_units_12m": move_min_sales_12m,
+        "doc5_return_cedis_min_annual_units": return_cedis_min_annual,
+        "doc5_incoherent_po_months": incoherent_po_cov_months,
+        "doc5_casa_creata_ref_share": casa_ref_share,
+        "doc5_model_sample_enabled": int(model_sample_enabled),
+        "doc5_min_exhibition_piece_enabled": int(min_exh_piece_enabled),
         "inv_analysis_new_store_days": new_store_days,
         "inv_analysis_move_min_sales_12m": move_min_sales_12m,
-        "inv_analysis_return_cedis_min_sales_12m": return_cedis_min_sales_12m,
+        "inv_analysis_return_cedis_min_sales_12m": return_cedis_min_annual,
         "inv_analysis_incoherent_po_cov_months": incoherent_po_cov_months,
         "inv_analysis_no_discount_min_sales_12m": no_disc_min_sales,
         "inv_analysis_no_discount_max_cov_months": no_disc_max_cov,
@@ -2075,6 +2364,13 @@ def compute_inventory_analysis(
             },
             "inspection_history": list(insp_stats_by_store.values()),
         },
+        "protected_display": protected_display_section,
+        "bed_kit_board": filtered_bed_kit_board,
+        "kit_transfer_suggestions": filtered_kit_transfers,
+        "display_protected": filtered_display_protected,
+        "doc5_discounts": doc5_discounts_section,
+        "doc5_redistribution": doc5_redistribution_section,
+        "quarterly_threshold_validation": quarterly_validation_section,
         "blocks": {
             "where_is_inventory": {
                 "locations": where_locations_list,
@@ -2087,7 +2383,7 @@ def compute_inventory_analysis(
             },
             "slow_in_stores": {
                 "count": len(filtered_slow),
-                "count_150_plus": sum(1 for r in filtered_slow if r["days_no_sale"] >= slow_remate_days),
+                "count_150_plus": sum(1 for r in filtered_slow if r["action_code"] in ("REMATE_EN_PISO", "SALE_REMATAR")),
                 "moves_between_stores_count": sum(1 for r in filtered_slow if r["decision_step"] in (2, 3)),
                 "returns_to_cedis_count": sum(1 for r in filtered_slow if r["movement_short"] == "Regresa a CEDIS"),
                 "cost_value": round(sum(r["cost_value"] for r in filtered_slow), 2),
@@ -2117,9 +2413,18 @@ def compute_inventory_analysis(
                 "cost_value": round(sum(d["cost_value"] for d in filtered_discs), 2),
                 "below_cost_count": sum(1 for d in filtered_discs if d["below_cost"]),
                 "no_discount_count": len(filtered_no_disc),
+                "new_in_evaluation_count": len(doc5_discounts_section["new_in_evaluation"]),
+                "top_with_excess_count": len(doc5_discounts_section["top_with_excess"]),
                 "rows": filtered_discs,
                 "no_discount_rows": filtered_no_disc,
+                "new_in_evaluation_rows": doc5_discounts_section["new_in_evaluation"],
+                "top_with_excess_rows": doc5_discounts_section["top_with_excess"],
             },
+            "protected_display": protected_display_section,
+            "bed_kit_board": filtered_bed_kit_board,
+            "doc5_discounts": doc5_discounts_section,
+            "doc5_redistribution": doc5_redistribution_section,
+            "quarterly_threshold_validation": quarterly_validation_section,
         },
         "store_views": {
             str(sid): [r for r in rows_s if _matches_filters(r, check_store=False)]
@@ -2160,6 +2465,9 @@ def save_inventory_analysis_cut(
                 {
                     "valuation_mode": analysis_result.get("valuation_mode"),
                     "return_indicators": analysis_result.get("return_indicators"),
+                    "protected_display_summary": (analysis_result.get("protected_display") or {}).get("summary"),
+                    "doc5_discounts_summary": (analysis_result.get("doc5_discounts") or {}).get("summary"),
+                    "doc5_redistribution_summary": (analysis_result.get("doc5_redistribution") or {}).get("summary"),
                     "where_is_inventory": {
                         "locations": (analysis_result.get("blocks") or {}).get("where_is_inventory", {}).get("locations", []),
                         "total_pieces": (analysis_result.get("blocks") or {}).get("where_is_inventory", {}).get("total_pieces", 0),

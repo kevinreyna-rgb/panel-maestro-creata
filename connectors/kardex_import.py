@@ -16,10 +16,9 @@ import hashlib
 import re
 import sqlite3
 import unicodedata
-from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from db import get_connection, init_db, now_iso, rows_to_dicts, today_iso
 from engines import parse_date
@@ -52,6 +51,8 @@ STORE_NAME_TO_CODE: Dict[str, str] = {
 
 ENTRY_TOKENS = ("ENTRADA", "INGRESO", "TRASPASO ENTRADA", "TRASLADO ENTRADA", "ALTA PISO", "EXHIBICION", "EXHIBIR", "IN")
 EXIT_TOKENS = ("SALIDA", "VENTA", "EGRESO", "TRASPASO SALIDA", "TRASLADO SALIDA", "RETIRO", "BAJA PISO", "DEVOLUCION", "OUT")
+_ENTRY_TOKENS_RE = re.compile(r"\b(?:" + "|".join(re.escape(tok) for tok in ENTRY_TOKENS) + r")\b")
+_EXIT_TOKENS_RE = re.compile(r"\b(?:" + "|".join(re.escape(tok) for tok in EXIT_TOKENS) + r")\b")
 
 
 def _norm(text: Any) -> str:
@@ -162,11 +163,11 @@ def _iter_source_rows(file_path: Path) -> Tuple[List[str], List[List[Any]]]:
 
 def _classify_event_type(mov_raw: str, qty: float, qty_after: Optional[float]) -> Optional[str]:
     mt = _norm(mov_raw)
-    if any(tok in mt for tok in EXIT_TOKENS):
+    if _EXIT_TOKENS_RE.search(mt):
         if qty_after is not None and qty_after > 0:
             return None  # Salió 1 pieza pero siguen quedando piezas en piso
         return "salida_piso"
-    if any(tok in mt for tok in ENTRY_TOKENS):
+    if _ENTRY_TOKENS_RE.search(mt):
         return "entrada_piso"
     if qty_after is not None:
         return "entrada_piso" if qty_after > 0 else "salida_piso"
@@ -187,6 +188,8 @@ def import_kardex_file(
     as_of: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Importa un archivo de Kárdex (solo lectura) en `floor_display_events` y precalcula `floor_tenure`."""
+    if not ALLOWED_KARDEX_READONLY:
+        raise PermissionError("El importador de kárdex opera estrictamente en solo lectura.")
     src = Path(file_path)
     if not src.is_file():
         raise FileNotFoundError(f"No se encontró el archivo de kárdex: {src}")

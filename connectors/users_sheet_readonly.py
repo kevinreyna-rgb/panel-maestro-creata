@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,7 +30,7 @@ from security import hash_password, record_audit
 SHEETS_READONLY_SCOPE = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 USERS_SPREADSHEET_ID = "1x48d9K7fF5O9c2_M3InLhlZKU0EYmioutCyv0beLyWc"
 USERS_SHEET_NAME = "LINCENCIAS ODOO"
-USERS_SHEET_RANGE = f"'{USERS_SHEET_NAME}'!A1:K72"
+USERS_SHEET_RANGE = f"'{USERS_SHEET_NAME}'!A1:K500"
 
 _PARENTS = Path(__file__).resolve().parents
 ROOT_PROMOCION_ENV: Optional[Path] = (_PARENTS[2] / ".env") if len(_PARENTS) > 2 else None
@@ -153,7 +154,7 @@ class UsersSheetReadOnlyClient:
             env_name = env_name or (env_vals.get("USERS_SHEET_NAME") or "").strip()
         resolved_id = (spreadsheet_id or env_id or USERS_SPREADSHEET_ID).strip()
         resolved_name = (env_name or USERS_SHEET_NAME).strip()
-        resolved_range = cell_range or f"'{resolved_name}'!A1:K72"
+        resolved_range = cell_range or f"'{resolved_name}'!A1:K500"
         return resolved_id, resolved_name, resolved_range
 
     def _get_session(self) -> AuthorizedSession:
@@ -323,17 +324,23 @@ class UsersSheetReadOnlyClient:
 def sync_users_from_sheet(
     db_path: Optional[str | Path] = None,
     *,
-    temp_password: str = "1234",
+    temp_password: Optional[str] = None,
     deactivate_demo_users: bool = True,
     reset_existing_passwords: bool = False,
     triggered_by: str = "sistema",
 ) -> Dict[str, Any]:
     """Importa en solo lectura los usuarios reales a SQLite con `must_change_password = 1`
-    para contraseñas temporales (`1234`) y desactiva los usuarios demo ficticios."""
+    y contraseña temporal aleatoria criptográfica por usuario, desactivando usuarios demo ficticios."""
     path = init_db(db_path)
     client = UsersSheetReadOnlyClient()
     parsed = client.fetch_parsed_users()
     users_data = parsed["users"]
+    explicit_temp_pwd = (
+        temp_password
+        if temp_password is not None
+        else (os.getenv("PANEL_MAESTRO_TEST_TEMP_PASSWORD") or None)
+    )
+    shared_pwd_hash = hash_password(explicit_temp_pwd) if explicit_temp_pwd is not None else None
 
     conn = get_connection(path)
     try:
@@ -342,7 +349,11 @@ def sync_users_from_sheet(
             for r in conn.execute("SELECT id, code FROM stores").fetchall()
         }
         now = now_iso()
-        pwd_hash = hash_password(temp_password)
+
+        def _next_pwd_hash() -> str:
+            if shared_pwd_hash is not None:
+                return shared_pwd_hash
+            return hash_password(secrets.token_urlsafe(12))
 
         inserted = 0
         updated = 0
@@ -375,7 +386,7 @@ def sync_users_from_sheet(
                             alt_email,
                             u["role"],
                             store_id,
-                            pwd_hash,
+                            _next_pwd_hash(),
                             existing["id"],
                         ),
                     )
@@ -412,7 +423,7 @@ def sync_users_from_sheet(
                         alt_email,
                         u["role"],
                         store_id,
-                        pwd_hash,
+                        _next_pwd_hash(),
                         now,
                     ),
                 )

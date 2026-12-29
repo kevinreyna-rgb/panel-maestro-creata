@@ -90,7 +90,7 @@ class LPPTReadOnlyClient:
     y metadatos de catálogo (`LPPT/sheet_data.csv`) estrictamente en SOLO LECTURA."""
 
     def __init__(self, csv_path: Optional[Path] = None) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._service = None
         self.csv_path = csv_path or DEFAULT_LPPT_CSV_PATH
 
@@ -142,7 +142,8 @@ class LPPTReadOnlyClient:
         session = self._get_session()
         encoded_range = quote(cell_range, safe="")
         url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded_range}"
-        resp = session.get(url, timeout=timeout)
+        with self._lock:
+            resp = session.get(url, timeout=timeout)
         resp.raise_for_status()
         return resp.json() if resp.content else {}
 

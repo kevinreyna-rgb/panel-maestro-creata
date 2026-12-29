@@ -107,19 +107,21 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
 
     def test_d1_d4_legacy_isolation_and_readonly_connectors(self) -> None:
         """D1 y D4: Archivos legados intactos, conectores 100% SOLO LECTURA y cero copias de fotos."""
-        legacy_files = [
-            PROJECT_ROOT / "app.py",
-            PROJECT_ROOT / "render.yaml",
-            PROJECT_ROOT / "Procfile",
-            PROJECT_ROOT / "requirements.txt",
-            PROJECT_ROOT / "services" / "smuebleria.py",
-            PROJECT_ROOT / "services" / "lppt.py",
-            PROJECT_ROOT / "services" / "photos.py",
-            PROJECT_ROOT / "templates" / "index.html",
-            PROJECT_ROOT / "static" / "styles.css",
-        ]
-        for lf in legacy_files:
-            self.assertTrue(lf.exists(), f"Archivo legado faltante: {lf}")
+        # Verificar archivos legados únicamente cuando el repo vive dentro de la carpeta padre Windows PROMOCION
+        if (PROJECT_ROOT / "services" / "smuebleria.py").exists():
+            legacy_files = [
+                PROJECT_ROOT / "app.py",
+                PROJECT_ROOT / "render.yaml",
+                PROJECT_ROOT / "Procfile",
+                PROJECT_ROOT / "requirements.txt",
+                PROJECT_ROOT / "services" / "smuebleria.py",
+                PROJECT_ROOT / "services" / "lppt.py",
+                PROJECT_ROOT / "services" / "photos.py",
+                PROJECT_ROOT / "templates" / "index.html",
+                PROJECT_ROOT / "static" / "styles.css",
+            ]
+            for lf in legacy_files:
+                self.assertTrue(lf.exists(), f"Archivo legado faltante: {lf}")
 
         # Verificar cero archivos modificados/eliminados en la raíz de PROMOCION (vía git si aplica)
         if (PROJECT_ROOT / ".git").exists() and shutil.which("git"):
@@ -1304,6 +1306,83 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
 
         self.assertEqual(_find_copied_product_images(), [])
 
+    def test_github_photos_bearer_host_guard_and_download_cap(self) -> None:
+        """Verifica hardening de github_photos: Bearer solo a hosts Google HTTPS y límite MAX_DOWNLOAD_BYTES."""
+        from unittest.mock import patch
+        from services.github_photos import (
+            MAX_DOWNLOAD_BYTES,
+            _read_response_bounded,
+            is_trusted_google_drive_url,
+        )
+
+        self.assertEqual(MAX_DOWNLOAD_BYTES, 15 * 1024 * 1024)
+        for ok_url in (
+            "https://www.googleapis.com/drive/v3/files/abc?alt=media",
+            "https://lh3.googleusercontent.com/d/abc=s800",
+            "https://drive.google.com/uc?id=abc",
+        ):
+            self.assertTrue(is_trusted_google_drive_url(ok_url), f"Debió aceptar host Google: {ok_url}")
+        for bad_url in (
+            "http://www.googleapis.com/drive/v3/files/abc",
+            "https://evil.example.com/steal",
+            "https://googleapis.com.evil.com/steal",
+            "https://user:pass@www.googleapis.com/drive/v3/files/abc",
+            "file:///etc/passwd",
+        ):
+            self.assertFalse(is_trusted_google_drive_url(bad_url), f"Debió rechazar URL: {bad_url}")
+
+        # Bloqueo de fuga de Bearer directo y vía redirección 302 hacia host externo
+        idx = GitHubPhotoIndex()
+        seen_calls = []
+
+        class _FakeResp:
+            def __init__(self, status_code: int, headers: dict, chunks: list[bytes]):
+                self.status_code = status_code
+                self.headers = headers
+                self._chunks = chunks
+                self.content = b"".join(chunks)
+
+            def iter_content(self, chunk_size: int = 65536):
+                for ch in self._chunks:
+                    yield ch
+
+            def close(self) -> None:
+                pass
+
+        def _fake_get(url, **kwargs):
+            seen_calls.append((url, kwargs))
+            if "redirect-evil" in url:
+                return _FakeResp(302, {"Location": "https://evil.example.com/leak"}, [])
+            if "oversized" in url:
+                return _FakeResp(200, {"Content-Type": "image/jpeg"}, [b"x" * 1024, b"y" * 1024])
+            return _FakeResp(200, {"Content-Type": "image/jpeg"}, [b"ok-bytes"])
+
+        with patch.object(idx._http_session, "get", side_effect=_fake_get):
+            # 1. Host externo directo: nunca hace request ni adjunta Bearer
+            st0, b0, _ = idx._fetch_drive_url_bounded("https://evil.example.com/photo", token="SECRET_TOKEN")
+            self.assertEqual((st0, b0), (0, None))
+            self.assertEqual(seen_calls, [])
+
+            # 2. Redirect 302 desde host Google hacia host externo: se detiene antes de contactar evil.example.com
+            st1, b1, _ = idx._fetch_drive_url_bounded("https://www.googleapis.com/redirect-evil", token="SECRET_TOKEN")
+            self.assertEqual((st1, b1), (0, None))
+            self.assertEqual(len(seen_calls), 1)
+            self.assertTrue(seen_calls[0][0].startswith("https://www.googleapis.com/"))
+            self.assertEqual(seen_calls[0][1]["headers"].get("Authorization"), "Bearer SECRET_TOKEN")
+            self.assertFalse(seen_calls[0][1].get("allow_redirects", True))
+
+            # 3. Exceso de bytes acotado (max_bytes=1500 con payload de 2048 bytes -> None)
+            st2, b2, _ = idx._fetch_drive_url_bounded(
+                "https://lh3.googleusercontent.com/oversized",
+                token="SECRET_TOKEN",
+                max_bytes=1500,
+            )
+            self.assertEqual(st2, 200)
+            self.assertIsNone(b2)
+
+        # Content-Length superior a límite -> None inmediato
+        self.assertIsNone(_read_response_bounded(_FakeResp(200, {"Content-Length": str(MAX_DOWNLOAD_BYTES + 1)}, [b"a"])))
+
     def test_cloud_codespace_auto_enrichment_nondestructive_and_kevin_only_mcp_status(self) -> None:
         """Verifica auto-enriquecimiento no destructivo de Codespaces en app.py y exclusividad Kevin para mcp_repositorio."""
         import json
@@ -1670,7 +1749,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
                         "username": "ilegal@creatamuebles.com",
                         "full_name": "Ilegal",
                         "role": "compras",
-                        "new_password": "1234",
+                        "new_password": "Temp1234",
                         "password": CREDS[non_mgr],
                         "reason": "intento no autorizado",
                     },
@@ -1706,7 +1785,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             self.client.post(
                 f"/api/config/users/{kevin_id}/reset-password",
                 json={
-                    "temp_password": "9999",
+                    "temp_password": "Temp9999",
                     "password": CREDS["direccion"],
                     "reason": "intento reset propietario técnico",
                 },
@@ -1714,14 +1793,14 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
             403,
         )
 
-        # 3. Alta de usuario con contraseña temporal obligatoria -> bloqueo 403 hasta cambiar clave
+        # 3. Alta de usuario con contraseña temporal obligatoria (>=6 chars) -> bloqueo 403 hasta cambiar clave
         r_new = self.client.post(
             "/api/config/users",
             json={
                 "username": "nuevo.almacen@creatamuebles.com",
                 "full_name": "Nuevo Almacén",
                 "role": "almacen",
-                "new_password": "1234",
+                "new_password": "Temp1234",
                 "must_change_password": True,
                 "password": CREDS["direccion"],
                 "reason": "Alta de prueba E2E",
@@ -1730,7 +1809,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         self.assertEqual(r_new.status_code, 201)
         new_uid = int(r_new.get_json()["id"])
 
-        r_nlogin = self._login("nuevo.almacen@creatamuebles.com", "1234")
+        r_nlogin = self._login("nuevo.almacen@creatamuebles.com", "Temp1234")
         self.assertTrue(r_nlogin.get_json()["must_change_password"])
         self.assertEqual(self.client.get("/api/me").status_code, 200)
         r_blk = self.client.get("/api/panel")
@@ -1740,28 +1819,28 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         # Validaciones de POST /api/auth/change-password: actual errónea (401), corta (400), igual (400), confirm distinta (400)
         r_wrong = self.client.post(
             "/api/auth/change-password",
-            json={"current_password": "0000", "new_password": "ClaveValida2026"},
+            json={"current_password": "Wrong000", "new_password": "ClaveValida2026"},
         )
         self.assertEqual(r_wrong.status_code, 401)
         self.assertEqual(r_wrong.get_json().get("code"), "invalid_password")
         self.assertEqual(
             self.client.post(
                 "/api/auth/change-password",
-                json={"current_password": "1234", "new_password": "123"},
+                json={"current_password": "Temp1234", "new_password": "123"},
             ).status_code,
             400,
         )
         self.assertEqual(
             self.client.post(
                 "/api/auth/change-password",
-                json={"current_password": "1234", "new_password": "1234"},
+                json={"current_password": "Temp1234", "new_password": "Temp1234"},
             ).status_code,
             400,
         )
         self.assertEqual(
             self.client.post(
                 "/api/auth/change-password",
-                json={"current_password": "1234", "new_password": "ClaveValida2026", "confirm_password": "OtraClave2026"},
+                json={"current_password": "Temp1234", "new_password": "ClaveValida2026", "confirm_password": "OtraClave2026"},
             ).status_code,
             400,
         )
@@ -1770,7 +1849,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         secret_new_pwd = "ClavePersonal2026!"
         r_ok_cp = self.client.post(
             "/api/auth/change-password",
-            json={"current_password": "1234", "new_password": secret_new_pwd, "confirm_password": secret_new_pwd},
+            json={"current_password": "Temp1234", "new_password": secret_new_pwd, "confirm_password": secret_new_pwd},
         )
         self.assertEqual(r_ok_cp.status_code, 200)
         self.assertFalse(r_ok_cp.get_json()["must_change_password"])
@@ -1943,7 +2022,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         r_rst = self.client.post(
             f"/api/config/users/{new_uid}/reset-password",
             json={
-                "temp_password": "5678",
+                "temp_password": "Temp5678",
                 "must_change_password": True,
                 "password": kevin_pwd,
                 "reason": "Reset de prueba E2E",
@@ -1951,7 +2030,7 @@ class TestApiEndToEndAndCompliance(unittest.TestCase):
         )
         self.assertEqual(r_rst.status_code, 200)
         self.assertTrue(r_rst.get_json()["must_change_password"])
-        r_relogin = self._login("nuevo.almacen@grupoanipa.com", "5678")
+        r_relogin = self._login("nuevo.almacen@grupoanipa.com", "Temp5678")
         self.assertTrue(r_relogin.get_json()["must_change_password"])
         self.assertEqual(self.client.get("/api/panel").status_code, 403)
 

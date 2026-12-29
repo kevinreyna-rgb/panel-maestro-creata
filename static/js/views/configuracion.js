@@ -7,6 +7,8 @@
 (function (window) {
   'use strict';
 
+  const cssEsc = (v) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(v ?? '')) : String(v ?? '').replace(/["\\]/g, '\\$&'));
+
   const ConfiguracionView = {
     container: null,
     state: {
@@ -120,7 +122,7 @@
       `;
 
       const findInput = (btn) =>
-        el.querySelector(`.js-param-val[data-key="${btn.getAttribute('data-key')}"][data-st="${btn.getAttribute('data-st')}"][data-sv="${btn.getAttribute('data-sv')}"]`);
+        el.querySelector(`.js-param-val[data-key="${cssEsc(btn.getAttribute('data-key'))}"][data-st="${cssEsc(btn.getAttribute('data-st'))}"][data-sv="${cssEsc(btn.getAttribute('data-sv'))}"]`);
 
       el.querySelectorAll('.js-param-prev').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -152,7 +154,11 @@
             if (prev && prev.affected_products !== undefined) {
               prevSummary = `<div>Productos que cambiarían de sugerido: <strong>${window.UI.num(prev.affected_products, 0)}</strong></div>`;
             }
-          } catch (_) {}
+          } catch (err) {
+            if (!window.API.isAbortError(err)) {
+              window.App.toast(err.message || 'No se pudo previsualizar el impacto del parámetro.', 'error');
+            }
+          }
 
           const auth = await window.App.promptProtectedAction({
             title: `Guardar parámetro · ${key}`,
@@ -311,9 +317,10 @@
         btn.addEventListener('click', async () => {
           const uid = btn.getAttribute('data-uid');
           const uname = btn.getAttribute('data-uname');
-          const role = el.querySelector(`.js-u-role[data-uid="${uid}"]`).value;
-          const storeVal = el.querySelector(`.js-u-store[data-uid="${uid}"]`).value;
-          const active = el.querySelector(`.js-u-active[data-uid="${uid}"]`).value === '1';
+          const uidEsc = cssEsc(uid);
+          const role = el.querySelector(`.js-u-role[data-uid="${uidEsc}"]`).value;
+          const storeVal = el.querySelector(`.js-u-store[data-uid="${uidEsc}"]`).value;
+          const active = el.querySelector(`.js-u-active[data-uid="${uidEsc}"]`).value === '1';
           const auth = await window.App.promptProtectedAction({
             title: `Actualizar usuario · ${uname}`,
             summaryHtml: `Rol: <strong>${window.UI.esc(role)}</strong> · Estado: <strong>${active ? 'Activo' : 'Inactivo'}</strong>.`,
@@ -511,7 +518,7 @@
             <div class="field-group"><label>Correo alterno</label><input type="text" id="nu-alt"></div>
             <div class="field-group"><label>Rol *</label><select id="nu-role">${roles.map((r) => `<option value="${window.UI.esc(r.key)}">${window.UI.esc(r.label)}</option>`).join('')}</select></div>
             <div class="field-group"><label>Tienda</label><select id="nu-store"><option value="">Todas</option>${stores.map((s) => `<option value="${window.UI.esc(s.id)}">${window.UI.esc(s.name)}</option>`).join('')}</select></div>
-            <div class="field-group"><label for="nu-pass">Contraseña temporal *</label>${window.UI.passwordInput('nu-pass', 'value="1234" autocomplete="new-password" required')}</div>
+            <div class="field-group"><label for="nu-pass">Contraseña temporal *</label>${window.UI.passwordInput('nu-pass', 'value="" autocomplete="new-password" required')}</div>
           </div>
           <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="nu-must-change" checked> Exigir cambio de contraseña al iniciar</label>
           <div class="field-group"><label for="nu-reason">Motivo (una línea, obligatorio)</label><input type="text" id="nu-reason" required></div>
@@ -620,7 +627,7 @@
       window.App.openModal({
         title: `Restablecer contraseña · ${uname}`,
         bodyHtml: `
-          <div class="field-group"><label for="rst-temp">Nueva contraseña temporal</label>${window.UI.passwordInput('rst-temp', 'value="1234" autocomplete="new-password" required')}</div>
+          <div class="field-group"><label for="rst-temp">Nueva contraseña temporal</label>${window.UI.passwordInput('rst-temp', 'value="" autocomplete="new-password" required')}</div>
           <label style="display:inline-flex;align-items:center;gap:6px;"><input type="checkbox" id="rst-must" checked> Exigir cambio de contraseña al iniciar</label>
           <div class="field-group"><label for="rst-reason">Motivo (una línea, obligatorio)</label><input type="text" id="rst-reason" required></div>
           <div class="field-group"><label for="rst-admin-pass">Tu contraseña personal</label>${window.UI.passwordInput('rst-admin-pass', 'autocomplete="current-password" required')}</div>
@@ -1484,7 +1491,7 @@
         btn.addEventListener('click', async () => {
           const scid = btn.getAttribute('data-scid');
           const name = btn.getAttribute('data-name');
-          const top_size = Number(el.querySelector(`.js-top-size[data-scid="${scid}"]`).value);
+          const top_size = Number(el.querySelector(`.js-top-size[data-scid="${cssEsc(scid)}"]`).value);
           const auth = await window.App.promptProtectedAction({
             title: `Tamaño Top · ${name}`,
             summaryHtml: `Nuevo tamaño Top para <strong>${window.UI.esc(name)}</strong>: <strong>${top_size}</strong>.`,
@@ -1553,7 +1560,7 @@
       if (saveComm) {
         saveComm.addEventListener('click', async () => {
           const updatedPrefs = prefs.map((pf) => {
-            const chk = el.querySelector(`.js-comm-chk[data-ekey="${pf.event_key}"]`);
+            const chk = el.querySelector(`.js-comm-chk[data-ekey="${cssEsc(pf.event_key)}"]`);
             return {
               event_key: pf.event_key,
               enabled: chk ? chk.checked : Boolean(pf.enabled),
@@ -1657,7 +1664,7 @@
             <div class="card-header">
               <div>
                 <h3 class="card-title">Conexiones en solo lectura y modo sandbox</h3>
-                <div class="muted" style="">Extracción externa en solo lectura · Escrituras externas bloqueadas (sandbox local)</div>
+                <div class="muted">Extracción externa en solo lectura · Escrituras externas bloqueadas (sandbox local)</div>
               </div>
               <div class="row-gap">
                 ${canExtract ? '<button type="button" class="btn btn-sm btn-primary" id="sb-extract-live">Extraer datos en vivo</button>' : ''}
@@ -1689,7 +1696,7 @@
                         <td><strong>${window.UI.esc(r.name)}</strong></td>
                         <td><span class="pill">Solo lectura</span></td>
                         <td>${statusBadge(r.status)}</td>
-                        <td style="">${window.UI.esc(r.detail)}</td>
+                        <td>${window.UI.esc(r.detail)}</td>
                       </tr>`
                     )
                     .join('')}
@@ -1711,7 +1718,7 @@
                           <td><span class="pill">${window.UI.esc(d.doc_type || d.type)}</span></td>
                           <td><strong>${window.UI.esc(d.ref || d.id)}</strong></td>
                           <td>${window.UI.esc(d.username || '')}</td>
-                          <td style="">${window.UI.esc(typeof d.payload === 'string' ? d.payload : JSON.stringify(d.summary || d.payload || ''))}</td>
+                          <td>${window.UI.esc(typeof d.payload === 'string' ? d.payload : JSON.stringify(d.summary || d.payload || ''))}</td>
                         </tr>`
                       )
                       .join('')}</tbody>

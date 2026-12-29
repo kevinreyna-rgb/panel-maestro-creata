@@ -19,17 +19,15 @@ Implementa el Complemento al Panel Maestro de Resurtido:
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import uuid
 from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from db import COMMITTED_PO_STATUSES_SQL, now_iso, rows_to_dicts, today_iso
-from engines import ParamResolver, compute_product_costs, get_as_of_date, load_param_resolver, parse_date
+from db import now_iso, rows_to_dicts, today_iso
+from engines import ParamResolver, get_as_of_date, load_param_resolver, parse_date
 from security import (
-    PermissionDeniedError,
     SecurityError,
     ValidationSecurityError,
     authorize_action,
@@ -82,6 +80,30 @@ def _is_import_supplier(sup: Optional[Dict[str, Any]]) -> bool:
     if not sup:
         return False
     return str(sup.get("origin") or "").strip().lower() == "importado"
+
+
+def _extract_semaphore_overall(row: Optional[Dict[str, Any]], default: str = "") -> str:
+    if not row:
+        return default
+    sem = row.get("semaphore")
+    if isinstance(sem, dict) and sem.get("color"):
+        return str(sem["color"]).strip().lower()
+    if row.get("semaphore_overall"):
+        return str(row["semaphore_overall"]).strip().lower()
+    return default
+
+
+def _extract_semaphore_availability(row: Optional[Dict[str, Any]], default: str = "") -> str:
+    if not row:
+        return default
+    ind = row.get("indicators")
+    if isinstance(ind, dict):
+        disp = ind.get("disponibilidad")
+        if isinstance(disp, dict) and disp.get("color"):
+            return str(disp["color"]).strip().lower()
+    if row.get("semaphore_availability"):
+        return str(row["semaphore_availability"]).strip().lower()
+    return default
 
 
 def _compute_supplier_cashflow(
@@ -679,7 +701,7 @@ def open_or_get_session(
         cov_m = r.get("coverage_months")
         is_top = bool(r.get("is_top"))
         avail = float(r.get("available_today") or 0.0)
-        sem_avail = str(r.get("semaphore_availability") or "").lower()
+        sem_avail = _extract_semaphore_availability(r)
         is_top_stockout = bool(is_top and (avail <= 0 or sem_avail == "rojo"))
         is_low_cov = bool(sug_qty > 0 and cov_m is not None and float(cov_m) < min_cov_m)
         is_red = 1 if (is_top_stockout or is_low_cov) else 0
@@ -1095,8 +1117,8 @@ def get_session_detail(
                 "incoming_qty": inc,
                 "total_to_sell": float(prow.get("total_to_sell") or (avail + inc)),
                 "coverage_months": prow.get("coverage_months"),
-                "semaphore_overall": prow.get("semaphore_overall") or ("rojo" if d["is_red_line"] else "verde"),
-                "semaphore_availability": prow.get("semaphore_availability"),
+                "semaphore_overall": _extract_semaphore_overall(prow, default="rojo" if d["is_red_line"] else "verde"),
+                "semaphore_availability": _extract_semaphore_availability(prow) or None,
                 "is_top": bool(prow.get("is_top")),
                 "has_overdue_po_90d": bool(prow.get("has_overdue_po_90d")),
                 "overdue_90_qty": float(prow.get("overdue_90_qty") or 0.0),
@@ -1544,7 +1566,7 @@ def bulk_select_session_lines(
         if search_q and search_q not in f"{r['sku']} {r['product_name']} {r['supplier_name']}".lower():
             continue
         if act == "by_semaphore":
-            sem_val = str(prow.get("semaphore_overall") or ("rojo" if r["is_red_line"] else "verde")).lower()
+            sem_val = _extract_semaphore_overall(prow, default="rojo" if r["is_red_line"] else "verde")
             if sem_f and sem_val != sem_f:
                 continue
         elif act == "by_supplier":
@@ -1559,7 +1581,7 @@ def bulk_select_session_lines(
         else:
             # all_filtered aplica todos los filtros presentes
             if sem_f:
-                sem_val = str(prow.get("semaphore_overall") or ("rojo" if r["is_red_line"] else "verde")).lower()
+                sem_val = _extract_semaphore_overall(prow, default="rojo" if r["is_red_line"] else "verde")
                 if sem_val != sem_f:
                     continue
             if sup_f and int(r["supplier_id"]) != int(sup_f):
@@ -1705,9 +1727,20 @@ def authorize_session_budget_override(
         raise SecurityError("La sesión ya está cerrada.", status_code=409, code="session_closed")
 
     totals = compute_session_totals(conn, int(session_id))
-    limit_val = float(authorized_limit) if authorized_limit is not None else float(totals["selected_landed_cost"])
-    if limit_val < float(totals["selected_landed_cost"]):
-        limit_val = float(totals["selected_landed_cost"])
+    selected_cost = round(float(totals["selected_landed_cost"] or 0.0), 2)
+    if authorized_limit is None or authorized_limit == "":
+        limit_val = selected_cost
+    else:
+        try:
+            limit_val = round(float(authorized_limit), 2)
+        except (TypeError, ValueError):
+            raise SecurityError("El límite autorizado debe ser un monto numérico válido.", status_code=400, code="invalid_authorized_limit")
+        if limit_val < selected_cost:
+            raise SecurityError(
+                f"El límite autorizado ({limit_val:,.2f}) no puede ser menor al monto seleccionado actual ({selected_cost:,.2f}).",
+                status_code=400,
+                code="authorized_limit_below_selected",
+            )
 
     now = now_iso()
     conn.execute(
@@ -2344,11 +2377,22 @@ def close_session(
         )
 
     now = now_iso()
+    cat = sess["category"] or ""
+    bc_row = conn.execute("SELECT computed_at FROM budget_cache WHERE category = ?", (cat,)).fetchone() if cat else None
+    bc_computed_at = str(bc_row["computed_at"]) if (bc_row and bc_row["computed_at"]) else ""
+
     rows = conn.execute(
         """
-        SELECT psl.*, s.name AS supplier_name
+        SELECT psl.*, s.name AS supplier_name,
+               op.status AS proposal_status,
+               opl.line_status AS proposal_line_status,
+               po.status AS po_status,
+               po.created_at AS po_created_at
         FROM purchase_session_lines psl
         JOIN suppliers s ON s.id = psl.supplier_id
+        LEFT JOIN order_proposals op ON op.id = psl.proposal_id
+        LEFT JOIN order_proposal_lines opl ON opl.id = psl.proposal_line_id
+        LEFT JOIN purchase_orders po ON po.id = psl.po_id
         WHERE psl.session_id = ?
         """,
         (int(session_id),),
@@ -2360,6 +2404,7 @@ def close_session(
     discarded_count = 0
     covered_count = 0
     undecided_red_count = 0
+    uncommitted_bought_landed = 0.0
     by_sup_summary: Dict[int, Dict[str, Any]] = {}
     learn_by_sup: Dict[int, Dict[str, Any]] = {}
 
@@ -2394,9 +2439,25 @@ def close_session(
                 sid,
                 {"supplier_id": sid, "supplier_name": sname, "lines_count": 0, "subtotal_no_iva": 0.0, "total_landed": 0.0},
             )
+            line_sub_no = float(r["qty"] or 0.0) * float(r["unit_cost_no_iva"] or 0.0)
+            line_landed = float(r["qty"] or 0.0) * float(r["landed_unit_cost"] or 0.0)
             acc["lines_count"] += 1
-            acc["subtotal_no_iva"] += float(r["qty"] or 0.0) * float(r["unit_cost_no_iva"] or 0.0)
-            acc["total_landed"] += float(r["qty"] or 0.0) * float(r["landed_unit_cost"] or 0.0)
+            acc["subtotal_no_iva"] += line_sub_no
+            acc["total_landed"] += line_landed
+
+            in_other_pending = (
+                st == "en_previsualizacion"
+                and r["proposal_status"] == "enviado"
+                and (r["proposal_line_status"] or "pendiente") == "pendiente"
+            )
+            in_committed_po = bool(
+                r["po_id"]
+                and r["po_status"] in ("draft", "open", "partial")
+                and bc_computed_at
+                and (not r["po_created_at"] or str(r["po_created_at"]) <= bc_computed_at)
+            )
+            if not in_other_pending and not in_committed_po:
+                uncommitted_bought_landed += line_landed
         elif st == "ya_cubierto" and r["reason_code"] == "en_canasta_importacion":
             basket_count += 1
             if sug_pos:
@@ -2418,7 +2479,10 @@ def close_session(
 
     totals = compute_session_totals(conn, int(session_id))
     bought_landed = round(sum(v["total_landed"] for v in by_sup_summary.values()), 2)
-    remaining_budget = round(float(totals["budget_gross_cap"]) - float(totals["committed_cost"]) - bought_landed, 2)
+    remaining_budget = round(
+        float(totals["budget_gross_cap"]) - float(totals["committed_cost"]) - round(uncommitted_bought_landed, 2),
+        2,
+    )
 
     summary = {
         "session_id": int(session_id),

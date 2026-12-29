@@ -26,7 +26,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from db import get_connection, now_iso, parse_param_value, rows_to_dicts
 from engines import (
-    ParamResolver,
+    CREATA_CATEGORY_LABELS,
+    PANEL_EXCLUDED_CATEGORIES,
     _is_field_certified,
     compute_margin_pct,
     compute_product_costs,
@@ -41,6 +42,7 @@ from engines.budget_engine import (
     compute_category_budgets,
     compute_payment_calendar,
 )
+from engines.category_engine import resolve_product_category
 from engines.discount_engine import compute_discount_engine
 from engines.exhibition_engine import compute_exhibition_state, evaluate_semaphores_and_alerts
 from engines.narrative_engine import (
@@ -50,6 +52,21 @@ from engines.narrative_engine import (
 )
 from engines.replenishment_engine import compute_replenishment_engine
 from engines.sales_engine import build_single_product_chart_24m, compute_sales_engine
+
+
+def filter_active_panel_rows(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    include_excluded: bool = False,
+) -> List[Dict[str, Any]]:
+    """Filtra la vista activa del panel excluyendo por defecto TALLER, SERV y ARCHIVADO (sin archivar en BD)."""
+    if include_excluded:
+        return list(rows)
+    return [
+        r
+        for r in rows
+        if resolve_product_category(r) not in PANEL_EXCLUDED_CATEGORIES
+    ]
 
 # Claves pesadas que SOLO necesita la ficha individual (/api/products/<id>), no la tabla del Panel Maestro
 TABLE_DETAIL_ONLY_KEYS = frozenset({
@@ -99,18 +116,18 @@ def _bump_local_rev(db_key: str) -> int:
 
 
 def _fast_cache_signature(conn: sqlite3.Connection) -> Tuple[Any, ...]:
-    """Firma O(1) (<2 ms) sin escanear los MB de `panel_cache.metrics_json` en DriveFS.
+    """Firma rápida sin escanear los MB de `panel_cache.metrics_json` en DriveFS.
 
     Usa:
-    - `SELECT computed_at FROM panel_cache LIMIT 1` (1 lectura por PK)
+    - `SELECT MAX(computed_at) FROM panel_cache` (detecta cualquier actualización incremental)
     - `SELECT COUNT(*), MAX(computed_at) FROM budget_cache` (~25 filas pequeñas)
     - `SELECT MAX(id) FROM sync_runs` (si existe, 1 lectura por PK)
     - Contador en memoria `_LOCAL_CACHE_REV[db_key]` para invalidar tras ediciones incrementales.
     """
     db_key = _conn_db_key(conn)
-    first_pc = conn.execute("SELECT computed_at FROM panel_cache LIMIT 1").fetchone()
-    has_panel = 1 if first_pc is not None else 0
-    first_ts = first_pc["computed_at"] if first_pc is not None else None
+    pc_meta = conn.execute("SELECT MAX(computed_at) AS m FROM panel_cache").fetchone()
+    max_ts = pc_meta["m"] if pc_meta is not None else None
+    has_panel = 1 if max_ts is not None else 0
 
     b_meta = conn.execute("SELECT COUNT(*) AS c, MAX(computed_at) AS m FROM budget_cache").fetchone()
     b_cnt = int(b_meta["c"] or 0) if b_meta else 0
@@ -125,7 +142,7 @@ def _fast_cache_signature(conn: sqlite3.Connection) -> Tuple[Any, ...]:
 
     with _CACHE_LOCK:
         rev = _LOCAL_CACHE_REV.get(db_key, 0)
-    return (db_key, has_panel, first_ts, b_cnt, b_max, sync_id, rev)
+    return (db_key, has_panel, max_ts, b_cnt, b_max, sync_id, rev)
 
 
 def strip_row_for_table(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -535,7 +552,12 @@ def recompute_all(
     cached_photos_by_pid: Dict[int, Dict[str, Any]] = {}
     try:
         p_st = photo_idx.get_status() if photo_idx is not None and hasattr(photo_idx, "get_status") else {}
-        if int(p_st.get("drive_indexed_files", 0) or 0) == 0 and int(p_st.get("local_indexed_files", 0) or 0) == 0:
+        photos_disabled = bool(p_st.get("disabled")) or (p_st.get("enabled") is False)
+        if (
+            not photos_disabled
+            and int(p_st.get("drive_indexed_files", 0) or 0) == 0
+            and int(p_st.get("local_indexed_files", 0) or 0) == 0
+        ):
             for crow in conn.execute("SELECT product_id, metrics_json FROM panel_cache").fetchall():
                 try:
                     cm = json.loads(crow["metrics_json"])
@@ -673,6 +695,9 @@ def recompute_all(
             if ev_lbl and crd_p > 0:
                 sup_terms_str = f"{sup_terms_str} · {ev_lbl}"
 
+        ccat = r_info.get("creata_category") or s_info.get("creata_category") or resolve_product_category(
+            {**p, "supplier_type": sup.get("supplier_type")}
+        )
         row_obj = {
             "id": pid,
             "sku": p["sku"],
@@ -696,6 +721,17 @@ def recompute_all(
             "supplier_credit_event": sup.get("credit_event_label"),
             "supplier_payment_terms": sup_terms_str,
             "status": p["status"],
+            "creata_category": ccat,
+            "creata_category_label": CREATA_CATEGORY_LABELS.get(ccat, ccat),
+            "proposed_category": p.get("proposed_category"),
+            "proposed_category_reason": p.get("proposed_category_reason") or "",
+            "proposed_category_status": p.get("proposed_category_status") or "",
+            "category_pinned": bool(p.get("category_pinned") or 0),
+            "category_review_date": p.get("category_review_date"),
+            "base_product_id": p.get("base_product_id"),
+            "category_last_changed_at": p.get("category_last_changed_at"),
+            "supplier_discontinued": bool(p.get("supplier_discontinued") or 0),
+            "excluded_from_default_panel": ccat in PANEL_EXCLUDED_CATEGORIES,
             "formats": json_list(p.get("allowed_formats_json")),
             "format": ", ".join(json_list(p.get("allowed_formats_json"))),
             "cities": json_list(p.get("allowed_cities_json")),
@@ -935,10 +971,12 @@ def recompute_all(
         "unexhibited_60d_cost_mxn": unexhibited_60d_cost_mxn,
     }
 
+    active_panel_rows = filter_active_panel_rows(panel_rows, include_excluded=False)
     bundle = {
         "computed_at": computed_at,
         "as_of": as_of.isoformat(),
         "panel_rows": panel_rows,
+        "active_panel_rows": active_panel_rows,
         "panel_by_product": panel_by_prod,
         "budgets": budget_result,
         "release_list": release_list,
@@ -1029,24 +1067,31 @@ def recompute_all(
     return bundle
 
 
-def load_cached_panel(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    """Lee las filas compactas de `panel_cache` (<2 ms en RAM); nunca escribe si ya hay caché."""
+def load_cached_panel(
+    conn: sqlite3.Connection,
+    *,
+    include_excluded: bool = True,
+) -> List[Dict[str, Any]]:
+    """Lee las filas compactas de `panel_cache` (<2 ms en RAM); nunca escribe si ya hay caché.
+    Si `include_excluded=False`, omite TALLER, SERV y ARCHIVADO sin tocar `products.archived`.
+    """
     sig = _fast_cache_signature(conn)
     db_key, has_panel = sig[0], sig[1]
     if not has_panel:
         res = recompute_all(conn, write_cache=True)
-        return [strip_row_for_table(r) for r in res["panel_rows"]]
+        base_slim = [strip_row_for_table(r) for r in res["panel_rows"]]
+        return filter_active_panel_rows(base_slim, include_excluded=include_excluded)
 
     with _CACHE_LOCK:
         cached = _PANEL_MEM_CACHE.get(db_key)
         if cached and cached[0] == sig:
-            return cached[1]
+            return filter_active_panel_rows(cached[1], include_excluded=include_excluded)
 
     rows = conn.execute("SELECT metrics_json FROM panel_cache ORDER BY product_id").fetchall()
     hydrated = [_hydrate_cached_row(r["metrics_json"]) for r in rows]
     with _CACHE_LOCK:
         _PANEL_MEM_CACHE[db_key] = (sig, hydrated)
-    return hydrated
+    return filter_active_panel_rows(hydrated, include_excluded=include_excluded)
 
 
 def load_cached_budgets(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
@@ -1566,19 +1611,32 @@ def recompute_products_incremental(
         next_net_price = round(list_p * (1.0 - next_disc / 100.0), 2)
         maestra_max_d = float(params("maestra_max_discount_pct", category=cat))
         maestra_min_m = float(params("maestra_min_margin_pct", category=cat))
-        is_maestra = p["status"] == "Maestra"
+        ccat_inc = resolve_product_category({**p, "supplier_type": sup.get("supplier_type")})
+        is_maestra = p["status"] == "Maestra" or ccat_inc in ("EXMAE", "TOP")
+        no_unexh_inc = p["status"] in ("Bajo pedido", "Baja", "Sustituto") or ccat_inc in ("SPEC", "PROJECT", "TALLER", "SERV", "ARCHIVADO")
 
         row.update({
             "supplier_sku": p.get("supplier_sku"),
             "dimensions": p.get("dimensions") or "",
             "status": p["status"],
+            "creata_category": ccat_inc,
+            "creata_category_label": CREATA_CATEGORY_LABELS.get(ccat_inc, ccat_inc),
+            "proposed_category": p.get("proposed_category"),
+            "proposed_category_reason": p.get("proposed_category_reason") or "",
+            "proposed_category_status": p.get("proposed_category_status") or "",
+            "category_pinned": bool(p.get("category_pinned") or 0),
+            "category_review_date": p.get("category_review_date"),
+            "base_product_id": p.get("base_product_id"),
+            "category_last_changed_at": p.get("category_last_changed_at"),
+            "supplier_discontinued": bool(p.get("supplier_discontinued") or 0),
+            "excluded_from_default_panel": ccat_inc in PANEL_EXCLUDED_CATEGORIES,
             "formats": json_list(p.get("allowed_formats_json")),
             "format": ", ".join(json_list(p.get("allowed_formats_json"))),
             "cities": json_list(p.get("allowed_cities_json")),
             "city": ", ".join(json_list(p.get("allowed_cities_json"))),
             "characteristics": json_list(p.get("characteristics_json")),
             "is_top_manual": p.get("is_top_manual"),
-            "is_top": bool(int(p["is_top_manual"])) if p.get("is_top_manual") is not None else row.get("is_top", False),
+            "is_top": True if ccat_inc == "TOP" else (bool(int(p["is_top_manual"])) if p.get("is_top_manual") is not None else row.get("is_top", False)),
             "replaces_product_id": p.get("replaces_product_id"),
             "set_code": p.get("set_number"),
             "set_role": p.get("set_role"),
@@ -1613,13 +1671,9 @@ def recompute_products_incremental(
             "maestra_discount_violation": is_maestra and next_disc > maestra_max_d,
             "maestra_margin_violation": is_maestra and list_p > 0 and sup_c > 0 and next_margin < maestra_min_m,
             "discount_edited": p.get("manual_discount_pct") is not None,
-            "unexhibited_applies": (
-                False
-                if p["status"] in ("Bajo pedido", "Baja", "Sustituto")
-                else bool(row.get("unexhibited_applies", False))
-            ),
+            "unexhibited_applies": False if no_unexh_inc else bool(row.get("unexhibited_applies", False)),
         })
-        if p["status"] in ("Bajo pedido", "Baja", "Sustituto"):
+        if no_unexh_inc:
             row.update({
                 "days_without_display": None,
                 "unexhibited_variant": None,
@@ -1631,24 +1685,68 @@ def recompute_products_incremental(
             })
         updated_rows[pid] = row
 
-    # Persistir solo las filas modificadas en `panel_cache`
+    # Persistir solo las filas modificadas en `panel_cache` (incluyendo todas las columnas SQL indexadas)
     conn.executemany(
         """
         UPDATE panel_cache
-        SET computed_at = ?, is_top = ?, metrics_json = ?
+        SET computed_at = ?,
+            semaphore_overall = ?,
+            semaphore_availability = ?,
+            semaphore_excess = ?,
+            semaphore_exhibition = ?,
+            is_top = ?,
+            performance_label = ?,
+            rotation_label = ?,
+            coverage_months = ?,
+            suggested_order_qty = ?,
+            suggested_discount_pct = ?,
+            available_today = ?,
+            on_the_way_inventory = ?,
+            total_to_sell = ?,
+            has_overdue_po = ?,
+            has_overdue_po_90d = ?,
+            out_of_budget = ?,
+            alerts_count = ?,
+            uncertified_count = ?,
+            metrics_json = ?
         WHERE product_id = ?
         """,
-        [(now, 1 if r["is_top"] else 0, _compact_row_for_db(r), pid) for pid, r in updated_rows.items()],
+        [
+            (
+                now,
+                (r.get("semaphore") or {}).get("color") or "gris",
+                ((r.get("indicators") or {}).get("disponibilidad") or {}).get("color") or "gris",
+                ((r.get("indicators") or {}).get("exceso") or {}).get("color") or "gris",
+                ((r.get("indicators") or {}).get("exhibicion") or {}).get("color") or "gris",
+                1 if r.get("is_top") else 0,
+                r.get("performance_label") or "Sin clasificar",
+                r.get("rotation_label") or "Normal",
+                r.get("coverage_months"),
+                float(r.get("suggested_order_qty") or 0.0),
+                float(r.get("suggested_discount_pct") or 0.0),
+                float(r.get("available_today") or 0.0),
+                float(r.get("incoming_qty") or 0.0),
+                float(r.get("total_to_sell") or 0.0),
+                1 if r.get("has_overdue_po") else 0,
+                1 if r.get("has_overdue_90") else 0,
+                1 if r.get("out_of_budget") else 0,
+                len(r.get("alerts") or []),
+                len(r.get("uncertified_fields") or []),
+                _compact_row_for_db(r),
+                pid,
+            )
+            for pid, r in updated_rows.items()
+        ],
     )
 
     # Actualizar categorías afectadas en `budget_cache`
-    amber_pct = float(params("semaphore_budget_amber_pct"))
     updated_budgets: Dict[str, Dict[str, Any]] = {}
     for cat in affected_cats:
         brow = conn.execute("SELECT data_json FROM budget_cache WHERE category = ?", (cat,)).fetchone()
         if not brow:
             continue
         bcat = json.loads(brow["data_json"])
+        cat_amber_pct = float(params("semaphore_budget_amber_pct", category=cat))
         delta = cat_order_cost_delta.get(cat, 0.0)
         new_cur_cost = round(max(0.0, float(bcat.get("current_order_cost") or 0.0) + delta), 2)
         committed = float(bcat.get("committed") or 0.0)
@@ -1658,9 +1756,9 @@ def recompute_products_incremental(
         used_pct = round((used_cost / gross_cap * 100.0), 1) if gross_cap > 0 else (100.0 if used_cost > 0 or avail < 0 else 0.0)
         rem_after = round(avail - new_cur_cost, 2)
 
-        if rem_after < 0 or used_pct > 100.0:
+        if avail < 0 or rem_after < 0 or used_pct > 100.0:
             sem = {"color": "rojo", "label": "Excedido", "icon": "error", "action": "Ver lista de liberación"}
-        elif used_pct >= amber_pct:
+        elif used_pct >= cat_amber_pct:
             sem = {"color": "ámbar", "label": f"{used_pct:.0f}% usado", "icon": "warning", "action": None}
         else:
             sem = {"color": "verde", "label": f"{used_pct:.0f}% usado", "icon": "check_circle", "action": None}
@@ -1677,7 +1775,7 @@ def recompute_products_incremental(
         )
     conn.commit()
 
-    # Parchear cachés en RAM in-place (instantáneo para el siguiente GET)
+    # Actualizar cachés en RAM sin mutación in-place e invalidar bundle completo para no dejar resúmenes desactualizados
     db_key = _conn_db_key(conn)
     _bump_local_rev(db_key)
     new_sig = _fast_cache_signature(conn)
@@ -1685,28 +1783,17 @@ def recompute_products_incremental(
     with _CACHE_LOCK:
         pc = _PANEL_MEM_CACHE.get(db_key)
         if pc:
-            rows_list = pc[1]
-            for idx, r in enumerate(rows_list):
-                if r["id"] in updated_rows:
-                    rows_list[idx] = updated_rows[r["id"]]
-            _PANEL_MEM_CACHE[db_key] = (new_sig, rows_list)
+            new_rows_list = [
+                strip_row_for_table(updated_rows[r["id"]]) if r["id"] in updated_rows else r
+                for r in pc[1]
+            ]
+            _PANEL_MEM_CACHE[db_key] = (new_sig, new_rows_list)
 
         bc = _BUDGET_MEM_CACHE.get(db_key)
         if bc:
-            b_dict = bc[1]
-            b_dict.update(updated_budgets)
-            _BUDGET_MEM_CACHE[db_key] = (new_sig, b_dict)
+            _BUDGET_MEM_CACHE[db_key] = (new_sig, {**bc[1], **updated_budgets})
 
-        bn = _BUNDLE_MEM_CACHE.get(db_key)
-        if bn:
-            b_data = bn[1]
-            pbp = b_data.get("panel_by_product", {})
-            for pid, urow in updated_rows.items():
-                if pid in pbp:
-                    pbp[pid].update(urow)
-            if updated_budgets and "budgets" in b_data:
-                b_data["budgets"]["categories"].update(updated_budgets)
-            _BUNDLE_MEM_CACHE[db_key] = (new_sig, b_data)
+        _BUNDLE_MEM_CACHE.pop(db_key, None)
 
     if schedule_full_bg and db_key != ":memory:":
         schedule_background_recompute(db_key)

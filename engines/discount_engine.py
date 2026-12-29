@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from db import now_iso, rows_to_dicts
 from engines import (
+    NO_DISCOUNT_CATEGORIES,
     ParamResolver,
     compute_margin_pct,
     get_as_of_date,
@@ -28,6 +29,7 @@ from engines import (
     parse_date,
     round_discount_to_multiple_of_5,
 )
+from engines.category_engine import compute_descon_cycle_step, resolve_product_category
 
 
 class DiscountOverrideRequired(ValueError):
@@ -56,7 +58,7 @@ def _enforce_maestra_bounds(
     max_disc: float,
     min_margin: float,
 ) -> Tuple[float, bool]:
-    """Aplica tope 35% descuento y piso 35% margen sobre costo proveedor en Maestra (Regla 17.6)."""
+    """Aplica tope 35% descuento y piso 35% margen sobre costo proveedor en Maestra/EXMAE/TOP (Regla 17.6)."""
     capped = min(proposed_disc, max_disc)
     hit_limit = capped < proposed_disc
     sorted_l = sorted(float(x) for x in ladder)
@@ -80,11 +82,12 @@ def validate_discount_assignment(
     override_authorized: bool = False,
     margin_floor_waived: bool = False,
 ) -> Dict[str, Any]:
-    """Valida una asignación manual o de lote de descuento contra múltiplos de 5 (Sec. 6) y Regla 17.6 de Maestra."""
+    """Valida una asignación manual o de lote de descuento contra múltiplos de 5 (Sec. 6), TOP y Regla 17.6 de Maestra/EXMAE."""
     if new_disc < 0.0 or new_disc > 100.0:
         raise ValueError("El descuento debe estar entre 0% y 100%.")
 
     cat = prod.get("category")
+    ccat = resolve_product_category(prod)
     mult = int(params("inv_analysis_discount_multiple", default=5) or 5)
     max_disc_cap = float(params("inv_analysis_max_discount_pct", default=60.0) or 60.0)
     is_std_multiple = (
@@ -104,7 +107,19 @@ def validate_discount_assignment(
 
     maestra_max = float(params("maestra_max_discount_pct", category=cat))
     maestra_min_m = float(params("maestra_min_margin_pct", category=cat))
-    if status == "Maestra" and not margin_floor_waived:
+    agg_min = float(params("aggressive_discount_min_pct", category=cat))
+    is_exmae_or_maestra = (status == "Maestra") or (ccat == "EXMAE")
+
+    if ccat == "TOP" and not margin_floor_waived:
+        if new_disc >= agg_min:
+            raise ValueError(
+                f"{prod.get('sku', 'Producto')} es categoría TOP: queda fuera de descuento agresivo (≥{agg_min:.0f}%)."
+            )
+        if supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m:
+            raise ValueError(
+                f"{prod.get('sku', 'Producto')} quedaría con margen {margin_after:.1f}%, debajo del piso de {maestra_min_m:.0f}% en TOP."
+            )
+    elif is_exmae_or_maestra and not margin_floor_waived:
         if new_disc > maestra_max:
             raise ValueError(
                 f"{prod.get('sku', 'Producto')} está en Exhibición Maestra: el descuento ({new_disc:g}%) supera el tope de {maestra_max:.0f}%."
@@ -117,8 +132,8 @@ def validate_discount_assignment(
     return {
         "next_net_price": next_net_price,
         "margin_after_pct": margin_after,
-        "maestra_discount_violation": status == "Maestra" and new_disc > maestra_max,
-        "maestra_margin_violation": status == "Maestra" and supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m,
+        "maestra_discount_violation": (is_exmae_or_maestra and new_disc > maestra_max) or (ccat == "TOP" and new_disc >= agg_min),
+        "maestra_margin_violation": (is_exmae_or_maestra or ccat == "TOP") and supplier_cost > 1.0 and list_price > 0.0 and margin_after < maestra_min_m,
         "off_multiple_5": not is_std_multiple,
     }
 
@@ -256,7 +271,7 @@ def _compute_price_sensitivity_and_effect(
         disc = round(float(r["discount_pct"] or 0.0), 1)
         prev_d, prev_fc = day_disc_floor[pid].get(dt, (disc, 0))
         add_fc = 1 if (r["location_type"] == "store_floor" and float(r["qty_physical"] or 0.0) > 0) else 0
-        day_disc_floor[pid][dt] = (disc, prev_fc + add_fc)
+        day_disc_floor[pid][dt] = (max(prev_d, disc), prev_fc + add_fc)
 
     # Ventas limpias con descuento válido por producto y fecha/mes (Complemento Sec. 3: discount_valid=1 y sin Informativo)
     if "sales_rows" in sd:
@@ -406,7 +421,7 @@ def _compute_price_sensitivity_and_effect(
             reg = regimes[-1]
             reg["end"] = dt
             reg["days"] += 1
-            reg["floor_days"] += max(1, fc)
+            reg["floor_days"] += max(0, int(fc))
             reg["units"] += sales_by_prod_date[pid].get(dt, 0.0)
 
         # Agregar también niveles históricos de descuento en sales_history si snapshots solo cubren 95d
@@ -418,8 +433,12 @@ def _compute_price_sensitivity_and_effect(
             dd = r_cur["discount"] - r_prev["discount"]
             if abs(dd) < 1.0:
                 continue
-            rate_prev = (r_prev["units"] / max(1, r_prev["floor_days"])) * days_per_month
-            rate_cur = (r_cur["units"] / max(1, r_cur["floor_days"])) * days_per_month
+            if (r_prev["floor_days"] == 0) != (r_cur["floor_days"] == 0):
+                continue
+            denom_prev = r_prev["floor_days"] if r_prev["floor_days"] > 0 else max(1, r_prev["days"])
+            denom_cur = r_cur["floor_days"] if r_cur["floor_days"] > 0 else max(1, r_cur["days"])
+            rate_prev = (r_prev["units"] / denom_prev) * days_per_month
+            rate_cur = (r_cur["units"] / denom_cur) * days_per_month
             if rate_prev > 0:
                 pct_change = ((rate_cur - rate_prev) / rate_prev) * 100.0
                 norm_per_step = (pct_change / dd) * step_pp
@@ -518,20 +537,18 @@ def compute_discount_engine(
         status = p["status"]
         s_info = sales_by_prod.get(pid, {})
         r_info = repl_by_prod.get(pid, {})
+        ccat = r_info.get("creata_category") or s_info.get("creata_category") or resolve_product_category(p)
         sens_info = sensitivity_by_prod.get(pid, {})
 
         base_disc = float(params("base_discount_pct", category=cat))
         maestra_max_disc = float(params("maestra_max_discount_pct", category=cat))
         maestra_min_margin = float(params("maestra_min_margin_pct", category=cat))
+        agg_disc_min = float(params("aggressive_discount_min_pct", category=cat))
         overstock_days = int(params("overstock_days", category=cat))
         rez_cand_days = int(params("rezagado_candidate_days", category=cat))
         baja_days = int(params("baja_suggestion_days", category=cat))
 
-        rez_s1_pct = float(params("rezagado_step1_pct", category=cat))
-        rez_s1_days = int(params("rezagado_step1_days", category=cat))
-        rez_s2_pct = float(params("rezagado_step2_pct", category=cat))
-        rez_s2_days = int(params("rezagado_step2_days", category=cat))
-        rez_s3_pct = float(params("rezagado_step3_pct", category=cat))
+        descon_start_pct = float(params("descon_step_start_pct", category=cat, default=30.0) or 30.0)
         outlet_s1_pct = float(params("outlet_step1_pct", category=cat))
         outlet_s2_pct = float(params("outlet_step2_pct", category=cat))
 
@@ -575,48 +592,57 @@ def compute_discount_engine(
         on_floor_any = any(s["state"] == "En piso" for s in st_map.values())
         allowed_any = any(s["allowed"] for s in st_map.values())
         sensitivity = sens_info.get("price_sensitivity", "Sin datos")
-        is_top = bool(s_info.get("is_top", False))
+        is_top = bool(ccat == "TOP" or s_info.get("is_top", False))
+        top_non_agg_cap = max([base_disc] + [x for x in ladder if x < agg_disc_min])
 
-        # --- 1. Reloj de rezagados (Regla 17.7) ---
+        # --- 1. Ciclo DESCON 30->35->40->45->50% cada 14d + sugerencia outlet a +14d (DOC 4 Sec. 5.8) ---
         rezagado_days = 0
         next_clock_date = None
         next_clock_pct = None
         suggest_outlet = False
-        if status in ("Sin definir", "Candidato") and curr_disc <= 0.0:
-            # Sin descuento vigente reportado en catálogo ni estatus definido: no inventar descuento
-            suggested_disc = curr_disc
-            reason_code = "sin_descuento_configurado"
-        elif status == "Rezagado":
-            start_dt = parse_date(p.get("rezagado_start_date")) or as_of
+        clock_disc = curr_disc
+        if ccat == "DESCON" and status != "Outlet":
+            start_dt = (
+                parse_date(p.get("rezagado_start_date"))
+                or parse_date(p.get("category_last_changed_at"))
+                or as_of
+            )
             offset_d = int(p.get("rezagado_clock_offset_days") or 0)
             paused = bool(p.get("rezagado_clock_paused"))
             rezagado_days = max(0, (as_of - start_dt).days + offset_d)
-            if rezagado_days < rez_s1_days:
-                clock_disc = rez_s1_pct
-                next_clock_pct = rez_s2_pct
-                next_clock_date = None if paused else (start_dt + timedelta(days=rez_s1_days - offset_d)).isoformat()
-            elif rezagado_days < rez_s2_days:
-                clock_disc = rez_s2_pct
-                next_clock_pct = rez_s3_pct
-                next_clock_date = None if paused else (start_dt + timedelta(days=rez_s2_days - offset_d)).isoformat()
-            else:
-                clock_disc = rez_s3_pct
-                outlet_cutoff = rez_s2_days + rez_s1_days
-                if rezagado_days >= outlet_cutoff and (avail_today + r_info.get("rezagados_qty", 0)) > 0:
-                    suggest_outlet = True
-                    next_clock_pct = outlet_s1_pct
-                    next_clock_date = as_of.isoformat()
-                else:
-                    next_clock_pct = outlet_s1_pct
-                    next_clock_date = None if paused else (start_dt + timedelta(days=outlet_cutoff - offset_d)).isoformat()
-
+            descon_info = compute_descon_cycle_step(
+                rezagado_days,
+                curr_disc,
+                params,
+                category=cat,
+                paused=paused,
+            )
+            clock_disc = float(descon_info["discount_pct"])
             pieces_left = int(round(avail_today + r_info.get("rezagados_qty", 0) + r_info.get("store_floor_total", 0)))
+            suggest_outlet = bool(descon_info["suggest_outlet"]) and pieces_left > 0
+            raw_next_pct = descon_info.get("next_step_pct")
+            raw_next_in = descon_info.get("next_step_in_days")
+            if paused:
+                next_clock_pct = raw_next_pct
+                next_clock_date = None
+            elif suggest_outlet:
+                next_clock_pct = outlet_s1_pct
+                next_clock_date = as_of.isoformat()
+            else:
+                next_clock_pct = raw_next_pct if raw_next_pct is not None else outlet_s1_pct
+                next_clock_date = (
+                    (as_of + timedelta(days=int(raw_next_in))).isoformat()
+                    if raw_next_in is not None
+                    else None
+                )
+
             net_p = list_price * (1.0 - clock_disc / 100.0)
             rezagado_clock_items.append({
                 "product_id": pid,
                 "sku": p["sku"],
                 "name": p["name"],
                 "category": cat,
+                "creata_category": ccat,
                 "rezagado_start_date": start_dt.isoformat(),
                 "days_in_clock": rezagado_days,
                 "paused": paused,
@@ -630,88 +656,110 @@ def compute_discount_engine(
                 "projected_recovery_mxn": round(pieces_left * net_p, 2),
             })
 
-        # --- 2. Sugerido para la siguiente promoción ---
+        # --- 2. Sugerido para la siguiente promoción (DOC 4 Sec. 5.7) ---
         suggested_disc = curr_disc
         reason_code = "mantener"
         maestra_cap_hit = False
 
-        if status in ("Sin definir", "Candidato") and curr_disc <= 0.0:
-            # Sin descuento vigente reportado en catálogo ni estatus definido: no inventar descuento
+        if ccat in NO_DISCOUNT_CATEGORIES:
+            # NEW, SPEC, PROJECT, TALLER, SERV, ARCHIVADO: descuento bloqueado
             suggested_disc = curr_disc
-            reason_code = "sin_descuento_configurado"
-        elif status == "Rezagado":
-            if suggest_outlet:
-                suggested_disc = outlet_s1_pct
+            reason_code = "sin_descuento_configurado" if curr_disc <= 0.0 else "mantener"
+        elif ccat == "DESCON":
+            if status == "Outlet":
+                suggested_disc = outlet_s2_pct if dns >= baja_days else max(curr_disc, outlet_s1_pct)
+                reason_code = "outlet_baja"
+            elif suggest_outlet:
+                suggested_disc = max(curr_disc, outlet_s1_pct)
                 reason_code = "sugerir_outlet"
             else:
-                # Regla 17.6: en Rezagado manda la más agresiva
                 suggested_disc = max(curr_disc, clock_disc)
                 reason_code = "reloj_rezagados"
-        elif status == "Outlet":
-            suggested_disc = max(curr_disc, outlet_s1_pct)
-            if dns >= baja_days:
-                suggested_disc = outlet_s2_pct
-            reason_code = "outlet_baja"
-        elif status == "Baja":
-            suggested_disc = max(curr_disc, outlet_s2_pct)
-            reason_code = "outlet_baja"
-        elif total_phys <= 0 and incoming_inv <= 0:
-            suggested_disc = base_disc
-            reason_code = "sin_existencia"
-        elif total_phys > 0 and allowed_any and not on_floor_any:
-            suggested_disc = curr_disc
-            reason_code = "no_exhibido"
-        elif dns >= baja_days:
-            cand = _step_ladder(curr_disc, 1, ladder)
-            if status == "Maestra":
-                suggested_disc, maestra_cap_hit = _enforce_maestra_bounds(
-                    cand, list_price, sup_cost, ladder, maestra_max_disc, maestra_min_margin
-                )
+        elif ccat == "TOP" or is_top:
+            # TOP: fuera de descuento agresivo (< agg_disc_min) y piso de margen Maestra
+            top_cap = min(maestra_max_disc, top_non_agg_cap)
+            if total_phys <= 0 and incoming_inv <= 0:
+                suggested_disc = base_disc
+                reason_code = "sin_existencia"
+            elif r_info.get("will_stockout_before_arrival") and curr_disc > base_disc:
+                suggested_disc = max(base_disc, _step_ladder(curr_disc, -1, ladder))
+                reason_code = "top_riesgo_quiebre"
+            elif proj_cov_days > overstock_days and not (total_phys > 0 and allowed_any and not on_floor_any):
+                if sensitivity == "Baja":
+                    suggested_disc = min(curr_disc, top_cap)
+                    reason_code = "sensibilidad_baja"
+                else:
+                    cand = _step_ladder(curr_disc, 1, ladder)
+                    suggested_disc, maestra_cap_hit = _enforce_maestra_bounds(
+                        cand, list_price, sup_cost, ladder, top_cap, maestra_min_margin
+                    )
+                    reason_code = "sobrestock_tope_maestra" if maestra_cap_hit else "sobrestock"
+            elif p.get("pre_overstock_discount_pct") is not None and curr_disc > float(p["pre_overstock_discount_pct"]):
+                suggested_disc = min(float(p["pre_overstock_discount_pct"]), top_cap)
+                reason_code = "mantener"
             else:
-                suggested_disc = cand
-            reason_code = "sugerencia_baja"
-        elif dns >= rez_cand_days:
-            cand = _step_ladder(curr_disc, 1, ladder)
-            if status == "Maestra":
-                suggested_disc, maestra_cap_hit = _enforce_maestra_bounds(
-                    cand, list_price, sup_cost, ladder, maestra_max_disc, maestra_min_margin
-                )
-            else:
-                suggested_disc = max(cand, rez_s1_pct)
-            reason_code = "candidato_rezagado"
-        elif proj_cov_days > overstock_days:
-            if sensitivity == "Baja":
+                suggested_disc = min(curr_disc, top_cap)
+                reason_code = "mantener"
+            suggested_disc, hit_top = _enforce_maestra_bounds(
+                suggested_disc, list_price, sup_cost, ladder, top_cap, maestra_min_margin
+            )
+            maestra_cap_hit = maestra_cap_hit or hit_top
+        elif ccat == "EXMAE" or status == "Maestra":
+            # EXMAE: solo por exceso de cobertura (no por días sin venta), máx 35% y margen mínimo 35%
+            if total_phys <= 0 and incoming_inv <= 0:
+                suggested_disc = base_disc
+                reason_code = "sin_existencia"
+            elif total_phys > 0 and allowed_any and not on_floor_any:
                 suggested_disc = curr_disc
-                reason_code = "sensibilidad_baja"
-            else:
-                cand = _step_ladder(curr_disc, 1, ladder)
-                if status == "Maestra":
+                reason_code = "no_exhibido"
+            elif proj_cov_days > overstock_days:
+                if sensitivity == "Baja":
+                    suggested_disc = curr_disc
+                    reason_code = "sensibilidad_baja"
+                else:
+                    cand = _step_ladder(curr_disc, 1, ladder)
                     suggested_disc, maestra_cap_hit = _enforce_maestra_bounds(
                         cand, list_price, sup_cost, ladder, maestra_max_disc, maestra_min_margin
                     )
                     reason_code = "sobrestock_tope_maestra" if maestra_cap_hit else "sobrestock"
-                else:
-                    suggested_disc = cand
-                    reason_code = "sobrestock"
-        else:
-            # Rotación sana / cobertura <= 120d
-            if is_top and r_info.get("will_stockout_before_arrival") and curr_disc > base_disc:
-                suggested_disc = max(base_disc, _step_ladder(curr_disc, -1, ladder))
-                reason_code = "top_riesgo_quiebre"
             elif p.get("pre_overstock_discount_pct") is not None and curr_disc > float(p["pre_overstock_discount_pct"]):
-                # Política de inventario: al regresar a cobertura normal vuelve al descuento anterior
                 suggested_disc = float(p["pre_overstock_discount_pct"])
                 reason_code = "mantener"
             else:
                 suggested_disc = curr_disc
                 reason_code = "mantener"
-
-        # Garantizar límites Maestra sobre sugerido final
-        if status == "Maestra":
-            suggested_disc, hit2 = _enforce_maestra_bounds(
+            suggested_disc, hit_exm = _enforce_maestra_bounds(
                 suggested_disc, list_price, sup_cost, ladder, maestra_max_disc, maestra_min_margin
             )
-            maestra_cap_hit = maestra_cap_hit or hit2
+            maestra_cap_hit = maestra_cap_hit or hit_exm
+        else:
+            # LINE: por cobertura y días sin venta
+            if total_phys <= 0 and incoming_inv <= 0:
+                suggested_disc = base_disc
+                reason_code = "sin_existencia"
+            elif total_phys > 0 and allowed_any and not on_floor_any:
+                suggested_disc = curr_disc
+                reason_code = "no_exhibido"
+            elif dns >= baja_days:
+                suggested_disc = _step_ladder(curr_disc, 1, ladder)
+                reason_code = "sugerencia_baja"
+            elif dns >= rez_cand_days:
+                cand = _step_ladder(curr_disc, 1, ladder)
+                suggested_disc = max(cand, descon_start_pct)
+                reason_code = "candidato_rezagado"
+            elif proj_cov_days > overstock_days:
+                if sensitivity == "Baja":
+                    suggested_disc = curr_disc
+                    reason_code = "sensibilidad_baja"
+                else:
+                    suggested_disc = _step_ladder(curr_disc, 1, ladder)
+                    reason_code = "sobrestock"
+            elif p.get("pre_overstock_discount_pct") is not None and curr_disc > float(p["pre_overstock_discount_pct"]):
+                suggested_disc = float(p["pre_overstock_discount_pct"])
+                reason_code = "mantener"
+            else:
+                suggested_disc = curr_disc
+                reason_code = "mantener"
 
         # --- 3. Ajustes dinámicos semanales & Política de inventario (PM Sec. 16 p. 29) ---
         expected_30d = float(r_info.get("_internal_daily_adjusted") or 0.0) * dyn_win_days
@@ -722,10 +770,14 @@ def compute_discount_engine(
         dynamic_reason_code: Optional[str] = None
         dynamic_trigger: Optional[str] = None
 
-        if status not in ("Rezagado", "Outlet", "Baja", "Candidato", "Bajo pedido") and total_phys > 0:
+        if ccat in ("TOP", "EXMAE", "LINE") and total_phys > 0:
             if sales_vs_expected_pct < dyn_up_ratio and cov_days > dyn_up_cov and sensitivity != "Baja":
                 cand_d = _step_ladder(curr_disc, 1, ladder)
-                if status == "Maestra":
+                if ccat == "TOP" or is_top:
+                    cand_d, _ = _enforce_maestra_bounds(
+                        cand_d, list_price, sup_cost, ladder, min(maestra_max_disc, top_non_agg_cap), maestra_min_margin
+                    )
+                elif ccat == "EXMAE" or status == "Maestra":
                     cand_d, _ = _enforce_maestra_bounds(
                         cand_d, list_price, sup_cost, ladder, maestra_max_disc, maestra_min_margin
                     )
@@ -753,6 +805,7 @@ def compute_discount_engine(
                 "name": p["name"],
                 "category": cat,
                 "status": status,
+                "creata_category": ccat,
                 "current_discount_pct": curr_disc,
                 "suggested_dynamic_pct": dynamic_suggested_disc,
                 "reason_code": dynamic_reason_code,

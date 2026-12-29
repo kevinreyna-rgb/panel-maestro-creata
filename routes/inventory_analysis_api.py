@@ -14,7 +14,7 @@ import json
 import os
 import sqlite3
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,16 +26,22 @@ from PIL import Image as PILImage
 
 from db import now_iso, parse_param_value, rows_to_dicts, set_param_value, today_iso
 from engines import (
-    compute_margin_pct,
     ensure_engine_parameters,
     get_as_of_date,
     load_param_resolver,
-    round_discount_to_multiple_of_5,
 )
 from engines.discount_engine import (
     DiscountOverrideRequired,
     migrate_discounts_to_multiples_of_5,
     validate_discount_assignment,
+)
+from engines.doc5_redistribution_engine import (
+    compute_doc5_discount_suggestions,
+    compute_doc5_full_bundle,
+    compute_doc5_redistribution_plan,
+    compute_protected_display_and_kit,
+    compute_quarterly_threshold_validation,
+    load_doc5_context,
 )
 from engines.inventory_analysis_engine import (
     INSPECTION_CHECKLIST_KEYS,
@@ -56,9 +62,14 @@ from security import (
     ValidationSecurityError,
     authorize_action,
     check_store_scope,
+    get_field_access_for_user,
     has_action_permission,
     record_audit,
     validate_reason,
+)
+from services.excel_service import (
+    export_doc5_discounts_to_excel,
+    export_doc5_redistribution_plan_to_excel,
 )
 
 inventory_analysis_bp = Blueprint("inventory_analysis_api", __name__)
@@ -90,14 +101,45 @@ ALLOWED_EDITABLE_PARAM_KEYS = frozenset({
     "inv_analysis_winners_top_n",
     "inv_analysis_max_discount_pct",
     "inv_analysis_discount_multiple",
+    "doc5_new_product_days",
+    "doc5_slow_days_accessories",
+    "doc5_slow_disc_accessories_step1",
+    "doc5_slow_disc_accessories_step2",
+    "doc5_slow_days_accessories_step2",
+    "doc5_slow_days_decor",
+    "doc5_slow_disc_decor_step1",
+    "doc5_slow_days_furniture",
+    "doc5_slow_disc_furniture_step1",
+    "doc5_cycle_wait_days",
+    "doc5_cycle_step_pp",
+    "doc5_cycle_step_days",
+    "doc5_cycle_max_pct",
+    "doc5_outlet_wait_days_at_max",
+    "doc5_liquidation_pct",
+    "doc5_global_cap_pct",
+    "doc5_exmae_cov_cap_pct",
+    "doc5_cov_tier1_months",
+    "doc5_cov_tier2_months",
+    "doc5_cov_tier3_months",
+    "doc5_cov_tier1_pct",
+    "doc5_cov_tier2_pct",
+    "doc5_cov_tier3_pct",
+    "doc5_top_excess_cov_months",
+    "doc5_move_min_other_store_units_12m",
+    "doc5_return_cedis_min_annual_units",
+    "doc5_incoherent_po_months",
+    "doc5_casa_creata_ref_share",
+    "doc5_kit_sabanas",
+    "doc5_kit_duvet_funda",
+    "doc5_kit_relleno_duvet",
+    "doc5_kit_cubrecama",
+    "doc5_kit_almohada",
+    "doc5_kit_funda_almohada",
+    "doc5_fixed_display_categories",
+    "doc5_model_sample_enabled",
+    "doc5_min_exhibition_piece_enabled",
 })
 
-ALLOWED_PHOTO_EXTENSIONS = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-}
 PIL_FORMAT_TO_MIME = {
     "JPEG": "image/jpeg",
     "PNG": "image/png",
@@ -113,6 +155,7 @@ ALLOWED_MOVEMENTS = frozenset({
     "Vigilar",
 })
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_PHOTOS_PER_REQUEST = 20
 
 
 def _photos_dir() -> Path:
@@ -1171,8 +1214,8 @@ def add_to_discount_batch():
         )
         if apply_now:
             conn.execute(
-                "UPDATE products SET current_discount_pct = ?, updated_at = ? WHERE id = ?",
-                (vl["new_discount_pct"], now, int(prod["id"])),
+                "UPDATE products SET current_discount_pct = ? WHERE id = ?",
+                (vl["new_discount_pct"], int(prod["id"])),
             )
             record_audit(
                 conn,
@@ -1400,16 +1443,28 @@ def _extract_store_inspection_inputs() -> Tuple[Dict[str, Any], List[Tuple[str, 
     if request.content_type and "multipart/form-data" in request.content_type.lower():
         raw_payload = request.form.get("payload")
         if raw_payload:
-            data = json.loads(raw_payload)
+            try:
+                data = json.loads(raw_payload)
+            except (ValueError, TypeError) as exc:
+                raise ValidationSecurityError("El campo 'payload' debe ser un JSON válido.") from exc
+            if not isinstance(data, dict):
+                raise ValidationSecurityError("El campo 'payload' debe ser un objeto JSON.")
         else:
             data = dict(request.form)
             if isinstance(data.get("checklist"), str):
-                data["checklist"] = json.loads(data["checklist"])
+                try:
+                    data["checklist"] = json.loads(data["checklist"])
+                except (ValueError, TypeError) as exc:
+                    raise ValidationSecurityError("El campo 'checklist' debe ser un JSON válido.") from exc
         for key in request.files:
             for fs in request.files.getlist(key):
                 if not fs or not fs.filename:
                     continue
-                raw = fs.read()
+                if len(photos) >= MAX_PHOTOS_PER_REQUEST:
+                    raise ValidationSecurityError(
+                        f"Se permiten como máximo {MAX_PHOTOS_PER_REQUEST} fotos por revisión."
+                    )
+                raw = fs.read(MAX_PHOTO_BYTES + 1)
                 if not raw:
                     continue
                 safe_name = Path(fs.filename).name
@@ -1417,8 +1472,20 @@ def _extract_store_inspection_inputs() -> Tuple[Dict[str, Any], List[Tuple[str, 
                 photos.append((safe_name, raw, mime))
         return data, photos
 
-    data = request.get_json(silent=True) or {}
-    for ph in data.get("photos") or []:
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValidationSecurityError("El cuerpo de la solicitud debe ser un objeto JSON válido.")
+    raw_photos = data.get("photos") or []
+    if not isinstance(raw_photos, list):
+        raise ValidationSecurityError("El campo 'photos' debe ser una lista.")
+    if len(raw_photos) > MAX_PHOTOS_PER_REQUEST:
+        raise ValidationSecurityError(
+            f"Se permiten como máximo {MAX_PHOTOS_PER_REQUEST} fotos por revisión."
+        )
+    max_b64_len = (MAX_PHOTO_BYTES * 4 // 3) + 64
+    for ph in raw_photos:
         if not isinstance(ph, dict):
             continue
         fname = Path(str(ph.get("filename") or "foto.jpg").strip()).name
@@ -1427,6 +1494,8 @@ def _extract_store_inspection_inputs() -> Tuple[Dict[str, Any], List[Tuple[str, 
             b64 = b64.split(",", 1)[1]
         if not b64:
             continue
+        if len(b64) > max_b64_len:
+            raise ValidationSecurityError(f"La foto '{fname}' supera el límite de 8 MB.")
         try:
             raw = base64.b64decode(b64, validate=True)
         except Exception as exc:
@@ -1471,8 +1540,31 @@ def inspect_return_at_store():
     if not prod:
         raise ValidationSecurityError("El producto indicado no existe.")
 
-    qty = max(1, int(data.get("qty") or data.get("pieces") or 1))
-    floor_days = max(0, int(data.get("floor_days_at_return") or data.get("days_no_sale") or 0))
+    raw_qty = data.get("qty") if data.get("qty") is not None else data.get("pieces")
+    if raw_qty is None or str(raw_qty).strip() == "":
+        qty = 1
+    else:
+        if isinstance(raw_qty, bool):
+            raise ValidationSecurityError("La cantidad de piezas (qty) debe ser un entero positivo.")
+        parsed_qty = _parse_int_arg(raw_qty)
+        if parsed_qty is None or parsed_qty <= 0:
+            raise ValidationSecurityError("La cantidad de piezas (qty) debe ser un entero positivo.")
+        qty = parsed_qty
+
+    raw_floor_days = (
+        data.get("floor_days_at_return")
+        if data.get("floor_days_at_return") is not None
+        else data.get("days_no_sale")
+    )
+    if raw_floor_days is None or str(raw_floor_days).strip() == "":
+        floor_days = 0
+    else:
+        if isinstance(raw_floor_days, bool):
+            raise ValidationSecurityError("Los días en piso deben ser un entero mayor o igual a 0.")
+        parsed_floor_days = _parse_int_arg(raw_floor_days)
+        if parsed_floor_days is None or parsed_floor_days < 0:
+            raise ValidationSecurityError("Los días en piso deben ser un entero mayor o igual a 0.")
+        floor_days = parsed_floor_days
     exchange_request_id = _parse_int_arg(data.get("exchange_request_id"))
     exchange_line_id = _parse_int_arg(data.get("exchange_line_id"))
     cut_id = _parse_int_arg(data.get("cut_id"))
@@ -2047,7 +2139,7 @@ def run_migrate_discounts_to_5():
     body = request.get_json(silent=True) or {}
     password = body.get("password") or ""
     reason = str(body.get("reason") or "Migración única de descuentos vigentes a múltiplos de 5").strip()
-    auth = authorize_action(
+    authorize_action(
         conn,
         user,
         "inventory_analysis_approve",
@@ -2081,3 +2173,299 @@ def get_discount_migration_report():
         ).fetchall()
     )
     return json_ok({"migrated": rows, "count": len(rows)}, user)
+
+
+# ===========================================================================
+# 7. DOC 5 (COMPLEMENTO 28 DIC 2026) — RESUMEN Y EXPORTACIONES EXCEL (SEC. 9)
+# ===========================================================================
+
+def _parse_as_of_arg(raw: Optional[str]) -> Optional[date]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError as exc:
+        raise ValidationSecurityError("El parámetro 'as_of' debe tener formato YYYY-MM-DD.") from exc
+
+
+def _doc5_visibility_flags(conn: sqlite3.Connection, user: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
+    """Devuelve `(hide_financials, own_store_id)` respetando gerente_tienda y role_permissions."""
+    if user.get("role") == "gerente_tienda":
+        sid = int(user["store_id"]) if user.get("store_id") is not None else -1
+        return True, sid
+    cost_acc = get_field_access_for_user(conn, user, "cost")
+    hide_fin = not bool(cost_acc.get("visible", True))
+    own_store_only = False
+    try:
+        check_store_scope(user, -1, conn=conn)
+    except PermissionDeniedError:
+        own_store_only = True
+    own_sid = (int(user["store_id"]) if user.get("store_id") is not None else -1) if own_store_only else None
+    return hide_fin, own_sid
+
+
+def _build_doc5_winners_by_store(
+    ctx: Dict[str, Any],
+    disc: Dict[str, Any],
+    *,
+    own_store_id: Optional[int] = None,
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Construye tabla de ganadores por tienda en memoria reutilizando `ctx` (0 consultas extra)."""
+    top_n = max(1, int(ctx["params"]("inv_analysis_winners_top_n", default=10) or 10))
+    stores_by_id = ctx["stores_by_id"]
+    products_by_id = ctx["products_by_id"]
+    disc_by_prod = disc.get("by_product") or {}
+    sales_12m_by_store = ctx.get("sales_12m_by_store") or {}
+    store_qty = ctx.get("store_qty") or {}
+    cedis_qty = ctx.get("cedis_qty") or {}
+
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    for sid in ctx["store_ids_ordered"]:
+        if own_store_id is not None and sid != int(own_store_id):
+            continue
+        st_name = stores_by_id[sid]["name"]
+        cands: List[Dict[str, Any]] = []
+        for pid, st_sales in sales_12m_by_store.items():
+            s12_st = float(st_sales.get(sid, 0.0))
+            if s12_st <= 0 or pid not in products_by_id:
+                continue
+            p = products_by_id[pid]
+            drec = disc_by_prod.get(pid)
+            cands.append(
+                {
+                    "store_id": sid,
+                    "store_name": st_name,
+                    "product_id": pid,
+                    "sku": p["sku"],
+                    "name": p["name"],
+                    "category": p["category"],
+                    "store_sales_12m": round(s12_st, 1),
+                    "store_qty": int(round(store_qty.get(pid, {}).get(sid, 0.0))),
+                    "cedis_qty": int(round(cedis_qty.get(pid, 0.0))),
+                    "adjusted_monthly_sales": drec["adjusted_monthly_sales"] if drec else round(s12_st / 12.0, 2),
+                    "coverage_months": drec["coverage_months"] if drec else None,
+                }
+            )
+        cands.sort(key=lambda r: (-r["store_sales_12m"], r["sku"]))
+        ranked = []
+        for rank, item in enumerate(cands[:top_n], start=1):
+            item["rank"] = rank
+            ranked.append(item)
+        out[sid] = ranked
+    return out
+
+
+def _strip_doc5_row_for_json(row: Dict[str, Any], *, hide_financials: bool) -> Dict[str, Any]:
+    """Limpia el dict interno `metrics` y campos financieros si aplica (JSON ligero y D3)."""
+    cleaned: Dict[str, Any] = {}
+    for k, v in row.items():
+        if k == "metrics":
+            continue
+        if hide_financials and k in (
+            "unit_cost",
+            "cost_value",
+            "margin_after_pct",
+            "below_cost",
+            "open_po_cost",
+            "cedis_cost_value",
+            "enter_cedis_cost_value",
+        ):
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _compute_doc5_for_request(
+    conn: sqlite3.Connection,
+    *,
+    as_of: Optional[date] = None,
+    own_store_id: Optional[int] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[int, List[Dict[str, Any]]]]:
+    """Ejecuta el motor DOC 5 en una sola pasada de BD devolviendo `(ctx, bundle, winners_by_store)`."""
+    ctx = load_doc5_context(conn, as_of=as_of)
+    prot = compute_protected_display_and_kit(conn, context=ctx)
+    disc = compute_doc5_discount_suggestions(conn, context=ctx, protected_display=prot)
+    red = compute_doc5_redistribution_plan(conn, context=ctx, protected_display=prot, discounts=disc)
+    qval = compute_quarterly_threshold_validation(conn, context=ctx)
+    bundle = {
+        "as_of": ctx["as_of"].isoformat(),
+        "protected_display": prot,
+        "bed_kit_board": prot["bed_kit_board"],
+        "kit_transfer_suggestions": prot["kit_transfer_suggestions"],
+        "display_protected": prot["display_protected"],
+        "doc5_discounts": disc,
+        "doc5_redistribution": red,
+        "quarterly_threshold_validation": qval,
+    }
+    winners = _build_doc5_winners_by_store(ctx, disc, own_store_id=own_store_id)
+    return ctx, bundle, winners
+
+
+@inventory_analysis_bp.route("/api/inventory-analysis/doc5-summary", methods=["GET"])
+@auth_required("analisis_inventario")
+def get_doc5_summary():
+    """Devuelve resumen estructurado DOC 5 (display protegido, kit de camas, descuentos 14 pasos,
+    redistribución y validación trimestral) respetando RBAC y aislamiento D3 por tienda."""
+    conn = get_db()
+    user = g.current_user
+    hide_fin, own_sid = _doc5_visibility_flags(conn, user)
+
+    store_filter = _parse_int_arg(request.args.get("store_id"))
+    if store_filter is not None:
+        check_store_scope(user, store_filter, conn=conn)
+    effective_store_id = own_sid if own_sid is not None else store_filter
+    as_of_date = _parse_as_of_arg(request.args.get("as_of"))
+
+    ctx, bundle, winners_by_store = _compute_doc5_for_request(
+        conn, as_of=as_of_date, own_store_id=effective_store_id
+    )
+    prot = bundle["protected_display"]
+    disc = bundle["doc5_discounts"]
+    red = bundle["doc5_redistribution"]
+
+    scoped_stores = [
+        {"id": int(s["id"]), "code": s["code"], "name": s["name"]}
+        for s in ctx["stores"]
+        if effective_store_id is None or int(s["id"]) == int(effective_store_id)
+    ]
+
+    # Serialización JSON segura (convertir claves tupla/int a string y acotar por tienda si aplica)
+    beds_json = {
+        str(sid): sz_map
+        for sid, sz_map in (prot.get("beds_by_store_size") or {}).items()
+        if effective_store_id is None or int(sid) == int(effective_store_id)
+    }
+    kit_board = [
+        r
+        for r in (prot.get("bed_kit_board") or [])
+        if effective_store_id is None or int(r.get("store_id") or -1) == int(effective_store_id)
+    ]
+    kit_transfers = [
+        r
+        for r in (prot.get("kit_transfer_suggestions") or [])
+        if effective_store_id is None
+        or r.get("to_store_id") == int(effective_store_id)
+        or r.get("from_store_id") == int(effective_store_id)
+    ]
+    display_prot = [
+        r
+        for r in (prot.get("display_protected") or [])
+        if effective_store_id is None or int(r.get("store_id") or -1) == int(effective_store_id)
+    ]
+    slow_by_store_json = {
+        str(sid): [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in rows]
+        for sid, rows in (red.get("slow_by_store") or {}).items()
+        if effective_store_id is None or int(sid) == int(effective_store_id)
+    }
+    unex_rows = [
+        _strip_doc5_row_for_json(r, hide_financials=hide_fin)
+        for r in (red.get("unexhibited_warehouse") or [])
+        if effective_store_id is None or r.get("ideal_store_id") in (None, int(effective_store_id))
+    ]
+    pairs_rows = [
+        _strip_doc5_row_for_json(r, hide_financials=hide_fin)
+        for r in (red.get("enter_exit_pairs") or [])
+        if effective_store_id is None or int(r.get("store_id") or -1) == int(effective_store_id)
+    ]
+    inc_rows = [
+        _strip_doc5_row_for_json(r, hide_financials=hide_fin)
+        for r in (red.get("incoherent_orders") or [])
+    ]
+
+    disc_summary = dict(disc.get("summary") or {})
+    if hide_fin:
+        disc_summary.pop("below_cost_count", None)
+    red_summary = dict(red.get("summary") or {})
+    if hide_fin:
+        red_summary.pop("incoherent_orders_cost", None)
+    if effective_store_id is not None:
+        red_summary["slow_total_rows"] = sum(len(v) for v in slow_by_store_json.values())
+        red_summary["unexhibited_count"] = len(unex_rows)
+        red_summary["enter_exit_pairs_count"] = len(pairs_rows)
+
+    payload = {
+        "as_of": bundle["as_of"],
+        "stores": scoped_stores,
+        "protected_display": {
+            "beds_by_store_size": beds_json,
+            "replenishment_policy": prot.get("replenishment_policy"),
+            "summary": prot.get("summary") or {},
+        },
+        "bed_kit_board": kit_board,
+        "kit_transfer_suggestions": kit_transfers,
+        "display_protected": display_prot,
+        "doc5_discounts": {
+            "discounts_by_product": [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in (disc.get("discounts_by_product") or [])],
+            "new_in_evaluation": [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in (disc.get("new_in_evaluation") or [])],
+            "no_discount": [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in (disc.get("no_discount") or [])],
+            "top_with_excess": [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in (disc.get("top_with_excess") or [])],
+            "out_of_analysis": [_strip_doc5_row_for_json(r, hide_financials=hide_fin) for r in (disc.get("out_of_analysis") or [])],
+            "summary": disc_summary,
+        },
+        "doc5_redistribution": {
+            "slow_by_store": slow_by_store_json,
+            "unexhibited_warehouse": unex_rows,
+            "unexhibited_group_counts": red.get("unexhibited_group_counts") or {},
+            "enter_exit_pairs": pairs_rows,
+            "incoherent_orders": inc_rows,
+            "feature_flags": red.get("feature_flags") or {},
+            "summary": red_summary,
+        },
+        "winners_by_store": {str(sid): rows for sid, rows in winners_by_store.items()},
+        "quarterly_threshold_validation": bundle["quarterly_threshold_validation"],
+    }
+    allow_keys = STORE_MANAGER_ALLOW_KEYS if user.get("role") == "gerente_tienda" else None
+    return json_ok(payload, user, allow_keys=allow_keys)
+
+
+@inventory_analysis_bp.route("/api/inventory-analysis/export-doc5-plan", methods=["GET"])
+@auth_required("analisis_inventario")
+def export_doc5_plan():
+    """Exporta el libro Excel 'Plan de redistribución' (DOC 5 Sec. 9) en memoria respetando RBAC/D3."""
+    conn = get_db()
+    user = g.current_user
+    hide_fin, own_sid = _doc5_visibility_flags(conn, user)
+
+    store_filter = _parse_int_arg(request.args.get("store_id"))
+    if store_filter is not None:
+        check_store_scope(user, store_filter, conn=conn)
+    effective_store_id = own_sid if own_sid is not None else store_filter
+    as_of_date = _parse_as_of_arg(request.args.get("as_of"))
+
+    ctx, bundle, winners_by_store = _compute_doc5_for_request(
+        conn, as_of=as_of_date, own_store_id=effective_store_id
+    )
+    stream = export_doc5_redistribution_plan_to_excel(
+        bundle,
+        stores=ctx["stores"],
+        winners_by_store=winners_by_store,
+        hide_financials=hide_fin,
+        own_store_id=effective_store_id,
+    )
+    fname = f"plan_redistribucion_doc5_{bundle['as_of']}.xlsx"
+    return Response(
+        stream.getvalue(),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@inventory_analysis_bp.route("/api/inventory-analysis/export-doc5-discounts", methods=["GET"])
+@auth_required("analisis_inventario")
+def export_doc5_discounts():
+    """Exporta el libro Excel 'Descuentos sugeridos' (DOC 5 Sec. 9) en memoria respetando RBAC/D3."""
+    conn = get_db()
+    user = g.current_user
+    hide_fin, _ = _doc5_visibility_flags(conn, user)
+    as_of_date = _parse_as_of_arg(request.args.get("as_of"))
+
+    bundle = compute_doc5_full_bundle(conn, as_of=as_of_date)
+    stream = export_doc5_discounts_to_excel(bundle, hide_financials=hide_fin)
+    fname = f"descuentos_sugeridos_doc5_{bundle['as_of']}.xlsx"
+    return Response(
+        stream.getvalue(),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+

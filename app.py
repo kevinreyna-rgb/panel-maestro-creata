@@ -260,6 +260,11 @@ def _start_cloud_drive_photo_refresh_or_warmup(
                 if drive_configured:
                     idx.sync_drive_index(force=needs_drive_recompute)
                 idx.sync_github_and_mcp_index(force=False, mcp_catalog=mcp_data)
+                if hasattr(idx, "persist_to_db"):
+                    try:
+                        idx.persist_to_db(db_path)
+                    except Exception:
+                        pass
 
                 conn = get_connection(db_path, reuse=False)
                 try:
@@ -308,6 +313,11 @@ def _start_cloud_drive_photo_refresh_or_warmup(
                 else:
                     idx.sync_local_index(force=False)
                 idx.sync_github_and_mcp_index(force=False)
+                if hasattr(idx, "persist_to_db"):
+                    try:
+                        idx.persist_to_db(db_path)
+                    except Exception:
+                        pass
                 warm_caches(db_path)
         except Exception:
             pass
@@ -401,6 +411,14 @@ def create_app(
 
     # Inicialización idempotente de BD y datos (rápida si la BD ya está poblada)
     init_db(resolved_db)
+    # Hidratar metadatos de índice de fotos desde SQLite local (<50ms, 0 llamadas de red,
+    # incluso cuando sync_photos_async=False como en PythonAnywhere uWSGI).
+    try:
+        _photo_idx = get_photo_index()
+        if hasattr(_photo_idx, "hydrate_from_db"):
+            _photo_idx.hydrate_from_db(resolved_db)
+    except Exception:
+        pass
     conn_init = get_connection(resolved_db)
     try:
         prod_count = int(conn_init.execute("SELECT COUNT(*) FROM products").fetchone()[0])

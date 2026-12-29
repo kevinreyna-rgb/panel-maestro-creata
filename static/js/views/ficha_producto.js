@@ -301,46 +301,71 @@
           </div>`;
           })()}
 
-          <!-- Telas del producto (reubicadas desde el panel principal hacia la ficha) -->
-          ${
-            !['telas', 'tela'].includes(String(p.category || '').trim().toLowerCase())
-              ? `<div class="drawer-section" id="drawer-fabrics-section">
-                  <div class="row-between" style="margin-bottom:8px;">
-                    <h4 style="margin:0;">Telas del producto</h4>
-                    ${productFabricsMeta.length ? `<span class="pill">${window.UI.esc(productFabricsMeta.join(' · '))}</span>` : ''}
-                  </div>
-                  ${
-                    relatedFabrics.length
-                      ? `<div class="fabric-grid">
-                          ${relatedFabrics
-                            .map((f) => {
-                              const safeFabUrl = window.UI.safeImgUrl(f.photo_url);
-                              return `<div class="fabric-card">
-                                ${
-                                  safeFabUrl
-                                    ? `<img class="fabric-thumb" src="${window.UI.esc(safeFabUrl)}" alt="${window.UI.esc(f.name)}" width="56" height="56" loading="lazy" decoding="async" data-fallback="Sin foto" data-fallback-class="fabric-thumb fabric-thumb-empty">`
-                                    : '<div class="fabric-thumb fabric-thumb-empty">Sin foto</div>'
-                                }
-                                <div class="fabric-card-info">
-                                  <div class="fabric-card-name">${window.UI.esc(f.name)}</div>
-                                  <div class="prod-sku">${window.UI.esc(f.sku)}${f.supplier_name ? ` · ${window.UI.esc(f.supplier_name)}` : ''}</div>
-                                  <div class="fabric-card-meta">
-                                    ${
-                                      isStore
-                                        ? `<span>Existencia tienda: <strong>${window.UI.num(f.own_store_stock ?? 0, 0)}</strong></span>`
-                                        : `<span>Existencia: <strong>${window.UI.num(f.stock_available_total ?? 0, 0)}</strong></span>${f.supplier_cost !== undefined ? `<span> · Costo: <strong>${window.UI.moneyInline(f.supplier_cost)}</strong></span>` : ''}`
-                                    }
-                                  </div>
-                                </div>
-                              </div>`;
-                            })
-                            .join('')}
-                        </div>`
-                      : '<div class="muted">Sin tela vinculada</div>'
-                  }
-                </div>`
-              : ''
-          }
+          <!-- Telas, maderas y acabados del producto (reubicados desde el panel principal hacia la ficha) -->
+          ${(() => {
+            if (['telas', 'tela'].includes(String(p.category || '').trim().toLowerCase())) return '';
+            const KIND_LABELS = {
+              tela: 'Tela',
+              madera: 'Madera',
+              acabado: 'Acabado',
+              material: 'Material',
+              tela_madera: 'Tela y madera',
+            };
+            const hasMixedFinishes =
+              relatedFabrics.some((f) => f && f.kind && String(f.kind).toLowerCase() !== 'tela') ||
+              productFabricsMeta.some((m) => /^(madera|acabado|material)\s*:/i.test(String(m || '').trim()));
+            const sectionTitle = hasMixedFinishes ? 'Telas, maderas y acabados' : 'Telas del producto';
+            const emptyText = hasMixedFinishes ? 'Sin muestra vinculada' : 'Sin tela vinculada';
+
+            return `<div class="drawer-section" id="drawer-fabrics-section">
+              <div class="row-between" style="margin-bottom:8px;">
+                <h4 style="margin:0;">${sectionTitle}</h4>
+                ${productFabricsMeta.length ? `<span class="pill">${window.UI.esc(productFabricsMeta.join(' · '))}</span>` : ''}
+              </div>
+              ${
+                relatedFabrics.length
+                  ? `<div class="fabric-grid">
+                      ${relatedFabrics
+                        .map((f) => {
+                          const safeFabUrl = window.UI.safeImgUrl(f.photo_url);
+                          const kindKey = String((f && f.kind) || '').trim().toLowerCase();
+                          const kindLabel = KIND_LABELS[kindKey] || (f && f.kind ? String(f.kind) : '');
+                          const subParts = [f.sku, f.supplier_name].filter(Boolean);
+                          const metaParts = [];
+                          if (isStore) {
+                            if (f.own_store_stock !== undefined && f.own_store_stock !== null) {
+                              metaParts.push(`<span>Existencia tienda: <strong>${window.UI.num(f.own_store_stock, 0)}</strong></span>`);
+                            }
+                          } else {
+                            if (f.stock_available_total !== undefined && f.stock_available_total !== null) {
+                              metaParts.push(`<span>Existencia: <strong>${window.UI.num(f.stock_available_total, 0)}</strong></span>`);
+                            }
+                            if (f.supplier_cost !== undefined) {
+                              metaParts.push(`<span>Costo: <strong>${window.UI.moneyInline(f.supplier_cost)}</strong></span>`);
+                            }
+                          }
+                          return `<div class="fabric-card">
+                            ${
+                              safeFabUrl
+                                ? `<img class="fabric-thumb" src="${window.UI.esc(safeFabUrl)}" alt="${window.UI.esc(f.name)}" width="56" height="56" loading="lazy" decoding="async" data-fallback="Sin foto" data-fallback-class="fabric-thumb fabric-thumb-empty">`
+                                : '<div class="fabric-thumb fabric-thumb-empty">Sin foto</div>'
+                            }
+                            <div class="fabric-card-info">
+                              <div class="row-gap">
+                                <span class="fabric-card-name">${window.UI.esc(f.name)}</span>
+                                ${kindLabel ? `<span class="pill">${window.UI.esc(kindLabel)}</span>` : ''}
+                              </div>
+                              ${subParts.length ? `<div class="prod-sku">${window.UI.esc(subParts.join(' · '))}</div>` : ''}
+                              ${metaParts.length ? `<div class="fabric-card-meta">${metaParts.join('<span> · </span>')}</div>` : ''}
+                            </div>
+                          </div>`;
+                        })
+                        .join('')}
+                    </div>`
+                  : `<div class="muted">${emptyText}</div>`
+              }
+            </div>`;
+          })()}
 
           <!-- Datos maestros -->
           <div class="drawer-section">

@@ -59,8 +59,11 @@
     async loadPreview(proposalId) {
       try {
         this.state.previewData = await window.API.getProposalPreview(proposalId);
-      } catch (_) {
+      } catch (err) {
         this.state.previewData = null;
+        if (!window.API.isAbortError(err)) {
+          window.App.toast(err.message || 'No se pudo cargar la previsualización de aprobación.', 'error');
+        }
       }
     },
 
@@ -698,7 +701,8 @@
         const lineDecisions = [];
         el.querySelectorAll('.js-line-dec').forEach((sel) => {
           const lid = sel.getAttribute('data-lid');
-          const qtyInp = el.querySelector(`.js-line-qty[data-lid="${lid}"]`);
+          const lidEsc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(String(lid ?? '')) : String(lid ?? '').replace(/["\\]/g, '\\$&');
+          const qtyInp = el.querySelector(`.js-line-qty[data-lid="${lidEsc}"]`);
           lineDecisions.push({
             line_id: lid,
             decision: decision === 'rechazar' ? 'rechazar' : sel.value,

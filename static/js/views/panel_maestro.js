@@ -1468,7 +1468,7 @@
       const bDisc = c.querySelector('#bulk-apply-discount');
       if (bDisc) {
         bDisc.addEventListener('click', async () => {
-          const valStr = window.prompt('Nuevo descuento (%) para las filas seleccionadas (20, 25, 30, 35, 40, 45, 50):');
+          const valStr = window.prompt('Nuevo descuento (%) para las filas seleccionadas (20, 25, 30, 35, 40, 45, 50, 55, 60):');
           if (valStr === null) return;
           const val = Number(valStr);
           if (Number.isNaN(val)) return;

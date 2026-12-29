@@ -567,6 +567,17 @@
           </div>
         </div>
       `;
+
+      if (!this._sugRowMap) this._sugRowMap = new Map();
+      this._sugRowMap.clear();
+      sugOut.concat(sugIn).forEach((it) => {
+        const id = it.product_id || it.id;
+        if (id) this._sugRowMap.set(String(id), Object.assign({ id }, it));
+      });
+      if (el.dataset.sugQvBound !== '1') {
+        el.dataset.sugQvBound = '1';
+        window.App.bindQuickViewHover(el, this._sugRowMap);
+      }
     },
 
     renderIntercambios(el, exchanges, myFloor, cedisAvail, selStore, unattendedRedCount) {

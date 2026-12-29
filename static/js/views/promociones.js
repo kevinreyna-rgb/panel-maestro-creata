@@ -276,67 +276,72 @@
 
       const canHover = window.App.canHoverPointer();
       const isTouch = !canHover;
+      this._sigRowMap = rowMap;
 
-      if (canHover) {
-        el.addEventListener('mouseover', (e) => {
-          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
-          if (!trig) return;
-          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
-          const row = rowMap.get(String(trig.getAttribute('data-product-id') || trig.getAttribute('data-pid')));
+      if (el.dataset.sigQvBound !== '1') {
+        el.dataset.sigQvBound = '1';
+
+        if (canHover) {
+          el.addEventListener('mouseover', (e) => {
+            const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+            if (!trig) return;
+            if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+            const row = this._sigRowMap && this._sigRowMap.get(String(trig.getAttribute('data-product-id') || trig.getAttribute('data-pid')));
+            if (!row) return;
+            if (window.FichaProducto) {
+              window.FichaProducto.scheduleQuickView(row, trig);
+            } else {
+              window.App.ensureFichaLoaded().then((fp) => {
+                if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
+              }).catch((err) => {
+                if (!window.API.isAbortError(err)) {
+                  window.App.toast(err.message || 'No se pudo cargar la ficha del producto.', 'error');
+                }
+              });
+            }
+          });
+          el.addEventListener('mouseout', (e) => {
+            const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
+            if (!trig || !window.FichaProducto) return;
+            if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
+            window.FichaProducto.hideQuickView(180);
+          });
+        }
+
+        const activateTrigger = async (trig) => {
+          const pid = trig.getAttribute('data-product-id') || trig.getAttribute('data-pid');
+          const row = this._sigRowMap && this._sigRowMap.get(String(pid));
           if (!row) return;
-          if (window.FichaProducto) {
-            window.FichaProducto.scheduleQuickView(row, trig);
-          } else {
-            window.App.ensureFichaLoaded().then((fp) => {
-              if (fp && trig.matches(':hover')) fp.scheduleQuickView(row, trig);
-            }).catch((err) => {
-              if (!window.API.isAbortError(err)) {
-                window.App.toast(err.message || 'No se pudo cargar la ficha del producto.', 'error');
-              }
-            });
-          }
-        });
-        el.addEventListener('mouseout', (e) => {
-          const trig = e.target.closest('.js-photo-trigger, .js-name-trigger');
-          if (!trig || !window.FichaProducto) return;
-          if (e.relatedTarget && trig.contains(e.relatedTarget)) return;
-          window.FichaProducto.hideQuickView(180);
-        });
-      }
+          const fp = await window.App.ensureFichaLoaded();
+          if (fp) fp.handleTouchOrClick(row, trig, isTouch);
+        };
 
-      const activateTrigger = async (trig) => {
-        const pid = trig.getAttribute('data-product-id') || trig.getAttribute('data-pid');
-        const row = rowMap.get(String(pid));
-        if (!row) return;
-        const fp = await window.App.ensureFichaLoaded();
-        if (fp) fp.handleTouchOrClick(row, trig, isTouch);
-      };
-
-      el.addEventListener('click', async (e) => {
-        const trig = e.target.closest('.js-photo-trigger, .js-pr-open');
-        if (!trig) return;
-        e.preventDefault();
-        await activateTrigger(trig);
-      });
-
-      el.addEventListener('keydown', async (e) => {
-        const trig = e.target.closest('.js-photo-trigger');
-        if (!trig) return;
-        if (e.key === ' ') {
-          e.preventDefault();
-        } else if (e.key === 'Enter') {
+        el.addEventListener('click', async (e) => {
+          const trig = e.target.closest('.js-photo-trigger, .js-pr-open');
+          if (!trig) return;
           e.preventDefault();
           await activateTrigger(trig);
-        }
-      });
+        });
 
-      el.addEventListener('keyup', async (e) => {
-        if (e.key !== ' ') return;
-        const trig = e.target.closest('.js-photo-trigger');
-        if (!trig) return;
-        e.preventDefault();
-        await activateTrigger(trig);
-      });
+        el.addEventListener('keydown', async (e) => {
+          const trig = e.target.closest('.js-photo-trigger');
+          if (!trig) return;
+          if (e.key === ' ') {
+            e.preventDefault();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            await activateTrigger(trig);
+          }
+        });
+
+        el.addEventListener('keyup', async (e) => {
+          if (e.key !== ' ') return;
+          const trig = e.target.closest('.js-photo-trigger');
+          if (!trig) return;
+          e.preventDefault();
+          await activateTrigger(trig);
+        });
+      }
 
       el.querySelectorAll('.js-promo-disc').forEach((sel) => {
         sel.addEventListener('change', () => {

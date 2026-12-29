@@ -1311,6 +1311,25 @@ BEFORE DELETE ON product_category_history
 BEGIN
     SELECT RAISE(ABORT, 'product_category_history es inalterable');
 END;
+
+-- 49. Caché SQLite de metadatos del índice de fotos (SOLO LECTURA, 0 bytes de imagen en disco)
+CREATE TABLE IF NOT EXISTS photo_index_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    folder_tag TEXT NOT NULL DEFAULT '',
+    key_name TEXT NOT NULL DEFAULT '',
+    file_id TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    stem TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    is_finish INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_photo_idx_source_tag ON photo_index_cache(source, folder_tag);
+CREATE INDEX IF NOT EXISTS ix_photo_idx_file_id ON photo_index_cache(file_id);
 """
 
 
@@ -2908,3 +2927,75 @@ def set_param_value(
         ),
     )
     return {"id": cur.lastrowid, "old_value": base["value_text"], "new_value": new_text, "value_type": value_type}
+
+
+def save_photo_index_snapshot(
+    conn: sqlite3.Connection,
+    rows: Iterable[Dict[str, Any]],
+    updated_at: Optional[str] = None,
+) -> int:
+    """Reemplaza atómicamente los metadatos en `photo_index_cache` (0 bytes de imagen en disco)."""
+    ts = (updated_at or now_iso()).strip() or now_iso()
+    prepared: List[tuple] = []
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        source = str(raw.get("source") or "").strip()
+        if not source:
+            continue
+        prepared.append(
+            (
+                source,
+                str(raw.get("folder_tag") or "").strip(),
+                str(raw.get("key_name") or "").strip(),
+                str(raw.get("file_id") or "").strip(),
+                str(raw.get("url") or "").strip(),
+                str(raw.get("stem") or "").strip(),
+                int(raw.get("width") or 0),
+                int(raw.get("height") or 0),
+                int(raw.get("file_size") or 0),
+                str(raw.get("thumbnail_url") or "").strip(),
+                1 if raw.get("is_finish") else 0,
+                str(raw.get("updated_at") or ts).strip() or ts,
+            )
+        )
+
+    outer_tx = conn.in_transaction
+    conn.execute("SAVEPOINT sp_photo_index_snapshot")
+    try:
+        conn.execute("DELETE FROM photo_index_cache")
+        if prepared:
+            conn.executemany(
+                """
+                INSERT INTO photo_index_cache (
+                    source, folder_tag, key_name, file_id, url, stem,
+                    width, height, file_size, thumbnail_url, is_finish, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                prepared,
+            )
+        conn.execute("RELEASE SAVEPOINT sp_photo_index_snapshot")
+        if not outer_tx:
+            conn.commit()
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT sp_photo_index_snapshot")
+        conn.execute("RELEASE SAVEPOINT sp_photo_index_snapshot")
+        raise
+    return len(prepared)
+
+
+def load_photo_index_snapshot(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Carga los metadatos persistidos en `photo_index_cache` (0 llamadas de red, 0 bytes de imagen)."""
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, source, folder_tag, key_name, file_id, url, stem,
+                   width, height, file_size, thumbnail_url, is_finish, updated_at
+            FROM photo_index_cache
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(r) for r in rows]
+

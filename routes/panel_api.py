@@ -147,8 +147,16 @@ def _is_fabric_category(category: Any) -> bool:
     return _norm_fabric_text(category) in ("telas", "tela")
 
 
+_SWATCH_CHAR_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("tela:", "tela"),
+    ("madera:", "madera"),
+    ("acabado:", "acabado"),
+    ("material:", "material"),
+)
+
+
 def _get_fabric_index(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """Construye y cachea el índice de productos de categoría Telas keyed por estado de BD."""
+    """Construye y cachea el índice de productos de telas/maderas/acabados/materiales keyed por estado de BD."""
     db_list = conn.execute("PRAGMA database_list;").fetchall()
     db_file = str(db_list[0][2] or "") if db_list else ""
     cache_key = (db_file, get_db_state_stamp(conn))
@@ -165,7 +173,8 @@ def _get_fabric_index(conn: sqlite3.Connection) -> Dict[str, Any]:
         LEFT JOIN suppliers s ON s.id = p.supplier_id
         LEFT JOIN inventory_balances ib ON ib.product_id = p.id
         LEFT JOIN locations l ON l.id = ib.location_id
-        WHERE p.archived = 0 AND LOWER(TRIM(COALESCE(p.category, ''))) IN ('telas', 'tela')
+        WHERE p.archived = 0
+          AND LOWER(TRIM(COALESCE(p.category, ''))) IN ('telas', 'tela', 'maderas', 'madera', 'acabados', 'acabado', 'materiales', 'material')
         GROUP BY p.id
         ORDER BY p.name
         """
@@ -204,16 +213,25 @@ def _get_related_fabrics_for_product(
     *,
     product_id: int,
     user: Dict[str, Any],
-    max_items: int = 6,
+    max_items: int = 8,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
-    """Devuelve las características de tela declaradas y las telas vinculadas (sin falsos positivos y con D3 estricto)."""
+    """Devuelve las características de tela/madera/acabado/material declaradas y sus muestras vinculadas
+    (desde catálogo `products` o muestrario Drive `4. TELAS` / `5. MADERAS` / `6. MATERIALES` / `3. TELA - MADERA`,
+    con D3 estricto).
+    """
     row = conn.execute(
-        "SELECT category, characteristics_json FROM products WHERE id = ?",
+        """
+        SELECT p.category, p.characteristics_json, COALESCE(s.name, '') AS supplier_name
+        FROM products p
+        LEFT JOIN suppliers s ON s.id = p.supplier_id
+        WHERE p.id = ?
+        """,
         (int(product_id),),
     ).fetchone()
     if not row or _is_fabric_category(row["category"]):
         return [], []
 
+    prod_supplier_name = str(row["supplier_name"] or "").strip()
     raw_chars = row["characteristics_json"] or "[]"
     try:
         chars = json.loads(raw_chars)
@@ -222,41 +240,76 @@ def _get_related_fabrics_for_product(
     if not isinstance(chars, list):
         chars = []
 
-    declared_fabrics: List[str] = []
+    declared_specs: List[Tuple[str, str]] = []
+    declared_labels: List[str] = []
+    seen_specs: set[Tuple[str, str]] = set()
     for ch in chars:
         if not isinstance(ch, str):
             continue
         s = ch.strip()
-        if s.lower().startswith("tela:"):
-            val = s.split(":", 1)[1].strip()
-            if val and val not in declared_fabrics:
-                declared_fabrics.append(val)
+        s_norm = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii").lower()
+        for prefix, kind in _SWATCH_CHAR_PREFIXES:
+            if s_norm.startswith(prefix):
+                val = s.split(":", 1)[1].strip()
+                key_pair = (kind, _norm_fabric_text(val))
+                if val and key_pair[1] and key_pair not in seen_specs:
+                    seen_specs.add(key_pair)
+                    declared_specs.append((kind, val))
+                    label = val if kind == "tela" else f"{kind.capitalize()}: {val}"
+                    declared_labels.append(label)
+                break
 
-    if not declared_fabrics:
+    if not declared_specs:
         return [], []
 
     idx = _get_fabric_index(conn)
     by_exact = idx["by_exact"]
+    photo_idx = get_photo_index()
+    lookup_swatch = getattr(photo_idx, "lookup_swatch_url", None)
 
-    matched_raw: List[Dict[str, Any]] = []
-    seen_ids = set()
-    for val in declared_fabrics:
+    matched_entries: List[Tuple[str, str, Optional[Dict[str, Any]], Optional[str]]] = []
+    seen_prod_ids: set[int] = set()
+    for kind, val in declared_specs:
+        if len(matched_entries) >= max_items:
+            break
         ntv = _norm_fabric_text(val)
         if not ntv:
             continue
-        # Empate estrictamente exacto (nombre normalizado o nombre limpio sin prefijo de catálogo),
-        # evitando falsos positivos por subconjuntos parciales (ej. "Aruba Azul" != "Aruba Azul Oscuro").
-        for f in by_exact.get(ntv) or []:
-            if f["id"] not in seen_ids:
-                seen_ids.add(f["id"])
-                matched_raw.append(f)
-                if len(matched_raw) >= max_items:
+        catalog_hits = by_exact.get(ntv) or []
+        added_catalog = False
+        for f in catalog_hits:
+            if f["id"] not in seen_prod_ids:
+                seen_prod_ids.add(f["id"])
+                matched_entries.append((kind, val, f, None))
+                added_catalog = True
+                if len(matched_entries) >= max_items:
                     break
-        if len(matched_raw) >= max_items:
-            break
+        if not added_catalog and callable(lookup_swatch):
+            sw_url = lookup_swatch(val, kind=kind, supplier_name=prod_supplier_name)
+            if sw_url:
+                matched_entries.append((kind, val, None, sw_url))
 
-    if not matched_raw:
-        return declared_fabrics, []
+    # Si el producto declara tanto `tela:` como `madera:`, buscar también combinación en `3. TELA - MADERA`
+    telas_vals = [v for k, v in declared_specs if k == "tela"]
+    maderas_vals = [v for k, v in declared_specs if k == "madera"]
+    if telas_vals and maderas_vals and callable(lookup_swatch) and len(matched_entries) < max_items:
+        for t_val in telas_vals:
+            for m_val in maderas_vals:
+                if len(matched_entries) >= max_items:
+                    break
+                combo_url = lookup_swatch(
+                    t_val,
+                    kind="tela_madera",
+                    secondary_name=m_val,
+                    supplier_name=prod_supplier_name,
+                )
+                if combo_url:
+                    matched_entries.append(("tela_madera", f"{t_val} - {m_val}", None, combo_url))
+            if len(matched_entries) >= max_items:
+                break
+
+    if not matched_entries:
+        return declared_labels, []
 
     is_store = _user_own_store_only(conn, user)
     own_store_id = int(user["store_id"]) if (is_store and user.get("store_id")) else None
@@ -264,10 +317,10 @@ def _get_related_fabrics_for_product(
     hide_financials = _user_hides_financials(conn, user)
     can_see_cost = (not is_store) and (not hide_financials) and bool(cost_access.get("visible", True))
 
+    catalog_pids = [f["id"] for _, _, f, _ in matched_entries if f is not None]
     own_stock_map: Dict[int, float] = {}
-    if own_store_id is not None:
-        pids = [m["id"] for m in matched_raw]
-        ph = ",".join("?" for _ in pids)
+    if own_store_id is not None and catalog_pids:
+        ph = ",".join("?" for _ in catalog_pids)
         srows = conn.execute(
             f"""
             SELECT ib.product_id,
@@ -277,38 +330,59 @@ def _get_related_fabrics_for_product(
             WHERE ib.product_id IN ({ph}) AND l.store_id = ? AND l.is_sellable = 1
             GROUP BY ib.product_id
             """,
-            (*pids, own_store_id),
+            (*catalog_pids, own_store_id),
         ).fetchall()
         own_stock_map = {int(sr["product_id"]): round(max(0.0, float(sr["qty"] or 0.0)), 1) for sr in srows}
 
-    photo_idx = get_photo_index()
     out: List[Dict[str, Any]] = []
-    for f in matched_raw:
-        pinfo = photo_idx.get_photos_for_product(
-            f["sku"],
-            photo_key=f.get("photo_key"),
-            supplier_sku=f.get("supplier_sku"),
-            product_name=f["name"],
-            auto_sync=False,
-        ) or {}
-        photo_url = pinfo.get("finish_photo_url") or pinfo.get("product_photo_url")
-        item: Dict[str, Any] = {
-            "id": f["id"],
-            "sku": f["sku"],
-            "name": f["name"],
-            "supplier_name": f["supplier_name"],
-            "photo_url": photo_url,
-        }
-        if is_store:
-            # D3 estricto: gerente_tienda solo recibe la existencia de su propia tienda (cero datos de otras tiendas ni costos)
-            item["own_store_stock"] = own_stock_map.get(f["id"], 0.0) if own_store_id is not None else 0.0
-        else:
-            item["stock_available_total"] = f["stock_available_total"]
-            if can_see_cost:
-                item["supplier_cost"] = f["cost"]
-        out.append(item)
+    seen_swatch_urls: set[str] = set()
+    for kind, val, f, swatch_only_url in matched_entries:
+        if f is not None:
+            pinfo = photo_idx.get_photos_for_product(
+                f["sku"],
+                photo_key=f.get("photo_key"),
+                supplier_sku=f.get("supplier_sku"),
+                product_name=f["name"],
+                auto_sync=False,
+            ) or {}
+            photo_url = pinfo.get("finish_photo_url") or pinfo.get("product_photo_url")
+            if not photo_url and callable(lookup_swatch):
+                photo_url = lookup_swatch(
+                    val,
+                    kind=kind,
+                    supplier_name=f["supplier_name"] or prod_supplier_name,
+                )
+            item: Dict[str, Any] = {
+                "id": f["id"],
+                "sku": f["sku"],
+                "name": f["name"],
+                "supplier_name": f["supplier_name"],
+                "photo_url": photo_url,
+                "kind": kind,
+            }
+            if is_store:
+                item["own_store_stock"] = own_stock_map.get(f["id"], 0.0) if own_store_id is not None else 0.0
+            else:
+                item["stock_available_total"] = f["stock_available_total"]
+                if can_see_cost:
+                    item["supplier_cost"] = f["cost"]
+            if photo_url:
+                seen_swatch_urls.add(photo_url)
+            out.append(item)
+        elif swatch_only_url and swatch_only_url not in seen_swatch_urls:
+            seen_swatch_urls.add(swatch_only_url)
+            out.append(
+                {
+                    "id": None,
+                    "sku": "",
+                    "name": val,
+                    "supplier_name": prod_supplier_name,
+                    "photo_url": swatch_only_url,
+                    "kind": kind,
+                }
+            )
 
-    return declared_fabrics, out
+    return declared_labels, out
 
 # Mapeo entre claves de campo enviadas por la UI y columnas en BD + permiso de security.py
 EDIT_FIELD_MAP: Dict[str, Tuple[str, str]] = {
@@ -2170,6 +2244,17 @@ def create_product():
     cbm = float(data["cbm"]) if data.get("cbm") not in (None, "") else None
     prod_days = int(data["production_days"]) if data.get("production_days") not in (None, "") else None
     replaces_id = int(data["replaces_product_id"]) if data.get("replaces_product_id") not in (None, "") else None
+    raw_replaces_sku = (data.get("replaces_product_sku") or "").strip()
+    if replaces_id is None and raw_replaces_sku:
+        rep_row = conn.execute(
+            "SELECT id FROM products WHERE UPPER(TRIM(sku)) = UPPER(?)",
+            (raw_replaces_sku,),
+        ).fetchone()
+        if not rep_row:
+            raise ValidationSecurityError(
+                f"No existe el producto a sustituir con clave '{raw_replaces_sku}'."
+            )
+        replaces_id = int(rep_row["id"])
 
     try:
         cur = conn.execute(
@@ -2425,6 +2510,12 @@ def sync_github_photos():
         include_github=include_github,
         force=force,
     )
+    persisted_rows = 0
+    if hasattr(idx, "persist_to_db"):
+        try:
+            persisted_rows = int(idx.persist_to_db(conn) or 0)
+        except Exception:
+            persisted_rows = 0
     invalidate_caches()
 
     # Contar cuántos productos del catálogo hacen match en vivo (Prioridad 1 Drive Cotizacipón / Prioridad 2 Fallback local)
@@ -2467,6 +2558,8 @@ def sync_github_photos():
             "drive_finish_files": int(status.get("drive_finish_files", 0)),
             "drive_last_scan_at": status.get("drive_last_scan_at"),
             "drive_photos": status.get("drive_photos", {}),
+            "swatches_by_folder": status.get("swatches_by_folder", {}),
+            "persisted_cache_rows": persisted_rows,
             "repo": status["repo"],
             "indexed_count": status["indexed_files"],
             "indexed_files": status["indexed_files"],

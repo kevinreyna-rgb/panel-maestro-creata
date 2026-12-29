@@ -56,7 +56,7 @@
         },
       },
       {
-        element: '#pm-presets',
+        element: '#pm-views-select',
         popover: {
           title: 'Vistas rápidas por área',
           description: 'Cambia las columnas visibles según tu enfoque (Compras, Comercial, Dirección, Tienda, Sin exhibir o Completa).',
@@ -120,10 +120,10 @@
         },
       },
       {
-        element: '#pm-submit-proposal',
+        element: '#pm-open-session',
         popover: {
-          title: 'Enviar a aprobación',
-          description: 'Convierte las cantidades a pedir actuales en una propuesta formal de pedido.',
+          title: 'Abrir sesión de compra',
+          description: 'Abre la sesión de compra por categoría con selección explícita para enviar líneas a aprobación.',
           side: 'bottom',
         },
       },

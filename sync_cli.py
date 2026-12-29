@@ -77,7 +77,12 @@ def _ensure_structural_bootstrap(db_path: Path) -> None:
         conn.close()
 
 
-def _refresh_photos_in_ram(*, force: bool = True, mcp_catalog: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _refresh_photos_in_ram(
+    *,
+    force: bool = True,
+    mcp_catalog: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     from services.github_photos import get_photo_index
 
     idx = get_photo_index()
@@ -90,6 +95,12 @@ def _refresh_photos_in_ram(*, force: bool = True, mcp_catalog: Optional[Dict[str
         idx.sync_github_and_mcp_index(force=force, mcp_catalog=mcp_catalog)
     except Exception:
         pass
+    if db_path is not None and hasattr(idx, "persist_to_db"):
+        try:
+            init_db(db_path)
+            idx.persist_to_db(db_path)
+        except Exception:
+            pass
     return idx.get_status()
 
 
@@ -112,6 +123,7 @@ def _step_users(db_path: Path) -> Dict[str, Any]:
 
 def _step_sources(db_path: Path) -> Dict[str, Any]:
     from connectors.live_sync import sync_all_sources
+    from services.github_photos import get_photo_index
 
     t0 = time.monotonic()
     _ensure_structural_bootstrap(db_path)
@@ -123,6 +135,12 @@ def _step_sources(db_path: Path) -> Dict[str, Any]:
         include_github_photos=True,
         include_mcp_catalog=True,
     )
+    try:
+        idx = get_photo_index()
+        if hasattr(idx, "persist_to_db"):
+            idx.persist_to_db(db_path)
+    except Exception:
+        pass
     errors = summary.get("errors") or []
     sm_blocked = _looks_like_smuebleria_proxy_or_timeout(errors)
     return {
@@ -192,7 +210,7 @@ def _step_mcp_only(db_path: Path) -> Dict[str, Any]:
     _ensure_structural_bootstrap(db_path)
 
     mcp_data = get_mcp_repositorio_client().fetch_mcp_catalog(force=True)
-    photo_status = _refresh_photos_in_ram(force=True, mcp_catalog=mcp_data)
+    photo_status = _refresh_photos_in_ram(force=True, mcp_catalog=mcp_data, db_path=db_path)
 
     conn = get_connection(db_path, reuse=False)
     try:
@@ -270,9 +288,9 @@ def _step_paso2(
     return res
 
 
-def _step_photos() -> Dict[str, Any]:
+def _step_photos(db_path: Optional[Path] = None) -> Dict[str, Any]:
     t0 = time.monotonic()
-    st = _refresh_photos_in_ram(force=True)
+    st = _refresh_photos_in_ram(force=True, db_path=db_path)
     return {
         "status": "ok" if not st.get("last_error") else "partial",
         "primary_source": st.get("primary_source"),
@@ -283,6 +301,8 @@ def _step_photos() -> Dict[str, Any]:
         "drive_indexed_skus": int(st.get("drive_indexed_skus", 0)),
         "drive_finish_files": int(st.get("drive_finish_files", 0)),
         "github_indexed_files": int(st.get("github_indexed_files", 0)),
+        "swatches_by_folder": st.get("swatches_by_folder") or {},
+        "persisted_to_db": db_path is not None,
         "last_error": st.get("last_error"),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
@@ -291,12 +311,20 @@ def _step_photos() -> Dict[str, Any]:
 def _step_recompute(db_path: Path, *, warm_photos: bool = True) -> Dict[str, Any]:
     from engines.pipeline import recompute_all
     from routes import invalidate_caches
+    from services.github_photos import get_photo_index
 
     t0 = time.monotonic()
     _ensure_structural_bootstrap(db_path)
     if warm_photos:
         try:
-            _refresh_photos_in_ram(force=False)
+            _refresh_photos_in_ram(force=False, db_path=db_path)
+        except Exception:
+            pass
+    else:
+        try:
+            idx = get_photo_index()
+            if hasattr(idx, "hydrate_from_db"):
+                idx.hydrate_from_db(db_path)
         except Exception:
             pass
 
@@ -634,7 +662,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if run_photos:
         _log("[sync_cli] 3/4 Refrescando índice de fotos en RAM (Google Drive Cotizacipón + MCP-REPOCITORIO)...")
         try:
-            p_res = _step_photos()
+            p_res = _step_photos(db_path)
             report["steps"]["photos"] = p_res
             photos_warmed = True
             _log(

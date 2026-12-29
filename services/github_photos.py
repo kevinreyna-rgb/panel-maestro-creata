@@ -59,12 +59,49 @@ ALLOWED_GOOGLE_HOST_SUFFIXES: Tuple[str, ...] = (
     "google.com",
 )
 FINISH_STEM_RE = re.compile(
-    r"(?:^|[\s_\-])(finish|swatch)(?:$|[\s_\-\d])|(?:[\-_]\s*(?:tela|acabado)\b)|(?:\s+-\s*(?:tela|acabado)\b)|(?:\b(?:tela|acabado)\s*$)",
+    r"(?:^|[\s_\-])(?:finish|swatch|muestra|textura)(?:$|[\s_\-\d])"
+    r"|(?:[\-_]\s*(?:tela|acabado|madera|marmol|mármol|cubierta)(?:[\s_\-\d]*)$)"
+    r"|(?:\s+-\s*(?:tela|acabado|madera|marmol|mármol|cubierta)\b)"
+    r"|(?:\(\s*(?:tela|acabado|madera|marmol|mármol|cubierta|textura)\s*\))"
+    r"|(?:\b(?:tela|acabado|textura)\s*$)"
+    r"|(?:^\s*(?:muestra|acabado|textura)\s+(?:de\s+)?(?:tela|madera|marmol|mármol|cubierta)\b)",
     re.IGNORECASE,
 )
 MEDIA_SUFFIX_STRIP_RE = re.compile(
-    r"(?:[\-_](?:hero|ambiente|finish|swatch|view\d+|tela|acabado)(?:[\-_]\d+)?|\s*\(\d+\)|[\-_]\d{1,2})$",
+    r"(?:[\-_](?:hero|ambiente|finish|swatch|view\d+|tela|acabado|madera|marmol|mármol|cubierta|textura)(?:[\-_]\d+)?|\s*\(\d+\)|[\-_]\d{1,2})$",
     re.IGNORECASE,
+)
+
+SWATCH_FOLDER_TAGS: FrozenSet[str] = frozenset({"tela", "madera", "material", "tela_madera"})
+SWATCH_COPY_STRIP_RE = re.compile(
+    r"(?:\s*[\-_]?\s*copia(?:\s*\d+)?|\s*[\-_]?\s*copy(?:\s*\d+)?|\s*\(\d+\))\s*$",
+    re.IGNORECASE,
+)
+SWATCH_SUPPLIER_SUFFIXES: Tuple[str, ...] = (
+    "LUX FACTORY",
+    "CASA AURA",
+    "MOBEL INN",
+    "KUDU DECORACION",
+    "SKANOR INDUSTRIAS",
+    "MILLET MUEBLES",
+    "BLOQUE ART",
+    "ARTE C",
+    "ATX",
+    "ARTEX",
+    "SKANOR",
+    "SKANO",
+    "BARSA",
+    "BLOQUEART",
+    "CHAVOYA",
+    "REVICA",
+    "CASAAURA",
+    "MOBELINN",
+    "ARTC",
+    "KUDU",
+    "HANGKAI",
+    "MILLET",
+    "FUSION",
+    "YOYO",
 )
 
 _PARENTS = Path(__file__).resolve().parents
@@ -193,6 +230,76 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"[^A-Z0-9]+", " ", ascii_text.upper()).strip()
 
 
+def classify_drive_folder_tag(folder_name: str, parent_tag: str = "") -> str:
+    """Clasifica el nombre real de carpeta en Google Drive `Cotizacipón`, heredando `parent_tag` en subcarpetas."""
+    norm = _normalize_text(folder_name)
+    if not norm:
+        return parent_tag
+    clean = re.sub(r"^(?:\d+\s+)+", "", norm).strip()
+    words = set(clean.split())
+    if "TELA" in words and "MADERA" in words:
+        return "tela_madera"
+    if clean in ("TELAS", "TELA") or clean.startswith("TELAS "):
+        return "tela"
+    if clean in ("MADERAS", "MADERA") or clean.startswith("MADERAS "):
+        return "madera"
+    if clean in ("MATERIALES", "MATERIAL") or clean.startswith("MATERIALES "):
+        return "material"
+    if "PORTADAS" in words or "PORTADA" in words:
+        return "portada"
+    if "ARCHIVADAS" in words or "ARCHIVADA" in words or "ARCHIVADOS" in words:
+        return "archivada"
+    if "PRODUCTOS GENERALES" in clean:
+        return "producto"
+    return parent_tag
+
+
+def _strip_swatch_supplier_suffix(norm_phrase: str) -> str:
+    """Elimina un sufijo de proveedor común al final de un nombre de muestra dejando al menos 1 palabra."""
+    cur = (norm_phrase or "").strip()
+    if not cur:
+        return ""
+    for sup in SWATCH_SUPPLIER_SUFFIXES:
+        suffix = f" {sup}"
+        if cur.endswith(suffix):
+            candidate = cur[: -len(suffix)].strip()
+            if candidate:
+                return candidate
+    return cur
+
+
+def _extract_swatch_index_keys(stem: str, folder_tag: str = "") -> Tuple[Set[str], Set[str]]:
+    """Extrae `(exact_keys, clean_keys)` para `_drive_swatch_map` (sin `- copia` ni sufijos de proveedor)."""
+    no_copy = SWATCH_COPY_STRIP_RE.sub("", str(stem or "").strip()).strip()
+    exact_norm = _normalize_text(no_copy)
+    if not exact_norm:
+        return set(), set()
+
+    exact_keys: Set[str] = {exact_norm}
+    clean_keys: Set[str] = set()
+    stripped = _strip_swatch_supplier_suffix(exact_norm)
+    if stripped:
+        clean_keys.add(stripped)
+    no_pref = re.sub(r"^(?:TELA|MADERA|ACABADO|MATERIAL)\s+", "", stripped).strip()
+    if no_pref:
+        clean_keys.add(no_pref)
+
+    if folder_tag == "tela_madera" or " - " in no_copy:
+        parts = [p.strip() for p in re.split(r"\s+[\-–—/]\s+", no_copy) if p.strip()]
+        if len(parts) == 2:
+            p1_ex = _normalize_text(parts[0])
+            p2_ex = _normalize_text(parts[1])
+            p1_cl = re.sub(r"^(?:TELA|MADERA)\s+", "", _strip_swatch_supplier_suffix(p1_ex)).strip() or p1_ex
+            p2_cl = re.sub(r"^(?:TELA|MADERA)\s+", "", _strip_swatch_supplier_suffix(p2_ex)).strip() or p2_ex
+            if p1_ex and p2_ex:
+                exact_keys.add(f"{p1_ex} {p2_ex}")
+                exact_keys.add(f"{p2_ex} {p1_ex}")
+            for a, b in ((p1_cl, p2_cl), (p2_cl, p1_cl), (p1_cl, p2_ex), (p1_ex, p2_cl)):
+                if a and b:
+                    clean_keys.add(f"{a} {b}")
+    return exact_keys, clean_keys
+
+
 def _strip_dims(norm_text: str) -> str:
     t = re.sub(r"\b\d+(?:\s*X\s*\d+)+\s*(?:CM|MM|M)?\b", " ", norm_text)
     t = re.sub(r"\b\d+\s*(?:CM|MM|PZAS?|PZS?)\b", " ", t)
@@ -299,6 +406,7 @@ class DrivePhotoEntry:
     height: int
     thumbnail_url: str
     is_finish: bool
+    folder_tag: str = ""
 
 
 class GitHubPhotoIndex:
@@ -368,6 +476,8 @@ class GitHubPhotoIndex:
         self._drive_nodims_map: Dict[str, List[DrivePhotoEntry]] = {}
         self._drive_anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, DrivePhotoEntry]]] = {}
         self._drive_prefix8_map: Dict[str, List[Tuple[str, DrivePhotoEntry]]] = {}
+        self._drive_swatch_map: Dict[str, Dict[str, List[DrivePhotoEntry]]] = {}
+        self._drive_swatch_clean_map: Dict[str, Dict[str, List[DrivePhotoEntry]]] = {}
         self._drive_lookup_cache: Dict[Tuple[str, str], Tuple[Optional[DrivePhotoEntry], Optional[DrivePhotoEntry]]] = {}
         self._drive_thumb_cache: OrderedDict[Tuple[str, int, int], Tuple[bytes, str]] = OrderedDict()
 
@@ -922,6 +1032,73 @@ class GitHubPhotoIndex:
             if callable(close_fn):
                 close_fn()
 
+    def _index_drive_entries(
+        self,
+        entries: List[DrivePhotoEntry],
+        *,
+        scan_iso: Optional[str] = None,
+        scan_ts: Optional[float] = None,
+    ) -> None:
+        """Reconstruye de forma atómica los índices en RAM de Google Drive (productos y muestrarios)."""
+        by_file_id: Dict[str, DrivePhotoEntry] = {}
+        sku_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+        compact_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+        name_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+        nodims_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
+        anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, DrivePhotoEntry]]] = defaultdict(list)
+        prefix8_map: Dict[str, List[Tuple[str, DrivePhotoEntry]]] = defaultdict(list)
+        swatch_exact: Dict[str, Dict[str, List[DrivePhotoEntry]]] = {
+            tag: defaultdict(list) for tag in SWATCH_FOLDER_TAGS
+        }
+        swatch_clean: Dict[str, Dict[str, List[DrivePhotoEntry]]] = {
+            tag: defaultdict(list) for tag in SWATCH_FOLDER_TAGS
+        }
+
+        for entry in entries:
+            by_file_id[entry.file_id] = entry
+            stem = entry.stem
+            stem_up = stem.strip().upper()
+            if entry.folder_tag in SWATCH_FOLDER_TAGS:
+                ex_keys, cl_keys = _extract_swatch_index_keys(stem, entry.folder_tag)
+                for ek in ex_keys:
+                    swatch_exact[entry.folder_tag][ek].append(entry)
+                for ck in cl_keys:
+                    swatch_clean[entry.folder_tag][ck].append(entry)
+
+            if len(stem_up) >= 8:
+                prefix8_map[stem_up[:8]].append((stem_up, entry))
+            for k in _extract_local_sku_keys(stem):
+                sku_map[k].append(entry)
+                ck = re.sub(r"[^A-Z0-9]", "", k)
+                if ck:
+                    compact_map[ck].append(entry)
+            norm_name, nodims_keys, word_set = _extract_stem_name_forms(stem)
+            if norm_name:
+                name_map[norm_name].append(entry)
+            for nd in nodims_keys:
+                nodims_map[nd].append(entry)
+            if len(word_set) >= 3 and entry.folder_tag not in SWATCH_FOLDER_TAGS:
+                anchor = max(word_set, key=len)
+                anchor_words[anchor].append((word_set, len(word_set), entry))
+
+        now_ts = scan_ts if scan_ts is not None else time.time()
+        now_iso_str = scan_iso or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+        with self._lock:
+            self._drive_by_file_id = by_file_id
+            self._drive_sku_map = dict(sku_map)
+            self._drive_compact_map = dict(compact_map)
+            self._drive_name_map = dict(name_map)
+            self._drive_nodims_map = dict(nodims_map)
+            self._drive_anchor_words = dict(anchor_words)
+            self._drive_prefix8_map = dict(prefix8_map)
+            self._drive_swatch_map = {tag: dict(mp) for tag, mp in swatch_exact.items()}
+            self._drive_swatch_clean_map = {tag: dict(mp) for tag, mp in swatch_clean.items()}
+            self._drive_total_files = len(by_file_id)
+            self._drive_last_scan_ts = now_ts
+            self._drive_last_scan_iso = now_iso_str
+            self._drive_last_error = None
+            self._drive_lookup_cache.clear()
+
     def sync_drive_index(self, *, force: bool = False) -> Dict[str, Any]:
         """Indexa recursivamente en RAM `COTIZACION_DRIVE_FOLDER_ID` con scope `drive.readonly`."""
         cfg = self._resolve_drive_config()
@@ -950,20 +1127,12 @@ class GitHubPhotoIndex:
             if not self._get_drive_bearer_token():
                 return self.get_status()
 
-            by_file_id: Dict[str, DrivePhotoEntry] = {}
-            sku_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
-            compact_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
-            name_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
-            nodims_map: Dict[str, List[DrivePhotoEntry]] = defaultdict(list)
-            anchor_words: Dict[str, List[Tuple[FrozenSet[str], int, DrivePhotoEntry]]] = defaultdict(list)
-            prefix8_map: Dict[str, List[Tuple[str, DrivePhotoEntry]]] = defaultdict(list)
-            total = 0
-
-            queue = [folder_id]
+            collected: List[DrivePhotoEntry] = []
+            queue: List[Tuple[str, str]] = [(folder_id, "")]
             visited: Set[str] = set()
 
             while queue:
-                current_folder = queue.pop(0)
+                current_folder, current_tag = queue.pop(0)
                 if current_folder in visited:
                     continue
                 visited.add(current_folder)
@@ -977,10 +1146,11 @@ class GitHubPhotoIndex:
                     )
                     for f in res.get("files", []):
                         mime = f.get("mimeType", "")
-                        if mime == "application/vnd.google-apps.folder":
-                            queue.append(f["id"])
-                            continue
                         fname = f.get("name", "")
+                        if mime == "application/vnd.google-apps.folder":
+                            child_tag = classify_drive_folder_tag(fname, current_tag)
+                            queue.append((str(f["id"]), child_tag))
+                            continue
                         dot = fname.rfind(".")
                         if dot <= 0 or fname[dot:].lower() not in IMAGE_EXTENSIONS:
                             continue
@@ -988,34 +1158,24 @@ class GitHubPhotoIndex:
                         meta = f.get("imageMediaMetadata") or {}
                         raw_thumb = f.get("thumbnailLink") or ""
                         thumb_url = re.sub(r"=s\d+$", "=s360", raw_thumb) if raw_thumb else ""
-                        is_finish = _is_finish_stem(stem)
-                        entry = DrivePhotoEntry(
-                            file_id=str(f["id"]),
-                            stem=stem,
-                            file_size=int(f.get("size") or 0),
-                            width=int(meta.get("width") or 0),
-                            height=int(meta.get("height") or 0),
-                            thumbnail_url=thumb_url,
-                            is_finish=is_finish,
+                        if current_tag in SWATCH_FOLDER_TAGS:
+                            is_finish = True
+                        elif current_tag == "portada":
+                            is_finish = False
+                        else:
+                            is_finish = _is_finish_stem(stem)
+                        collected.append(
+                            DrivePhotoEntry(
+                                file_id=str(f["id"]),
+                                stem=stem,
+                                file_size=int(f.get("size") or 0),
+                                width=int(meta.get("width") or 0),
+                                height=int(meta.get("height") or 0),
+                                thumbnail_url=thumb_url,
+                                is_finish=is_finish,
+                                folder_tag=current_tag,
+                            )
                         )
-                        total += 1
-                        by_file_id[entry.file_id] = entry
-                        stem_up = stem.strip().upper()
-                        if len(stem_up) >= 8:
-                            prefix8_map[stem_up[:8]].append((stem_up, entry))
-                        for k in _extract_local_sku_keys(stem):
-                            sku_map[k].append(entry)
-                            ck = re.sub(r"[^A-Z0-9]", "", k)
-                            if ck:
-                                compact_map[ck].append(entry)
-                        norm_name, nodims_keys, word_set = _extract_stem_name_forms(stem)
-                        if norm_name:
-                            name_map[norm_name].append(entry)
-                        for nd in nodims_keys:
-                            nodims_map[nd].append(entry)
-                        if len(word_set) >= 3:
-                            anchor = max(word_set, key=len)
-                            anchor_words[anchor].append((word_set, len(word_set), entry))
 
                     page_token = res.get("nextPageToken")
                     if not page_token:
@@ -1026,19 +1186,7 @@ class GitHubPhotoIndex:
 
             now = time.time()
             now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-            with self._lock:
-                self._drive_by_file_id = by_file_id
-                self._drive_sku_map = dict(sku_map)
-                self._drive_compact_map = dict(compact_map)
-                self._drive_name_map = dict(name_map)
-                self._drive_nodims_map = dict(nodims_map)
-                self._drive_anchor_words = dict(anchor_words)
-                self._drive_prefix8_map = dict(prefix8_map)
-                self._drive_total_files = total
-                self._drive_last_scan_ts = now
-                self._drive_last_scan_iso = now_str
-                self._drive_last_error = None
-                self._drive_lookup_cache.clear()
+            self._index_drive_entries(collected, scan_iso=now_str, scan_ts=now)
         except Exception as exc:
             with self._lock:
                 self._drive_last_error = f"{type(exc).__name__}: {str(exc)[:140]}"
@@ -1065,10 +1213,25 @@ class GitHubPhotoIndex:
         if not candidates:
             return None
         filtered = [c for c in candidates if c.is_finish == prefer_finish]
-        pool = filtered if filtered else ([] if prefer_finish else candidates)
+        if filtered:
+            pool = filtered
+        elif prefer_finish:
+            return None
+        else:
+            pool = [c for c in candidates if c.folder_tag not in SWATCH_FOLDER_TAGS]
         if not pool:
             return None
-        return max(pool, key=lambda c: (c.width * c.height, c.file_size))
+        non_archived = [c for c in pool if c.folder_tag != "archivada"]
+        if non_archived:
+            pool = non_archived
+        return max(
+            pool,
+            key=lambda c: (
+                1 if (not prefer_finish and c.folder_tag in ("producto", "")) else 0,
+                c.width * c.height,
+                c.file_size,
+            ),
+        )
 
     def _lookup_drive_entry(
         self,
@@ -1281,6 +1444,18 @@ class GitHubPhotoIndex:
         drive_folder_id = self._resolve_drive_config()["folder_id"]
         with self._lock:
             drive_finish_count = sum(1 for e in self._drive_by_file_id.values() if e.is_finish)
+            swatches_by_folder: Dict[str, int] = {
+                "tela": 0,
+                "madera": 0,
+                "material": 0,
+                "tela_madera": 0,
+            }
+            folder_breakdown: Dict[str, int] = defaultdict(int)
+            for e in self._drive_by_file_id.values():
+                if e.folder_tag:
+                    folder_breakdown[e.folder_tag] += 1
+                if e.folder_tag in swatches_by_folder:
+                    swatches_by_folder[e.folder_tag] += 1
             gh_tree_finish_keys = sum(1 for v in self._by_key.values() if "finish" in v)
             mcp_finish_keys = len(set(self._mcp_finish_url_by_sku.keys()) | set(self._mcp_finish_drive_by_sku.keys()))
             total_finish_keys = drive_finish_count + gh_tree_finish_keys + mcp_finish_keys
@@ -1295,6 +1470,8 @@ class GitHubPhotoIndex:
                 "indexed_files": self._drive_total_files,
                 "indexed_skus": len(self._drive_sku_map),
                 "finish_files": drive_finish_count,
+                "swatches_by_folder": dict(swatches_by_folder),
+                "folders_breakdown": dict(folder_breakdown),
                 "folders_done": self._drive_folders_done,
                 "last_scan_at": self._drive_last_scan_iso,
                 "scanning": self._drive_scanning,
@@ -1305,7 +1482,8 @@ class GitHubPhotoIndex:
                     else ("escaneando" if self._drive_scanning else ("listo" if drive_cfg else "sin_credenciales"))
                 ),
             }
-            primary_source = "google_drive" if drive_cfg else ("local_cotizacion" if local_avail else "github")
+            has_drive_data = drive_cfg or self._drive_total_files > 0
+            primary_source = "google_drive" if has_drive_data else ("local_cotizacion" if local_avail else "github")
             status: Dict[str, Any] = {
                 "enabled": True,
                 "disabled": False,
@@ -1314,14 +1492,16 @@ class GitHubPhotoIndex:
                 "repo": f"{self.owner}/{self.repo}",
                 "branch": self.branch,
                 "folder": GITHUB_FOLDER_PREFIX,
-                "mode": "solo_lectura_drive_ram" if drive_cfg else "solo_lectura_local_ram",
+                "mode": "solo_lectura_drive_ram" if has_drive_data else "solo_lectura_local_ram",
                 "local_fallback_mode": "solo_lectura_ram",
                 "etag": self._etag,
                 "last_sync_at": self._drive_last_scan_iso or self._last_sync_iso or self._local_last_scan_iso,
                 "ttl_seconds": DRIVE_SCAN_TTL_SECONDS,
-                "indexed_files": self._drive_total_files if drive_cfg else (self._local_total_files or self._total_files),
-                "indexed_keys": len(self._drive_sku_map) if drive_cfg else (len(self._local_sku_map) or len(self._by_key)),
-                "keys_with_finish": total_finish_keys if drive_cfg else (gh_tree_finish_keys + mcp_finish_keys),
+                "indexed_files": self._drive_total_files if has_drive_data else (self._local_total_files or self._total_files),
+                "indexed_keys": len(self._drive_sku_map) if has_drive_data else (len(self._local_sku_map) or len(self._by_key)),
+                "keys_with_finish": total_finish_keys if has_drive_data else (gh_tree_finish_keys + mcp_finish_keys),
+                "swatches_by_folder": dict(swatches_by_folder),
+                "drive_folders_breakdown": dict(folder_breakdown),
                 "github_indexed_files": self._total_files,
                 "github_indexed_keys": len(self._by_key),
                 "github_finish_keys": gh_tree_finish_keys + mcp_finish_keys,
@@ -1634,6 +1814,310 @@ class GitHubPhotoIndex:
                 self._thumb_cache.popitem(last=False)
         return result
 
+    # ------------------------------------------------------------------
+    # Búsqueda de muestrarios (`4. TELAS`, `5. MADERAS`, `6. MATERIALES`, `3. TELA - MADERA`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _pick_best_swatch(entries: List[DrivePhotoEntry], supplier_norm: str = "") -> Optional[DrivePhotoEntry]:
+        if not entries:
+            return None
+        if supplier_norm:
+            sup_words = [w for w in supplier_norm.split() if len(w) >= 3]
+            if sup_words:
+                sup_hits = [
+                    e for e in entries
+                    if any(w in _normalize_text(e.stem).split() for w in sup_words)
+                ]
+                if sup_hits:
+                    entries = sup_hits
+        return max(entries, key=lambda c: (c.width * c.height, c.file_size))
+
+    def lookup_swatch_url(
+        self,
+        name: str,
+        kind: str = "",
+        secondary_name: str = "",
+        supplier_name: str = "",
+    ) -> Optional[str]:
+        """Resuelve la URL solo lectura `/api/photos/drive/<file_id>` de una muestra de tela, madera, material o combinación.
+
+        Orden de prioridad:
+        1. Empate exacto en la carpeta `kind` (`tela`, `madera`, `material`, `tela_madera`).
+        2. Empate limpio sin `- copia` ni sufijo de proveedor común en la carpeta `kind`.
+        3. Empate exacto -> limpio en cualquier otra carpeta de muestrario.
+        """
+        raw_primary = SWATCH_COPY_STRIP_RE.sub("", str(name or "").strip()).strip()
+        norm_primary = _normalize_text(raw_primary)
+        if not norm_primary:
+            return None
+
+        raw_sec = SWATCH_COPY_STRIP_RE.sub("", str(secondary_name or "").strip()).strip()
+        norm_sec = _normalize_text(raw_sec)
+        sup_norm = _normalize_text(supplier_name)
+
+        kind_raw = _normalize_text(kind).lower().replace(" ", "_")
+        kind_aliases = {
+            "tela": "tela",
+            "telas": "tela",
+            "madera": "madera",
+            "maderas": "madera",
+            "material": "material",
+            "materiales": "material",
+            "marmol": "material",
+            "cubierta": "material",
+            "tela_madera": "tela_madera",
+        }
+        norm_kind = kind_aliases.get(kind_raw, kind_raw)
+
+        with self._lock:
+            if not self._drive_swatch_map and not self._drive_swatch_clean_map:
+                return None
+
+            # Búsqueda combinada `3. TELA - MADERA`
+            if norm_sec or norm_kind == "tela_madera":
+                tm_exact = self._drive_swatch_map.get("tela_madera") or {}
+                tm_clean = self._drive_swatch_clean_map.get("tela_madera") or {}
+                if norm_sec:
+                    p1_cl = re.sub(r"^(?:TELA|MADERA)\s+", "", _strip_swatch_supplier_suffix(norm_primary)).strip() or norm_primary
+                    p2_cl = re.sub(r"^(?:TELA|MADERA)\s+", "", _strip_swatch_supplier_suffix(norm_sec)).strip() or norm_sec
+                    exact_cands = [f"{norm_primary} {norm_sec}", f"{norm_sec} {norm_primary}"]
+                    if sup_norm:
+                        exact_cands = [
+                            f"{norm_primary} {sup_norm} {norm_sec} {sup_norm}",
+                            f"{norm_primary} {norm_sec} {sup_norm}",
+                            *exact_cands,
+                        ]
+                    for ek in exact_cands:
+                        hit = self._pick_best_swatch(tm_exact.get(ek) or [], sup_norm)
+                        if hit:
+                            return self.build_drive_api_url(hit.file_id)
+                    for ck in (f"{p1_cl} {p2_cl}", f"{p2_cl} {p1_cl}", f"{norm_primary} {p2_cl}", f"{p1_cl} {norm_sec}"):
+                        hit = self._pick_best_swatch(tm_clean.get(ck) or [], sup_norm)
+                        if hit:
+                            return self.build_drive_api_url(hit.file_id)
+                else:
+                    hit = self._pick_best_swatch(tm_exact.get(norm_primary) or [], sup_norm)
+                    if hit:
+                        return self.build_drive_api_url(hit.file_id)
+                    cl_single = _strip_swatch_supplier_suffix(norm_primary)
+                    hit = self._pick_best_swatch(tm_clean.get(cl_single) or [], sup_norm)
+                    if hit:
+                        return self.build_drive_api_url(hit.file_id)
+                if norm_kind == "tela_madera":
+                    return None
+
+            clean_primary = _strip_swatch_supplier_suffix(norm_primary)
+            nopref_primary = re.sub(r"^(?:TELA|MADERA|ACABADO|MATERIAL)\s+", "", clean_primary).strip() or clean_primary
+
+            exact_queries: List[str] = []
+            if sup_norm:
+                exact_queries.append(f"{norm_primary} {sup_norm}")
+                if nopref_primary != norm_primary:
+                    exact_queries.append(f"{nopref_primary} {sup_norm}")
+            exact_queries.append(norm_primary)
+            if nopref_primary not in exact_queries:
+                exact_queries.append(nopref_primary)
+
+            clean_queries: List[str] = []
+            for cq in (clean_primary, nopref_primary):
+                if cq and cq not in clean_queries:
+                    clean_queries.append(cq)
+
+            if norm_kind in ("tela", "madera", "material"):
+                primary_tags = [norm_kind]
+                fallback_tags = [t for t in ("tela", "madera", "material", "tela_madera") if t != norm_kind]
+            elif norm_kind == "acabado":
+                primary_tags = ["madera", "material"]
+                fallback_tags = ["tela", "tela_madera"]
+            else:
+                primary_tags = ["tela", "madera", "material", "tela_madera"]
+                fallback_tags = []
+
+            for tag_group in (primary_tags, fallback_tags):
+                for tag in tag_group:
+                    ex_map = self._drive_swatch_map.get(tag) or {}
+                    for eq in exact_queries:
+                        hit = self._pick_best_swatch(ex_map.get(eq) or [], sup_norm)
+                        if hit:
+                            return self.build_drive_api_url(hit.file_id)
+                for tag in tag_group:
+                    cl_map = self._drive_swatch_clean_map.get(tag) or {}
+                    for cq in clean_queries:
+                        hit = self._pick_best_swatch(cl_map.get(cq) or [], sup_norm)
+                        if hit:
+                            return self.build_drive_api_url(hit.file_id)
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Persistencia e hidratación local de metadatos en SQLite (`photo_index_cache`, 0 bytes de imagen)
+    # ------------------------------------------------------------------
+
+    def persist_to_db(self, db_path_or_conn: Any, *, allow_empty: bool = False) -> int:
+        """Persiste en `photo_index_cache` los metadatos en RAM (Drive + árbol GitHub + referencias MCP)."""
+        if db_path_or_conn is None:
+            return 0
+        from db import get_connection, save_photo_index_snapshot
+
+        with self._lock:
+            ts = self._drive_last_scan_iso or self._last_sync_iso or self._mcp_refs_last_sync_iso
+            rows: List[Dict[str, Any]] = []
+            for entry in self._drive_by_file_id.values():
+                rows.append(
+                    {
+                        "source": "drive",
+                        "folder_tag": entry.folder_tag,
+                        "key_name": "",
+                        "file_id": entry.file_id,
+                        "url": "",
+                        "stem": entry.stem,
+                        "width": entry.width,
+                        "height": entry.height,
+                        "file_size": entry.file_size,
+                        "thumbnail_url": entry.thumbnail_url,
+                        "is_finish": 1 if entry.is_finish else 0,
+                    }
+                )
+            for norm_k, kind_map in self._by_key.items():
+                for kind, (ts_num, rel_p) in kind_map.items():
+                    rows.append(
+                        {
+                            "source": "github_tree",
+                            "folder_tag": kind,
+                            "key_name": norm_k,
+                            "file_id": "",
+                            "url": rel_p,
+                            "stem": rel_p,
+                            "width": int(ts_num or 0),
+                            "height": 0,
+                            "file_size": 0,
+                            "thumbnail_url": "",
+                            "is_finish": 1 if kind == "finish" else 0,
+                        }
+                    )
+            for sku, uval in self._mcp_product_url_by_sku.items():
+                rows.append({"source": "mcp_ref", "folder_tag": "product_url", "key_name": sku, "url": uval, "is_finish": 0})
+            for sku, uval in self._mcp_finish_url_by_sku.items():
+                rows.append({"source": "mcp_ref", "folder_tag": "finish_url", "key_name": sku, "url": uval, "is_finish": 1})
+            for sku, fid in self._mcp_product_drive_by_sku.items():
+                rows.append({"source": "mcp_ref", "folder_tag": "product_drive", "key_name": sku, "file_id": fid, "is_finish": 0})
+            for sku, fid in self._mcp_finish_drive_by_sku.items():
+                rows.append({"source": "mcp_ref", "folder_tag": "finish_drive", "key_name": sku, "file_id": fid, "is_finish": 1})
+            for sku, g_list in self._mcp_gallery_by_sku.items():
+                for g_url in g_list:
+                    rows.append({"source": "mcp_ref", "folder_tag": "gallery_url", "key_name": sku, "url": g_url, "is_finish": 0})
+
+        if not rows and not allow_empty:
+            return 0
+
+        if hasattr(db_path_or_conn, "execute"):
+            return save_photo_index_snapshot(db_path_or_conn, rows, updated_at=ts)
+
+        conn = get_connection(db_path_or_conn, reuse=False)
+        try:
+            return save_photo_index_snapshot(conn, rows, updated_at=ts)
+        finally:
+            conn.close()
+
+    def hydrate_from_db(self, db_path_or_conn: Any) -> int:
+        """Hidrata el índice en RAM desde `photo_index_cache` de SQLite (<50ms, 0 llamadas de red)."""
+        if db_path_or_conn is None:
+            return 0
+        from db import get_connection, load_photo_index_snapshot
+
+        if hasattr(db_path_or_conn, "execute"):
+            raw_rows = load_photo_index_snapshot(db_path_or_conn)
+        else:
+            p = Path(db_path_or_conn)
+            if not p.exists():
+                return 0
+            conn = get_connection(p, reuse=False)
+            try:
+                raw_rows = load_photo_index_snapshot(conn)
+            finally:
+                conn.close()
+
+        if not raw_rows:
+            return 0
+
+        drive_entries: List[DrivePhotoEntry] = []
+        gh_paths: List[str] = []
+        prod_urls: Dict[str, str] = {}
+        fin_urls: Dict[str, str] = {}
+        prod_fids: Dict[str, str] = {}
+        fin_fids: Dict[str, str] = {}
+        gal_map: Dict[str, List[str]] = defaultdict(list)
+        compact_to_sku: Dict[str, str] = {}
+        latest_ts: Optional[str] = None
+
+        for r in raw_rows:
+            src = str(r.get("source") or "")
+            upd = str(r.get("updated_at") or "").strip()
+            if upd and (latest_ts is None or upd > latest_ts):
+                latest_ts = upd
+
+            if src == "drive":
+                fid = str(r.get("file_id") or "").strip()
+                if not fid:
+                    continue
+                drive_entries.append(
+                    DrivePhotoEntry(
+                        file_id=fid,
+                        stem=str(r.get("stem") or ""),
+                        file_size=int(r.get("file_size") or 0),
+                        width=int(r.get("width") or 0),
+                        height=int(r.get("height") or 0),
+                        thumbnail_url=str(r.get("thumbnail_url") or ""),
+                        is_finish=bool(r.get("is_finish")),
+                        folder_tag=str(r.get("folder_tag") or ""),
+                    )
+                )
+            elif src == "github_tree":
+                rel_p = str(r.get("url") or r.get("stem") or "").strip()
+                if rel_p:
+                    gh_paths.append(rel_p)
+            elif src == "mcp_ref":
+                sku = str(r.get("key_name") or "").strip().upper()
+                tag = str(r.get("folder_tag") or "").strip()
+                if not sku:
+                    continue
+                comp = re.sub(r"[^A-Z0-9]", "", sku)
+                if comp and comp not in compact_to_sku:
+                    compact_to_sku[comp] = sku
+                if tag == "product_url" and r.get("url"):
+                    prod_urls[sku] = str(r["url"])
+                elif tag == "finish_url" and r.get("url"):
+                    fin_urls[sku] = str(r["url"])
+                elif tag == "product_drive" and r.get("file_id"):
+                    prod_fids[sku] = str(r["file_id"])
+                elif tag == "finish_drive" and r.get("file_id"):
+                    fin_fids[sku] = str(r["file_id"])
+                elif tag == "gallery_url" and r.get("url"):
+                    u = str(r["url"])
+                    if u not in gal_map[sku]:
+                        gal_map[sku].append(u)
+
+        now_ts = time.time()
+        if drive_entries:
+            self._index_drive_entries(drive_entries, scan_iso=latest_ts, scan_ts=now_ts)
+
+        with self._lock:
+            if gh_paths:
+                self._index_paths(gh_paths)
+                self._last_sync_ts = now_ts
+                self._last_sync_iso = latest_ts
+            if prod_urls or fin_urls or prod_fids or fin_fids or gal_map:
+                self._mcp_product_url_by_sku = prod_urls
+                self._mcp_finish_url_by_sku = fin_urls
+                self._mcp_product_drive_by_sku = prod_fids
+                self._mcp_finish_drive_by_sku = fin_fids
+                self._mcp_gallery_by_sku = dict(gal_map)
+                self._mcp_compact_to_sku = compact_to_sku
+                self._mcp_refs_last_sync_iso = latest_ts
+
+        return len(raw_rows)
+
 
 _DEFAULT_PHOTO_INDEX = GitHubPhotoIndex()
 
@@ -1663,6 +2147,28 @@ def get_photos_for_product(
     )
 
 
+def lookup_swatch_url(
+    name: str,
+    kind: str = "",
+    secondary_name: str = "",
+    supplier_name: str = "",
+) -> Optional[str]:
+    return _DEFAULT_PHOTO_INDEX.lookup_swatch_url(
+        name,
+        kind=kind,
+        secondary_name=secondary_name,
+        supplier_name=supplier_name,
+    )
+
+
+def persist_to_db(db_path_or_conn: Any, *, allow_empty: bool = False) -> int:
+    return _DEFAULT_PHOTO_INDEX.persist_to_db(db_path_or_conn, allow_empty=allow_empty)
+
+
+def hydrate_from_db(db_path_or_conn: Any) -> int:
+    return _DEFAULT_PHOTO_INDEX.hydrate_from_db(db_path_or_conn)
+
+
 def get_status(*, not_modified: Optional[bool] = None) -> Dict[str, Any]:
     return _DEFAULT_PHOTO_INDEX.get_status(not_modified=not_modified)
 
@@ -1689,4 +2195,5 @@ def get_local_thumbnail_bytes(
     max_size: Tuple[int, int] = THUMBNAIL_MAX_SIZE,
 ) -> Optional[Tuple[bytes, str]]:
     return _DEFAULT_PHOTO_INDEX.get_local_thumbnail_bytes(rel_path, max_size=max_size)
+
 

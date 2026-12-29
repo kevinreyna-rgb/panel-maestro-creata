@@ -539,6 +539,7 @@ def _overlay_live_photos(row: Dict[str, Any]) -> None:
         photo_key=row.get("photo_key"),
         supplier_sku=row.get("supplier_sku"),
         product_name=row.get("name", ""),
+        supplier_name=row.get("supplier_name") or "",
         auto_sync=False,
     )
     if info:

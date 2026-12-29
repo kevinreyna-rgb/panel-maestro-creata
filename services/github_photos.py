@@ -284,8 +284,8 @@ def _extract_swatch_index_keys(stem: str, folder_tag: str = "") -> Tuple[Set[str
     if no_pref:
         clean_keys.add(no_pref)
 
-    if folder_tag == "tela_madera" or " - " in no_copy:
-        parts = [p.strip() for p in re.split(r"\s+[\-–—/]\s+", no_copy) if p.strip()]
+    if folder_tag == "tela_madera" or re.search(r"\s*[\-–—/]\s+", no_copy) or re.search(r"\s+[\-–—/]\s*", no_copy):
+        parts = [p.strip() for p in re.split(r"\s*[\-–—/]\s*", no_copy) if p.strip()]
         if len(parts) == 2:
             p1_ex = _normalize_text(parts[0])
             p2_ex = _normalize_text(parts[1])
@@ -1576,6 +1576,7 @@ class GitHubPhotoIndex:
         photo_key: Optional[str] = None,
         supplier_sku: Optional[str] = None,
         product_name: str = "",
+        supplier_name: str = "",
         auto_sync: bool = True,
     ) -> Dict[str, Any]:
         """Devuelve URLs de fotos de producto y 2ª foto de tela/acabado (0 copias en disco):
@@ -1738,6 +1739,25 @@ class GitHubPhotoIndex:
                     if product_url and finish_url:
                         break
 
+        # ------------------------------------------------------------------
+        # Prioridad 2.5 (MUESTRARIO DRIVE POR NOMBRE DEL PRODUCTO):
+        #   Si el producto aún no tiene 2ª foto, busca coincidencia contigua exacta
+        #   en `3. TELA - MADERA` -> `4. TELAS` -> `5. MADERAS` -> `6. MATERIALES`
+        #   (ej. "BASE ATENAS MAT ATENEA SNOW TACUBA" -> `ATENEA SNOW- TACUBA.jpg`).
+        # ------------------------------------------------------------------
+        if not finish_url and product_name and (self._drive_swatch_map or self._drive_swatch_clean_map):
+            sw_match = self.lookup_finish_swatch_from_product_name(
+                product_name, supplier_name=supplier_name
+            )
+            if sw_match:
+                sw_tag, sw_url = sw_match
+                finish_url = sw_url
+                finish_source = f"google_drive_{sw_tag}"
+                if source == "none":
+                    source = "google_drive"
+                    matched_key = product_name
+                _append_gallery(f"drive_{sw_tag}", sw_url, sw_tag)
+
         return {
             "matched_key": matched_key,
             "source": source,
@@ -1832,6 +1852,79 @@ class GitHubPhotoIndex:
                 if sup_hits:
                     entries = sup_hits
         return max(entries, key=lambda c: (c.width * c.height, c.file_size))
+
+    _GENERIC_SINGLE_WORD_SWATCH_STOP: FrozenSet[str] = frozenset(
+        {
+            "BLANCO", "BLANCA", "NEGRO", "NEGRA", "GRIS", "BEIGE", "ARENA",
+            "CAFE", "MARRON", "AZUL", "VERDE", "ROJO", "ROJA", "ROSA",
+            "ORO", "PLATA", "COBRE", "CRISTAL", "VIDRIO", "METAL", "TELA",
+            "LINO", "MADERA", "PIEL", "CUERO", "ACABADO", "MATERIAL",
+            "TEXTURA", "CUBIERTA", "MESA", "SILLA", "SILLON", "SOFA",
+            "BASE", "CAMA", "BURO", "ESPEJO", "LAMPARA", "BANCO", "BANCA",
+            "COMEDOR", "SALA", "RECAMARA", "GENERAL", "COPIA", "NATURAL",
+            "CLARO", "CLARA", "OSCURO", "OSCURA", "MEDIO", "PEQUENO",
+            "GRANDE", "REDONDO", "CUADRADO", "OVALADO", "ALTO", "BAJO",
+            "CREMA", "CREAM", "IVORY", "SNOW", "PEARL", "SAND", "LINEN",
+        }
+    )
+
+    def lookup_finish_swatch_from_product_name(
+        self,
+        product_name: str,
+        supplier_name: str = "",
+    ) -> Optional[Tuple[str, str]]:
+        """Busca en O(1) por n-gramas contiguos una muestra en Drive dentro de `product_name`.
+
+        Prioridad de carpetas: `tela_madera` -> `tela` -> `madera` -> `material`.
+        Evita falsos positivos ignorando palabras genéricas de 1 solo token (ej. `BLANCO`, `ORO`).
+        Devuelve `(folder_tag, /api/photos/drive/<file_id>)` o `None`.
+        """
+        norm = _normalize_text(product_name)
+        if not norm:
+            return None
+        words = norm.split()
+        if not words:
+            return None
+        sup_norm = _normalize_text(supplier_name)
+
+        with self._lock:
+            if not self._drive_swatch_map and not self._drive_swatch_clean_map:
+                return None
+
+            # 1) N-gramas multi-palabra (5 -> 2 palabras) priorizando `tela_madera` -> `tela` -> `madera` -> `material`
+            max_n = min(5, len(words))
+            for folder_tag in ("tela_madera", "tela", "madera", "material"):
+                ex_map = self._drive_swatch_map.get(folder_tag) or {}
+                cl_map = self._drive_swatch_clean_map.get(folder_tag) or {}
+                if not ex_map and not cl_map:
+                    continue
+                for n in range(max_n, 1, -1):
+                    for i in range(len(words) - n + 1):
+                        phrase = " ".join(words[i : i + n])
+                        hits = ex_map.get(phrase) or cl_map.get(phrase)
+                        if hits:
+                            pick = self._pick_best_swatch(hits, sup_norm)
+                            if pick:
+                                return (folder_tag, self.build_drive_api_url(pick.file_id))
+
+            # 2) Respaldo 1 token distintivo en `madera` o `tela` (ej. TACUBA, PAROTA, TZALAM, NOGAL, HABANO, BELLOTA)
+            for folder_tag in ("madera", "tela"):
+                ex_map = self._drive_swatch_map.get(folder_tag) or {}
+                cl_map = self._drive_swatch_clean_map.get(folder_tag) or {}
+                if not ex_map and not cl_map:
+                    continue
+                for w in words:
+                    if len(w) < 5 or w in self._GENERIC_SINGLE_WORD_SWATCH_STOP or w.isdigit():
+                        continue
+                    if sup_norm and w in sup_norm.split():
+                        continue
+                    hits = ex_map.get(w) or cl_map.get(w)
+                    if hits:
+                        pick = self._pick_best_swatch(hits, sup_norm)
+                        if pick:
+                            return (folder_tag, self.build_drive_api_url(pick.file_id))
+
+        return None
 
     def lookup_swatch_url(
         self,
@@ -2136,6 +2229,7 @@ def get_photos_for_product(
     photo_key: Optional[str] = None,
     supplier_sku: Optional[str] = None,
     product_name: str = "",
+    supplier_name: str = "",
     auto_sync: bool = True,
 ) -> Dict[str, Any]:
     return _DEFAULT_PHOTO_INDEX.get_photos_for_product(
@@ -2143,6 +2237,7 @@ def get_photos_for_product(
         photo_key=photo_key,
         supplier_sku=supplier_sku,
         product_name=product_name,
+        supplier_name=supplier_name,
         auto_sync=auto_sync,
     )
 

@@ -242,6 +242,7 @@ def _lookup_product_photos(photo_idx: Any, product: Dict[str, Any]) -> Dict[str,
                 photo_key=product.get("photo_key"),
                 supplier_sku=product.get("supplier_sku"),
                 product_name=product.get("name") or "",
+                supplier_name=product.get("supplier_name") or "",
                 auto_sync=False,
             )
             or {}
